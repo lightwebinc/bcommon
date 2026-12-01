@@ -245,7 +245,8 @@ conforming publisher sends. `ReadOutput(o, vout, nfields)` takes the number
 of fields before the signature the application's token carries. The tag,
 the record codec, the derivation (`pushdrop.Derivation`) and the rules a
 token keeps against its predecessor are the application's; `Mined` takes
-the host's own header source.
+the host's own header source, and `MinedCheck` returns an error, apart
+from a proof that fails, when that source could not be asked.
 
 ## Payments: `purse.Purse`
 
@@ -1029,8 +1030,13 @@ client that answers every call with it.
 | `Network` | `main` for WhatsOnChain main, chaintracks, bhs and arcade, `test` for WhatsOnChain test, none for a bridge | sets the proof-of-work floor; set `test` for a testnet chaintracks, bhs or arcade |
 | `Token` | none | a bearer token sent on every request: a block-headers-service requires one unless its operator turned authentication off |
 | `MinDifficulty` | `MainnetMinDifficulty` (4e9) on `main`, none otherwise | overrides the floor |
-| `HTTP` | a client with no proxy | |
+| `HTTP` | a client with no proxy that keeps up to 64 idle connections per host | |
 | `Timeout` | 10 s | used only when `HTTP` is nil |
+
+A root answered for a height is reused for 10 minutes (at most 10,000
+heights are kept); a height the source does not hold yet is asked again.
+A bridge's kept root that does not match the one asked about is asked for
+again, so a reorganized tip does not fail a good proof.
 
 Answers are bounded at 1 MiB. Which header source a reader trusts is the
 security decision behind every proof it checks. A bridge's `/v1` answers
@@ -1075,6 +1081,28 @@ selects. A nil `hs` is `&hostset.Client{}`: the DNS source and first
 success. `Question.Service` names the lookup service and `Question.Query` is
 marshalled as given. Only an `output-list` answer is accepted, and every host
 asked must answer one.
+
+## Engine topic asks: `engineask.Asker`
+
+| Field | Default | |
+|---|---|---|
+| `URL` | none | the base URL of the overlay engine on the application's own host, `http` or `https`, for example `http://127.0.0.1:8280`; the route is `POST <URL>/admin/topics` |
+| `ID` | none | names the ask, one path segment; asking again with it replaces the ask |
+| `TTL` | `DefaultTTL` (10 min) | the ask's lifetime, at least a second; it is asked again at half of it |
+| `Settings` | none | the list items asked for, by the engine setting they are appended to (`OVERLAY_TOPICS` and the lists of the module that carries them); at least one |
+| `Client` | a client with a 10 s timeout | |
+| `Logf` | none | told a change of outcome: the first success, and each refusal or failure that differs from the last |
+| `OnResult` | none | told the outcome of every ask |
+
+`Check` refuses a `URL`, `ID`, `Settings` or `TTL` outside these. `Ask`
+sends the ask once; `Run` sends it at once and again at half the lifetime
+until its context ends, a failed ask sooner (from 1 s, doubling to that
+interval) and a refused one (`*Refused`: 400, 403, 404, 405, 413) at that
+interval. Nothing is withdrawn when `Run` returns and nothing is kept on
+disk: an application that stays stopped has its ask lapse. Which settings an
+ask may append to, how many asks an engine keeps and the longest lifetime it
+takes are the engine's own settings
+([overlay-engine](https://github.com/lightwebinc/overlay-engine/blob/main/docs/configuration.md#topics-on-demand)).
 
 ## Discovery: `resolve`
 
