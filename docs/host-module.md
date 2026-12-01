@@ -171,9 +171,10 @@ The host reads them with its prefix (TypeScript `parseAcceptConfig`, Go
   for the host's life, backed up with the database, and never edited. Each
   line is flushed to disk before the admission it records completes. The
   module holds its carrier lines in memory for the host's life, and nothing
-  bounds them (roughly 1 KB each): give Node the heap for the carriers the
-  host expects (`--max-old-space-size`) and watch the application's
-  `<app>_carrier_lines` gauge;
+  bounds them (roughly 1 KB each) unless the application's `docs/host.md`
+  says it does (borg keeps a bound per funding output): give Node the heap
+  for the carriers the host expects (`--max-old-space-size`) and watch the
+  application's `<app>_carrier_lines` gauge;
 - `payments.jsonl`: every payment the terms route accepted (the Atomic
   BEEF, the derivation prefix and suffix, the sender's identity key, the
   satoshis, the class, the outpoints it spends, and the decision). The

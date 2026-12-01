@@ -225,7 +225,11 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   script bytes has the same rule in three steps: `FirstPush` reads the one
   push a classifier needs, `Fields` reads the pushes leniently, and
   `Script` rebuilds the one canonical script from them, to be compared byte
-  for byte with what was read.
+  for byte with what was read. `Loose` is what go-sdk's decoder read of a
+  script through v1.7.6, for a reader that must learn whose a script is
+  before `CheckCanonical` refuses it: from v1.7.7 the SDK reads nothing of
+  a script whose key has x at or above the field prime, and such a script
+  of the reader's own is to be refused, not skipped as somebody else's.
 - **`carrier`** owns the carrier transaction: one input spending a funding
   output, one signed PushDrop record output carrying the payload, nLockTime
   4102444800 (2100-01-01) with a non-final input so it cannot be mined, and
@@ -254,7 +258,10 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   replayer brings a chain to another host. `ReadOutput`, `Output.LockedTo`
   and `Output.SignedBy` read a token output and hold it to the canonical
   script and a strict field signature (`CheckDER`, `VerifyField`), and
-  `Spends` lists what a token spends of its parent. The application
+  `Spends` lists what a token spends of its parent. `Mined` answers
+  whether a transaction's proof verifies against the host's headers, and
+  `MinedCheck` keeps a header source that did not answer apart from a proof
+  that fails. The application
   supplies its tags, its record codec, its derivation and its transition
   rules; the package decides no admission.
 - **`keyed`** owns the part of BRC-369 keyed content that every
@@ -407,6 +414,11 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   transaction must verify against the headers, before it is broadcast and
   pooled with its derivation. A payment the network will never mine is a
   `RefusedError`.
+- **`heldpay`** owns a BRC-105 client's side of a payment the server holds
+  for confirmation: `Tap`, a transport that keeps the payment sent and sees
+  a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105
+  headers), and `Mined`, which waits for the payment to mine before the
+  same payment is sent again, paying nothing more.
 - **`payee`** owns the payee's side of those payments, over the purse: the
   payee key (`HomeKey`, the home's root key in `identity.json`, and
   `KeyLine`, `CreateKeyFile` for the host's environment), the ledger a host
@@ -470,7 +482,9 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   that decides on the wire form), `HydratedOutput`, and the optional
   `Replayer` a chain application's lookup service satisfies to repair its
   host's gaps by ordered replay (`ReplayRequest`, `ReplayObject`,
-  `ReplayAnswer`, `Ask`). A host that mounts a module is fed by the
+  `ReplayAnswer`, `Ask`).
+  [overlay-engine](https://github.com/lightwebinc/overlay-engine) is the Go
+  host that mounts modules written to it. A host that mounts a module is fed by the
   [overlay bridge](https://github.com/lightwebinc/overlay-bridge), which
   submits each delivered object to the host's submit route per topic; the
   module sees only this contract.
@@ -479,6 +493,16 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   lacks, and answers the objects to submit in chain order, each token in the
   BEEF of the token and its parent (`chaintoken.TokenBEEF`) with minimal
   paths, its parent first, bounded per call and resumable by a cursor.
+- **`engineask`** owns an application's ask that the overlay engine on its
+  own host carry its topics
+  ([overlay-engine](https://github.com/lightwebinc/overlay-engine)'s
+  `POST /admin/topics`, which answers loopback callers only). An `Asker`
+  holds one ask (an id, a lifetime and the list items it appends to the
+  engine's settings), sends it at once and again at half the lifetime, and
+  does not withdraw it when it stops, so a restart never makes the delivery
+  edge withdraw and grant the topics again. A `Refused` answer (400, 403,
+  404, 405, 413) is asked again only at the refresh interval; any other
+  failure is tried again sooner. Go only.
 - **`resolve`** owns BRC-169 handle resolution and BRC-180 overlay discovery
   under a strict client policy: HTTPS only, system roots only, no proxy,
   redirects only within the origin, bounded bodies. It does not go looking
@@ -584,7 +608,7 @@ Where the library applies it:
 | A BEEF from an overlay host, or kept by the application | `guard.ParseBEEF` walks V1, V2 (with its txid-only entries) and Atomic BEEF allocating nothing, bounds the BUMP count and each BUMP, the transaction count, every input, output and script length by the bytes remaining, refuses trailing bytes, a BEEF of no transactions and a transaction of no inputs, applies the caller's total-size bound, then parses under a `recover`. go-sdk bounds its own counts too from v1.5.2, but the protection does not rest on the pin | `verify.VerifyCarrier`, `funding.Rebuild` |
 | A raw transaction from a node, a wallet or the application's state | `guard.ParseTransaction`, the same walk for one transaction | `funding.Rebuild`, `producer.Payer.Parent` |
 | A node's transaction answer, raw or Extended Format (BRC-30) | `guard.RawTransaction` walks either form the same way, the Extended Format's previous outputs included, and returns the raw form, dropping those outputs | `nodeapi.Asset.TxRaw` |
-| A public key from the wire | `guard.ParsePubKey` takes 33 bytes, prefix 0x02 or 0x03, x below the field prime and on the curve, and nothing else. go-sdk takes a compressed key whose x is at or above the prime and writes it back unreduced, a second encoding of one point | `carrier.Validate`, `bwallet.Counterparty`, `knownkeys`, and every PushDrop lock through `pushdrop.CheckCanonical` |
+| A public key from the wire | `guard.ParsePubKey` takes 33 bytes, prefix 0x02 or 0x03, x below the field prime and on the curve, and nothing else. go-sdk before v1.7.7 took a compressed key whose x is at or above the prime and wrote it back unreduced, a second encoding of one point; the guard is in front of every key whatever the SDK does | `carrier.Validate`, `bwallet.Counterparty`, `knownkeys`, and every PushDrop lock through `pushdrop.CheckCanonical` |
 | A PushDrop lock | `pushdrop.CheckCanonical`: the lock is exactly the script the template writes for its key and fields; go-sdk's decoder reads wider pushes, trailing opcodes and other key encodings as the same fields | `pushdrop.DecodeTagged`, `carrier.Decode`, `carrier.DecodeFunding` |
 | A CBOR record | the decoder checks every declared length against the bytes present before allocating, and bounds nesting at `MaxDepth` | `cbor.DecodeValue` |
 | An application record | `record.Decode` checks the record's own bound before the decoder runs, then the entry count against `MaxKeys`; `Fields.Array` and `Fields.List32` check a list's length before the caller allocates for its elements | `record` |
