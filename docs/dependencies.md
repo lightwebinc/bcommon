@@ -95,8 +95,7 @@ unchanged between the two versions.
 | `wallet.Protocol` and `wallet.Counterparty` marshal as BRC-100 JSON when passed by value | v1.7.9 | None: the library does not marshal them |
 
 The SDK's own requirements move with it: go-whatsonchain v1.4.0 and
-golang.org/x/net v0.63.0. The move was made to keep the applications on the
-latest go-sdk release (owner wave, 2026-12-06).
+golang.org/x/net v0.63.0. The move keeps the applications on the latest go-sdk release.
 
 ## Raising the pin
 
