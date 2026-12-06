@@ -53,10 +53,12 @@ func TokenBEEF(token, parent *transaction.Transaction) ([]byte, error) {
 
 // flagBoth marks a and b as txids at the lowest level of a merged path.
 // When the two are each other's sibling, each path lists the other's txid
-// as a plain hash, and merging keeps one element for each offset, so one
-// of the two flags would be lost and the path would no longer be the union
-// of the two minimal paths (MergedPath). In every other case both are
-// flagged already and nothing changes.
+// as a plain hash, and go-sdk through v1.7.10 kept one element for each
+// offset when merging, so one of the two flags was lost and the path was no
+// longer the union of the two minimal paths (MergedPath). go-sdk from
+// v1.7.11 keeps both flags; this stays so the result does not depend on the
+// SDK's merge. In every other case both are flagged already and nothing
+// changes.
 func flagBoth(mp *transaction.MerklePath, a, b chainhash.Hash) {
 	if len(mp.Path) == 0 {
 		return

@@ -358,16 +358,15 @@ func chaintokens(parts *txParts) (*chaintokenVector, error) {
 	if !bytes.Equal(sdkShared.Bytes(), sharedMerged.Bytes()) && !bytes.Equal(sdkShared.Bytes(), sharedTrimmed.Bytes()) {
 		return nil, fmt.Errorf("go-sdk merges two paths of one block into neither union: %x", sdkShared.Bytes())
 	}
-	// Two txids that are each other's sibling: go-sdk keeps one element
-	// for each offset, the token path's, which lists the parent as a plain
-	// hash, so the merged path flags the token alone. A replayer flags
-	// both, which is the union.
+	// Two txids that are each other's sibling: go-sdk through v1.7.10
+	// keeps one element for each offset, the token path's, which lists the
+	// parent as a plain hash, so the merged path flags the token alone.
+	// From v1.7.11 go-sdk keeps a txid flag set on either input and flags
+	// both. A replayer flags both, which is the union, whichever go-sdk
+	// merged the paths.
 	sdkSibling, err := sdkMerge(bSibling.minimal(2), bSibling.minimal(3))
 	if err != nil {
 		return nil, err
-	}
-	if bytes.Equal(sdkSibling.Bytes(), siblingMerged.Bytes()) {
-		return nil, fmt.Errorf("go-sdk now flags both siblings when it merges: the case no longer exercises the difference")
 	}
 	for _, e := range sdkSibling.Path[0] {
 		if *e.Hash == cid || *e.Hash == uid {
@@ -540,6 +539,10 @@ func chaintokens(parts *txParts) (*chaintokenVector, error) {
 		"the first token of a chain: its parent is the coin it spends":                            create,
 		"the token then the parent: the subject is the parent, which spends nothing of the other": create,
 	}
+	// Cases the SDK refuses as a BEEF when it reads the bytes, so they are
+	// refused before any shape: a level of a path listing one offset twice
+	// (go-sdk from v1.7.11, as @bsv/sdk does).
+	refusedAtRead := map[string]bool{"the parent's path listing one leaf twice": true}
 	for _, c := range shapes {
 		subject := subjectOf[c.shape]
 		if t, ok := otherSubject[c.name]; ok {
@@ -547,6 +550,9 @@ func chaintokens(parts *txParts) (*chaintokenVector, error) {
 		}
 		row := shapeCase{Name: c.name, Shape: c.shape, Reads: true, Accept: c.accept, SubjectTxid: subject.TxID().String(),
 			Spends: c.spends, Mined: c.mined, BeefHex: hex.EncodeToString(c.beef)}
+		if refusedAtRead[c.name] {
+			row.Reads, row.SubjectTxid = false, ""
+		}
 		if c.parent != nil {
 			row.ParentTxid = c.parent.String()
 		}

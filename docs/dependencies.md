@@ -28,7 +28,7 @@ in [NOTICE](../NOTICE), with their licenses, and their full texts are in
 `LICENSE-THIRD-PARTY`, which `make licences-update` regenerates from what the
 packages actually link and `make licences` checks is current.
 
-## Why go-sdk is pinned at exactly v1.7.8
+## Why go-sdk is pinned at exactly v1.7.11
 
 The pin is exact rather than a minimum because minimal version selection
 takes the higher of two requirements. A raised pin here would silently change
@@ -79,6 +79,23 @@ The move was made because go-overlay-services v1.3.10 requires go-sdk
 v1.7.8, so an overlay host that mounts an application's module already builds
 that application on v1.7.8. Pinning it here has the applications test on the
 SDK they run on.
+
+## What moving from v1.7.8 to v1.7.11 changed
+
+One refusal moves earlier for a reader of this library's objects (the first
+row). No derivation, signature or encoding changed: every vector's bytes are
+what v1.7.8 produced. The SDK's `spv` package, script interpreter, keys and signature hashes are
+unchanged between the two versions.
+
+| Change in go-sdk | From | Effect here |
+| --- | --- | --- |
+| A merkle path with a repeated offset in one level is refused when parsed, and `MerklePath.Combine` refuses such a path, and a merge that would leave a leaf no longer proving the root, instead of keeping the last entry | v1.7.11 | `chaintoken.ReadWire` refuses a BEEF holding such a path as a BEEF, before any shape, as the TypeScript reader already did: in `chaintoken-v1.json` the case "the parent's path listing one leaf twice" now reads false (it was never accepted). `chaintoken` combines a token's proof with its parent's through `Combine`, so a pair whose proofs conflict is now an error where v1.7.8 merged them. The SDK's `Transaction.BEEF` and `AtomicBEEF` combine the proofs of ancestors mined in one block the same way, so where `funding`, `purse` and `producer` write a BEEF, ancestor proofs that conflict are now an error too. The SDK's merge now keeps a txid flag set on either path, so the sibling case the vector generator checks merges to the union |
+| `Beef.MergeBump` returns an error with the index (a signature change), and `MergeTransaction` and `MergeBeef` stop at a refused proof | v1.7.11 | None directly: the library calls none of them |
+| The BRC-103 peer refuses a message whose sender is not the session's peer (a general message, and the initial response and certificate messages of a session bound to a peer); the HTTP transport takes an empty reply to a message after the first; the HTTP client handshakes again once when a server has dropped its session | v1.7.9 to v1.7.11 | `termsroute` and devkit's `paidhost` gain the sender check from the SDK; their tests pass unchanged |
+| `wallet.Protocol` and `wallet.Counterparty` marshal as BRC-100 JSON when passed by value | v1.7.9 | None: the library does not marshal them |
+
+The SDK's own requirements move with it: go-whatsonchain v1.4.0 and
+golang.org/x/net v0.63.0. The move keeps the applications on the latest go-sdk release.
 
 ## Raising the pin
 
