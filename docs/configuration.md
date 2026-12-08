@@ -504,6 +504,45 @@ carries no authentication. A remote wallet is reached through a tunnel.
 `timeout` bounds each call; 0 means none. `Serve(w)` returns the handler for
 the other end.
 
+## Wallet over JSON: `jsonwallet`
+
+`Dial(originator, base, timeout)` connects to a BRC-100 wallet over the JSON
+form of its HTTP interface, which a desktop wallet application serves on
+`http://127.0.0.1:3321` by default. `base` is held to the same loopback
+rule as the wire. The originator is sent in both the `Origin` and the
+`Originator` header, as a scheme and host (`http://` is assumed for a bare
+name); the originator argument of each call is not used.
+
+`Open(originator, url, timeout)` is the one call an application makes for
+its wallet URL setting:
+
+| URL | Wallet |
+|---|---|
+| `json+http://127.0.0.1:3321` | a desktop wallet application, by `Dial` |
+| `http://127.0.0.1:3301` | a service wallet on the wire, by `wirewallet.Dial` |
+
+## Context keys: `contextkey`
+
+`Derive(ctx, wallet, originator, label)` answers the key of one context:
+`Key.Public` is what a record names and `Key.Wallet` signs and derives
+under it. The wallet argument needs `CreateHMAC` alone, so any
+`wallet.Interface` serves. There is nothing to configure: the protocol, key
+id, message and label grammar are fixed, in
+[context-keys.md](context-keys.md). `From` takes a protocol, key id and
+message for a key an application made this way before the package existed.
+
+## References: `principal`
+
+| `Resolver` field | Default | |
+|---|---|---|
+| `Aliases` | none | the person's alias file as `Aliases(reader)` read it: one alias a line, then a key or a name |
+| `Pins` | none | the person's pin file (`knownkeys.Load`); a pinned name is answered from it and its domain is not asked |
+| `Names` | none: a name that is not pinned is `ErrNoNames` | what asks a name's domain; `Domain(resolve.NewHTTPClient(timeout))` is the library's |
+| `AlwaysAsk` | false | ask the domain even for a pinned name, and refuse an answer that differs from the pin (`ErrPinMismatch`) |
+
+`Parse` reads a reference and asks nobody: 66 hexadecimal digits are a key,
+text with an `@` is a name, anything else is an alias.
+
 ## Node API: `nodeapi`
 
 ### `nodeapi.RPC`

@@ -2,10 +2,9 @@
 // binary substrate both SDKs implement, and answers the one question an
 // application asks a wallet before anything else: whose identity is this.
 //
-// The wire is the only remote substrate here. The SDK's JSON substrate
-// serializes the derivation arguments wrongly (a value receiver meets a
-// pointer MarshalJSON) and drops action options, and both failures are
-// silent; the wire is one serializer on both ends.
+// The wire is what a service wallet serves: one serializer on both ends.
+// The JSON form of the same interface, which a desktop wallet application
+// serves, is package jsonwallet.
 package wirewallet
 
 import (

@@ -256,6 +256,8 @@ rather than by one of them.
 | Key id | `receipt` | That signature's key id |
 | Record magic | `azr` `0x01` | A decision receipt, version 1 |
 | Tag prefix | `az` | Held by the library for the records it defines itself; no application assigns under it |
+| Protocol | `[2, "bstack context key"]`, key id `1` | The wallet HMAC (counterparty self) a context key is made from (`contextkey`, [context-keys.md](context-keys.md)): one key for each context of a principal, tied to the others by the wallet alone |
+| Domain string | `bstack context key v1` and a line feed | Begins the data of that HMAC; the context's label follows it |
 
 A decision receipt is the record of an evaluation, never an authority: it
 proves what a service decided and from what, and holding one grants nothing

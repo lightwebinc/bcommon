@@ -45,6 +45,8 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `nodeapi` | The chain views an application reads (transactions, proofs, spends, known) as narrow interfaces, over a Teranode JSON-RPC and asset API client or WhatsOnChain, picked per method from a specification, with every proof checked against the caller's headers |
 | `bwallet` | An embedded BRC-100 wallet backend and coin pool, a Signer, BRC-29 derivations, and the import of a funding payment from the user's wallet BEEF or by txid, keyed by an application profile |
 | `wirewallet` | A BRC-100 wallet over the wallet wire, loopback only, and a handler that serves one |
+| `jsonwallet` | A BRC-100 wallet over the JSON form of its HTTP interface, as a desktop wallet application serves it, loopback only; and `Open`, which takes either kind of wallet from one URL setting |
+| `contextkey` | A key for one context (a zone, a site, a membership) from any BRC-100 wallet by one HMAC, so that a principal's units cannot be tied to each other or to its identity key; the protocol and label grammar are in [docs/context-keys.md](docs/context-keys.md) |
 | `publish` | The settlement leg (EF to an ingress, hex to a node RPC, arcade by default, ARC) and the BEEF object leg to an overlay host, which never share a socket, plus a transition journal |
 | `producer` | A producer's orchestration: fee inputs and change from a coin pool, settlement, the funding-tree lifecycle, the one kept copy of each unproven transaction, and proof collection that republishes what has mined |
 | `chainview` | Whether a transaction can still mine: a settlement leg's error read as a definitive refusal or as transient, and the input another transaction spent |
@@ -67,6 +69,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `authz` | The record of one authorization decision: a signed receipt naming the subject, the organization token it rested on and the grants and policy records it was decided against, under the library's own `[1, "authz decision"]` protocol; evidence, never authority |
 | `resolve` | BRC-169 handle resolution and BRC-180 overlay discovery, under a strict HTTPS client policy, and the BRC-52 handle certificate checked against the domain's certifier key and a revocation source |
 | `knownkeys` | The grammar and store of a pinned-key file: pin, rotate, retire, forget |
+| `principal` | What a person typed where a key is wanted: a key, a name (`handle@domain`) or an alias from the person's own file, resolved at the client in the order that tells a domain the least |
 | `verify` | The refusal vocabulary, SPV verdicts on one transaction, and the carrier check a reader runs |
 | `termsafe` | Text someone else wrote, filtered before it reaches a terminal, and the same rules checked before a producer publishes text |
 | `sanitize` | The renderer filter: four ordered character rules over a pinned Unicode 15.1 emoji table, which a terminal and a web renderer apply alike before they show text someone else wrote |
@@ -105,7 +108,7 @@ Its commands' flags are in [devkit/README.md](devkit/README.md).
 Go, pinned to an exact tag, the latest in [docs/versioning.md](docs/versioning.md):
 
 ```bash
-go get github.com/lightwebinc/bcommon@v0.48.0
+go get github.com/lightwebinc/bcommon@v0.49.0
 ```
 
 TypeScript: the package is packed from the same tag and vendored, so the
@@ -113,10 +116,10 @@ application's lockfile pins its bytes, and the application supplies the
 `@bsv/sdk` peer at the exact version the package names:
 
 ```bash
-git clone --depth 1 --branch v0.48.0 https://github.com/lightwebinc/bcommon
-cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.48.0.tgz
+git clone --depth 1 --branch v0.49.0 https://github.com/lightwebinc/bcommon
+cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.49.0.tgz
 # in the application, with the tarball copied to vendor/
-npm install ./vendor/lightwebinc-bcommon-0.48.0.tgz @bsv/sdk@4.1.2
+npm install ./vendor/lightwebinc-bcommon-0.49.0.tgz @bsv/sdk@4.1.2
 ```
 
 ## Usage
