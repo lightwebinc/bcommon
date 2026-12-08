@@ -195,3 +195,40 @@ func TestTransientAnswersAreNotRefusals(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// TestKeepReplaces: a replacing ask waits for the replaced one to stop, is
+// sent, sent once more after the settle, and then kept by Run.
+func TestKeepReplaces(t *testing.T) {
+	e := &engine{}
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+	mk := func() *Asker {
+		return &Asker{URL: srv.URL, ID: "x", TTL: time.Hour, Settings: map[string][]string{"OVERLAY_TOPICS": {"tm_x"}}}
+	}
+	ctx1, stop1 := context.WithCancel(t.Context())
+	first := keep(ctx1, mk(), nil, 50*time.Millisecond)
+	waitFor(t, func() bool { return e.count() == 1 })
+
+	ctx2, stop2 := context.WithCancel(t.Context())
+	second := keep(ctx2, mk(), first, 50*time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
+	if n := e.count(); n != 1 {
+		t.Fatalf("%d asks while the replaced ask still runs, want 1", n)
+	}
+	stop1()
+	<-first
+	// The new ask, then Run.s first after the settle.
+	waitFor(t, func() bool { return e.count() == 3 })
+	stop2()
+	<-second
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatal("timed out")
+}
