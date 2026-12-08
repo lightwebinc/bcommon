@@ -54,7 +54,8 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `heldpay` | A BRC-105 client's side of a payment the server holds for confirmation: a transport tap that keeps the payment sent and sees a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105 headers), and a wait for the payment to mine before the same payment is sent again |
 | `payeecmd` | The payee verbs of an application's command line, `payee key` and `payee settle`, with their flags, help and words, bound to the application's own flag set, streams, exit codes and home |
 | `acceptance` | The value discriminator for an incoming payment: fast on SPV, the receiver's own broadcast and the network's verdict at or below a threshold, held for a proof above it, bounded per payer and in total, and a monitor that flags a payer whose fast payment is lost |
-| `headers` | A chain tracker over WhatsOnChain, chaintracks, block-headers-service, arcade's header server or an [overlay-bridge](https://github.com/lightwebinc/overlay-bridge), checking proof of work |
+| `headers` | A chain tracker over WhatsOnChain, chaintracks, block-headers-service, arcade's header server or an [overlay-bridge](https://github.com/lightwebinc/overlay-bridge), checking proof of work; and the rule a module on an overlay host reads its header source by |
+| `chaincfg` | What a program reads the chain through, built from its configuration: the chain view, the header source and the tip, the settlement leg and the miner fee policy, with the zero-infrastructure defaults; and the import of a payment from the user's wallet into the program's coin pool |
 | `engineask` | An application's ask that the overlay engine on its host ([overlay-engine](https://github.com/lightwebinc/overlay-engine)) carry its topics (`POST /admin/topics`, Go only): one ask kept alive at half its lifetime, a refusal (the engine does not allow a key, an item, the lifetime or one more ask) told from a failure that passes, and no withdrawal on stop, so a restart never makes the delivery edge withdraw and grant the topics again |
 | `hostset` | Host sources and quorum fan-out across the addresses behind one overlay host |
 | `lookup` | A BRC-24 lookup client for output-list answers |
@@ -102,7 +103,7 @@ Its commands' flags are in [devkit/README.md](devkit/README.md).
 Go, pinned to an exact tag, the latest in [docs/versioning.md](docs/versioning.md):
 
 ```bash
-go get github.com/lightwebinc/bcommon@v0.42.0
+go get github.com/lightwebinc/bcommon@v0.43.0
 ```
 
 TypeScript: the package is packed from the same tag and vendored, so the
@@ -110,10 +111,10 @@ application's lockfile pins its bytes, and the application supplies the
 `@bsv/sdk` peer at the exact version the package names:
 
 ```bash
-git clone --depth 1 --branch v0.42.0 https://github.com/lightwebinc/bcommon
-cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.42.0.tgz
+git clone --depth 1 --branch v0.43.0 https://github.com/lightwebinc/bcommon
+cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.43.0.tgz
 # in the application, with the tarball copied to vendor/
-npm install ./vendor/lightwebinc-bcommon-0.42.0.tgz @bsv/sdk@4.1.2
+npm install ./vendor/lightwebinc-bcommon-0.43.0.tgz @bsv/sdk@4.1.2
 ```
 
 ## Usage

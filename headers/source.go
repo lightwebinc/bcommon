@@ -154,3 +154,31 @@ func NewSource(spec string) (*Client, error) {
 	}
 	return &Client{Base: base, Kind: kind, Network: network}, nil
 }
+
+// HostSourceEnv is the setting an overlay host names its own chain tracker
+// by. A module on the host checks proofs against it when it has no source
+// of its own and this one is native.
+const HostSourceEnv = "OVERLAY_CHAIN_TRACKER_URL"
+
+// ModuleSource is the header source a module on an overlay host checks
+// proofs against: the setting named own when it is set, else the host's
+// (HostSourceEnv) when that is a native source. Both are native: a base URL
+// that answers /v1/root/<height> and /v1/tip, as an overlay bridge and a
+// header tracker on the host do. A specification with a kind (woc:main,
+// chaintracks:URL ...) is not a native source and is not taken from the
+// host's setting, which other programs read in their own dialect.
+//
+// Every module reads its source by this rule, so one host sets one variable
+// and each module can still be pointed elsewhere.
+func ModuleSource(getenv func(string) string, own string) (string, error) {
+	if v := strings.TrimSpace(getenv(own)); v != "" {
+		if httpURL(v) != nil {
+			return "", fmt.Errorf("%w: %s: %q is not an http or https URL", ErrSource, own, v)
+		}
+		return v, nil
+	}
+	if v := strings.TrimSpace(getenv(HostSourceEnv)); v != "" && httpURL(v) == nil {
+		return v, nil
+	}
+	return "", fmt.Errorf("%w: %s is required: a native header source (/v1/root/<height>, /v1/tip) that proofs are checked against; %s is not one", ErrSource, own, HostSourceEnv)
+}

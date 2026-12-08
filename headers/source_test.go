@@ -267,3 +267,29 @@ func TestA429IsRetriedAndAProvenRootIsReused(t *testing.T) {
 		t.Fatalf("service asked %d times, want 2", calls)
 	}
 }
+
+func TestModuleSource(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+		want string
+		bad  string
+	}{
+		{name: "its own", env: map[string]string{"APP_HEADERS_URL": " http://127.0.0.1:8090 ", HostSourceEnv: "http://127.0.0.1:1"}, want: "http://127.0.0.1:8090"},
+		{name: "the host's", env: map[string]string{HostSourceEnv: "http://127.0.0.1:8090"}, want: "http://127.0.0.1:8090"},
+		{name: "its own is not a URL", env: map[string]string{"APP_HEADERS_URL": "woc:main", HostSourceEnv: "http://127.0.0.1:8090"}, bad: "APP_HEADERS_URL"},
+		{name: "the host's has a kind", env: map[string]string{HostSourceEnv: "chaintracks:https://headers.example.net/v2"}, bad: "is required"},
+		{name: "neither", env: map[string]string{}, bad: "is required"},
+	} {
+		got, err := ModuleSource(env(c.env), "APP_HEADERS_URL")
+		switch {
+		case c.bad != "":
+			if !errors.Is(err, ErrSource) || !strings.Contains(err.Error(), c.bad) {
+				t.Errorf("%s: %v, want %q", c.name, err, c.bad)
+			}
+		case err != nil || got != c.want:
+			t.Errorf("%s: %q %v, want %q", c.name, got, err, c.want)
+		}
+	}
+}
