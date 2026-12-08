@@ -37,6 +37,8 @@ func TestParse(t *testing.T) {
 		{"host:localhost", "host", "localhost"},
 		{"host:192.0.2.7", "host", "192.0.2.7"},
 		{"host:[2001:DB8::1]", "host", "2001:db8::1"},
+		{"host:2001:0db8:0::0001", "host", "2001:db8::1"},
+		{"host:::ffff:192.0.2.7", "host", "192.0.2.7"},
 		{"site:" + hex32, "site", hex32},
 		{"site:my-bucket", "site", "my-bucket"},
 	}
@@ -217,5 +219,62 @@ func TestRefreshNeverFailsOpen(t *testing.T) {
 	l.Refresh()
 	if l.Problems() != 0 || !l.Has("site", "shoe") {
 		t.Fatal("a list that can be read again is")
+	}
+}
+
+// An entry and a check meet in one form, whatever the spelling of either.
+func TestACheckIsMadeInTheEntrysForm(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "deny.txt")
+	write(t, path, strings.Join([]string{
+		"host:WWW.Example.com.",
+		"host:[2001:db8::1]",
+		"host:192.0.2.7",
+		"domain:Example.ORG.",
+		Hashed("host", "hidden.example.net"),
+	}, "\n"))
+	l, err := Open(path, Options{})
+	if err != nil || l.Problems() != 0 {
+		t.Fatalf("%v, %d problem(s)", err, l.Problems())
+	}
+	for _, host := range []string{"www.example.com", "WWW.EXAMPLE.COM.", "2001:db8::1", "[2001:DB8:0::1]", "192.0.2.7", "::ffff:192.0.2.7", "Hidden.Example.NET."} {
+		if !l.Has("host", host) {
+			t.Errorf("host %q is not refused", host)
+		}
+	}
+	if l.Has("host", "www.example.com:8480") {
+		t.Error("a port is the caller's to take off")
+	}
+	if !l.Has("domain", "example.org.") || !l.HasDomain("A.example.org.") {
+		t.Error("a domain with its trailing dot")
+	}
+}
+
+// owner: and key: are one entry under two names: a reader that acts on
+// either is refused by both.
+func TestAKeyHasTwoNames(t *testing.T) {
+	other := "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+	third := "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+	path := filepath.Join(t.TempDir(), "deny.txt")
+	write(t, path, "key:"+key33+"\nowner:"+other+"\n"+Hashed("key", third)+"\n")
+	for _, acts := range [][]string{nil, {"owner", "h"}, {"key", "h"}} {
+		l, err := Open(path, Options{Acts: acts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{key33, other, third} {
+			if !l.Has("owner", k) || !l.Has("key", strings.ToUpper(k)) || !l.HasKey(k) {
+				t.Errorf("acts %v: key %s is not refused under both names", acts, k[:8])
+			}
+		}
+		if by, entry := l.Match("owner", key33); by != "owner" || entry != "key:"+key33 {
+			t.Errorf("acts %v: by %q entry %q, want the kind asked and the line's entry", acts, by, entry)
+		}
+		if by, _ := l.Match("owner", third); by != "h" {
+			t.Errorf("acts %v: a hashed key under its other name: by %q", acts, by)
+		}
+	}
+	none, err := Open(path, Options{Acts: []string{"root"}})
+	if err != nil || none.HasKey(key33) || !none.Empty() {
+		t.Errorf("a reader of neither name: %v", err)
 	}
 }

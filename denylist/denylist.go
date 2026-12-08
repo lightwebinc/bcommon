@@ -10,7 +10,8 @@
 //	site:<id>      a site, by its identifier or its bucket's name
 //	host:<name>    a front-door name
 //	owner:<hex>    a key: everything that key owns or wrote
-//	key:<hex>      the same, as a zone renderer spells it
+//	key:<hex>      the same entry by its other name: a reader that acts
+//	               on either acts on both
 //	root:<hex>     an object, by its closure root
 //	sha256:<hex>   an object, by its content hash
 //	origin:<hex>   a zone, by its origin's identifier
@@ -77,8 +78,7 @@ func name(s string) bool {
 
 // Parse reads one line of a list: the kind and the value of its entry in
 // lower case, both empty for a line with no entry, or ErrEntry with why.
-// The value is in the one form a check is made by: a name without its
-// trailing dot, an address without brackets.
+// The value is in the form Normal gives, the one form a check is made by.
 func Parse(line string) (kind, value string, err error) {
 	// No value of any kind holds a #: everything from one on is a comment.
 	if i := strings.IndexByte(line, '#'); i >= 0 {
@@ -103,17 +103,15 @@ func Parse(line string) (kind, value string, err error) {
 			return "", "", fmt.Errorf("%w: %s: is a compressed public key, 66 hexadecimal digits", ErrEntry, kind)
 		}
 	case "domain":
-		value = strings.TrimSuffix(value, ".")
+		value = Normal(kind, value)
 		if !name(value) {
 			return "", "", fmt.Errorf("%w: domain: is a DNS name", ErrEntry)
 		}
 	case "host":
 		// A front door is asked for by a name or, on a host with none,
 		// by its address.
-		value = strings.TrimSuffix(value, ".")
-		if a, err := netip.ParseAddr(strings.Trim(value, "[]")); err == nil {
-			value = a.String()
-		} else if !name(value) {
+		value = Normal(kind, value)
+		if _, err := netip.ParseAddr(value); err != nil && !name(value) {
 			return "", "", fmt.Errorf("%w: host: is a DNS name or an address", ErrEntry)
 		}
 	case "site":
@@ -125,6 +123,36 @@ func Parse(line string) (kind, value string, err error) {
 		return "", "", fmt.Errorf("%w: kind %q is not one of %s", ErrEntry, kind, strings.Join(Kinds, ", "))
 	}
 	return kind, value, nil
+}
+
+// Normal is a value in the one form an entry holds it and a check is made
+// by: lower case, a name without its trailing dot, an address without
+// brackets and in its shortest spelling. A port is not part of a host: the
+// caller takes it off.
+func Normal(kind, value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch kind {
+	case "domain":
+		value = strings.TrimSuffix(value, ".")
+	case "host":
+		value = strings.TrimSuffix(value, ".")
+		if a, err := netip.ParseAddr(strings.Trim(value, "[]")); err == nil {
+			value = a.Unmap().String()
+		}
+	}
+	return value
+}
+
+// alias is the other name of a kind that has two: an owner: entry and a
+// key: entry name the same key.
+func alias(kind string) string {
+	switch kind {
+	case "owner":
+		return "key"
+	case "key":
+		return "owner"
+	}
+	return ""
 }
 
 // Hashed is the h: form of an entry: the SHA-256 of "kind:value" in lower
@@ -178,7 +206,8 @@ func Open(path string, opts Options) (*List, error) {
 }
 
 func (l *List) acts(kind string) bool {
-	return len(l.opts.Acts) == 0 || slices.Contains(l.opts.Acts, kind)
+	return len(l.opts.Acts) == 0 || slices.Contains(l.opts.Acts, kind) ||
+		(alias(kind) != "" && slices.Contains(l.opts.Acts, alias(kind)))
 }
 
 func (l *List) load() error {
@@ -315,21 +344,31 @@ func (l *List) Empty() bool {
 }
 
 // Match reports whether kind:value is on the list, by its entry or by its
-// h: form. by is the kind that matched ("h" for a hashed entry) and entry
-// the entry as the list holds it; both are empty when nothing matched.
+// h: form; value is taken in any spelling Normal reads. A key is matched
+// under both of its names. by is the kind asked ("h" for a hashed entry)
+// and entry the entry as the list holds it; both are empty when nothing
+// matched.
 func (l *List) Match(kind, value string) (by, entry string) {
-	if l == nil || value == "" {
+	if l == nil {
 		return "", ""
 	}
-	e := kind + ":" + strings.ToLower(value)
+	value = Normal(kind, value)
+	if value == "" {
+		return "", ""
+	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	if l.set[e] {
-		return kind, e
-	}
-	if l.hashed {
-		if h := Hashed(kind, value); l.set[h] {
-			return "h", h
+	for _, k := range []string{kind, alias(kind)} {
+		if k == "" {
+			continue
+		}
+		if e := k + ":" + value; l.set[e] {
+			return kind, e
+		}
+		if l.hashed {
+			if h := Hashed(k, value); l.set[h] {
+				return "h", h
+			}
 		}
 	}
 	return "", ""
@@ -343,14 +382,12 @@ func (l *List) Has(kind, value string) bool {
 }
 
 // HasKey reports whether a key is on the list, as owner: or as key:.
-func (l *List) HasKey(key string) bool {
-	return l.Has("owner", key) || l.Has("key", key)
-}
+func (l *List) HasKey(key string) bool { return l.Has("owner", key) }
 
 // HasDomain reports whether domain, or a domain it is under, is on the
 // list.
 func (l *List) HasDomain(domain string) bool {
-	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	domain = Normal("domain", domain)
 	for domain != "" {
 		if l.Has("domain", domain) {
 			return true

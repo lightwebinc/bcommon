@@ -1095,7 +1095,7 @@ kinds it acts on.
 | `site` | a site's identifier (64 hexadecimal digits) or its bucket's name | web node, zone renderer |
 | `host` | a front-door name, or an address | web node, zone renderer |
 | `owner` | a compressed public key, 66 hexadecimal digits | web node, zone renderer, storage provider |
-| `key` | the same as `owner`, as a zone renderer spells it | zone renderer |
+| `key` | the same entry as `owner` by its other name: a reader of either acts on both | web node, zone renderer, storage provider |
 | `root` | an object's closure root, 64 hexadecimal digits | web node, storage provider |
 | `sha256` | an object's content hash, 64 hexadecimal digits | web node, storage provider |
 | `origin` | a zone origin's identifier, 64 hexadecimal digits | zone renderer |
@@ -1110,7 +1110,9 @@ kinds it acts on.
 A line that is not an entry is a problem of the list (`Problems`, and
 `Report` once for each load, with line numbers); every other line applies.
 `Refresh` reads the file again when its time or size changed; a file that
-cannot be read leaves the last list in force.
+cannot be read leaves the last list in force. A check takes its value in
+any spelling an entry may have (upper case, a name's trailing dot, an
+address in brackets or written long); a port is the caller's to take off.
 
 ## Engine topic asks: `engineask.Asker`
 
