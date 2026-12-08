@@ -72,6 +72,9 @@ type Client struct {
 	// its bridge for the same few heights thousands of times a second.
 	mu    sync.Mutex
 	roots map[uint32]keptRoot
+	// rootGen counts the times the kept roots were dropped: a root asked
+	// for before a drop is not kept after it.
+	rootGen uint64
 }
 
 type keptRoot struct {
@@ -257,6 +260,7 @@ func (c *Client) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash,
 	if hit, ok := c.keptRoot(height); ok && (hit == *root || c.Kind != Native) {
 		return hit == *root, nil
 	}
+	gen := c.rootGeneration()
 	if c.Kind != Native {
 		h, err := c.fullHeader(ctx, height)
 		if err != nil || h == nil {
@@ -267,7 +271,7 @@ func (c *Client) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash,
 		if err := h.check(height, c.minDifficulty()); err != nil {
 			return false, err
 		}
-		c.keepRoot(height, h.Root)
+		c.keepRootSince(gen, height, h.Root)
 		return h.Root == *root, nil
 	}
 	var answer struct {
@@ -295,7 +299,7 @@ func (c *Client) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash,
 	if err != nil {
 		return false, fmt.Errorf("header service: merkleRoot for height %d: %w", height, err)
 	}
-	c.keepRoot(height, *got)
+	c.keepRootSince(gen, height, *got)
 	return *got == *root, nil
 }
 
@@ -312,8 +316,32 @@ func (c *Client) keptRoot(height uint32) (chainhash.Hash, bool) {
 }
 
 func (c *Client) keepRoot(height uint32, root chainhash.Hash) {
+	c.keepRootSince(c.rootGeneration(), height, root)
+}
+
+func (c *Client) rootGeneration() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.rootGen
+}
+
+// dropRoots forgets every kept root, and any being asked for now.
+func (c *Client) dropRoots() {
+	c.mu.Lock()
+	c.roots = nil
+	c.rootGen++
+	c.mu.Unlock()
+}
+
+// keepRootSince keeps a root asked for at generation gen, unless the kept
+// roots were dropped since: an answer from before a reorganisation was
+// known is not kept past it.
+func (c *Client) keepRootSince(gen uint64, height uint32, root chainhash.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.rootGen {
+		return
+	}
 	if c.roots == nil || len(c.roots) >= rootCacheMax {
 		c.roots = map[uint32]keptRoot{}
 	}
