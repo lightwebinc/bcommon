@@ -1040,6 +1040,22 @@ heights are kept); a height the source does not hold yet is asked again.
 A bridge's kept root that does not match the one asked about is asked for
 again, so a reorganized tip does not fail a good proof.
 
+`Client.Follow(ctx, every, fn)` reports the source's tip as it stands and
+then each time it changes, until `ctx` ends.
+
+| Source | How a new tip is learned |
+|---|---|
+| a native source that serves `GET /v1/tip/stream` (a header daemon) | its stream of server-sent events, and an ask every interval |
+| `chaintracks:` | its `GET /tip/stream`, and an ask every interval |
+| every other kind, and a native source with no stream (404, 405 or 501) | an ask every interval |
+
+An event is a reason to ask, never an answer: the height `fn` is given is
+the one the source answered. `every` of zero is 30 s. A stream that ends is
+opened again after 5 s. When the tip goes back, changes under one height,
+or the source's event names a reorganization, the kept roots are dropped.
+A failed ask is passed over and asked again; `CurrentHeight` is the health
+check.
+
 Answers are bounded at 1 MiB. Which header source a reader trusts is the
 security decision behind every proof it checks. A bridge's `/v1` answers
 carry no header fields and are taken as given, so point at one that received
