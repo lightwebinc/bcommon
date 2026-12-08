@@ -51,12 +51,12 @@ var _ Change = (*change)(nil)
 
 // app registers the module the way an application does.
 func app() App {
-	return App{Name: "app", New: func(h Host, getenv func(string) string) (Mounted, error) {
+	return App{Name: "app", New: func(h Host, getenv func(string) string) (Built, error) {
 		if getenv("APP_UNITS") == "" {
-			return Mounted{}, errors.New("app: APP_UNITS is not set")
+			return Built{}, errors.New("app: APP_UNITS is not set")
 		}
 		m := &mounted{module: Module{Topics: map[string]TopicManager{}, Lookups: map[string]LookupService{}}, started: make(chan struct{})}
-		return Mounted{
+		return Built{
 			Module:     m.module,
 			Starter:    m,
 			ChangeKeys: []string{"APP_UNITS"},
@@ -134,8 +134,8 @@ func TestChangerAnswersAChangeNoneOrAnError(t *testing.T) {
 // A module with no background work and no change in place is a Module and
 // nothing else.
 func TestMountedNeedsOnlyAModule(t *testing.T) {
-	a := App{Name: "plain", New: func(Host, func(string) string) (Mounted, error) {
-		return Mounted{Module: Module{}}, nil
+	a := App{Name: "plain", New: func(Host, func(string) string) (Built, error) {
+		return Built{Module: Module{}}, nil
 	}}
 	m, err := a.New(nil, env(nil))
 	if err != nil {

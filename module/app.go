@@ -6,7 +6,7 @@ import "context"
 //
 // An application registers its module with a host as one value, an App: the
 // name a host's settings mount it under and the constructor that builds it
-// from the host and the settings. What the constructor answers, a Mounted,
+// from the host and the settings. What the constructor answers, a Built,
 // says everything a host does with a built module beyond mounting its topic
 // managers and lookup services: the background work to run for the module's
 // life (Starter), and the settings the module takes in place on a reload
@@ -25,7 +25,7 @@ type Starter interface {
 }
 
 // Change is a change of settings that a built module takes in place on a
-// reload, without being built again (Mounted.Changer).
+// reload, without being built again (Built.Changer).
 type Change interface {
 	// Module is the module under the new settings. The host merges it
 	// before Apply, and Apply runs only if the merge holds.
@@ -59,9 +59,9 @@ type Change interface {
 // pointer of its own type returns nil itself when that pointer is nil.
 type Changer func(getenv func(string) string) (Change, error)
 
-// Mounted is a built module, as an App's constructor answers it. Only
+// Built is a built module, as an App's constructor answers it. Only
 // Module is required.
-type Mounted struct {
+type Built struct {
 	// Module is the topic managers and lookup services the host mounts.
 	Module Module
 	// Starter runs the module's background work; nil when it has none.
@@ -83,5 +83,5 @@ type App struct {
 	// settings from the host's settings source; the module reads every
 	// setting through it while it is built, so the host knows what the
 	// module read and builds it again only when one of those changed.
-	New func(h Host, getenv func(string) string) (Mounted, error)
+	New func(h Host, getenv func(string) string) (Built, error)
 }

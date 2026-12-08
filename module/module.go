@@ -106,7 +106,7 @@
 // a host catches up by that replay and never by an unordered
 // synchronization; see replayonly.go), Refusal, Deferral, Refused and
 // Prechecker (a manager's verdict as a host reads it, and a verdict begun
-// before the topic's lock; see refusal.go), and App with Mounted, Starter,
+// before the topic's lock; see refusal.go), and App with Built, Starter,
 // Changer and Change (a module as a host registers it, its background work
 // and the settings it takes in place on a reload; see app.go). None is in
 // the table above, and the test does not ask for one.
