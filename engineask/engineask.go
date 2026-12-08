@@ -219,9 +219,11 @@ const settle = 12 * time.Second
 // it has stopped. An application whose items change builds a new Asker with
 // the same id and hands Keep the channel the replaced one's Keep returned
 // (after; nil when there is none): Keep waits for the replaced ask to stop,
-// sends the new ask, and starts a.Run a little later, so that the ask is
-// sent once more after a late ask of the replaced one could have put the
-// old items back.
+// sends the new ask, and when the engine took it starts a.Run a little
+// later, so that the ask is sent once more after a late ask of the
+// replaced one could have put the old items back. An ask the engine did
+// not take goes straight to a.Run, which retries. The caller makes sure
+// after is closed: Keep waits for it whatever happens to ctx.
 func Keep(ctx context.Context, a *Asker, after <-chan struct{}) <-chan struct{} {
 	return keep(ctx, a, after, settle)
 }

@@ -217,7 +217,7 @@ func TestKeepReplaces(t *testing.T) {
 	}
 	stop1()
 	<-first
-	// The new ask, then Run.s first after the settle.
+	// The new ask, then Run's first after the settle.
 	waitFor(t, func() bool { return e.count() == 3 })
 	stop2()
 	<-second

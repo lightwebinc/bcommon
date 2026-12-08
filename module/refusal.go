@@ -18,9 +18,11 @@ type Refusal interface {
 // Deferral is an error a topic manager returns for an object it cannot
 // decide yet: a parent that has not arrived, a proof against a header the
 // host does not hold yet, a time that has not come. It is not a verdict on
-// the object and not a fault of the host: a host answers it as "not yet",
-// and both the publisher and the host's catch-up may offer the object
-// again.
+// the object and not a fault of the host: a host that knows Deferral
+// answers it as "not yet", and both the publisher and the host's catch-up
+// may offer the object again. A host that does not know it treats the
+// error as any other a manager returns, a fault of its own, and retries:
+// nothing is lost either way.
 type Deferral interface {
 	error
 	Deferred() bool
