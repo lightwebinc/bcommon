@@ -51,7 +51,11 @@ an edit.
   letters and underscores only, no leading, trailing or doubled underscore,
   and at most 50 characters, suffix included. A reader never identifies such
   a topic by its readable part alone; it holds the whole name, suffix and
-  all.
+  all. A topic for one unit of an application (a site, a zone) may instead
+  be named by an identifier derived from the unit itself, `tm_<name>_<id>`:
+  the identifier is the entropy, nobody chooses it, and whoever holds the
+  unit's identifier derives the name. Such a name still follows BRC-87
+  unless the application's entry records a departure and the reason for it.
 - **Baskets** start with the application's name.
 - **Certificate types** are BRC-52 type ids, made by BRC-169 section 4.5's
   rule: the standard base64 of SHA-256 of a derivation string. The string
@@ -98,10 +102,15 @@ token and served by overlay hosts. **Frozen** (committed on chain).
 | Key id | `fund` | The embedded wallet's funding key |
 | Tag | `bf` `0x01` | State token (`[tag, commitment]`) |
 | Tag | `bf` `0x02` | Funding-tree output |
+| Tag | `bf` `0x03` | A private store's anchor output |
 | Record magic | `bfr` `0x01` | Committed record, version 1 |
 | Topic | `tm_finger` | Topic manager for tokens, carriers and funding outputs |
 | Lookup service | `ls_finger` | Lookup by identity key and by carrier |
 | Baskets | `bfinger fund`, `bfinger record funding`, `bfinger state`, `bfinger kill tombstone` | Wallet baskets |
+| Protocol | `[1, "bfinger anchor"]`, key id `anchor` | The lock and signature of a private store's anchor, the deliverer's (counterparty anyone) |
+| Protocol | `[1, "bfinger seal"]`, key id `originator` | The originator's signature on a sealed store's head (counterparty anyone) |
+| Protocol | `[1, "bfinger release"]`, key id `release`; `[2, "bfinger release"]` | A release envelope's signature, and its cipher between the two parties |
+| Protocol | `[1, "bfinger delivery"]`, key id `delivery`; `[2, "bfinger delivery"]` | A delivery envelope's signature, and its cipher between the two parties |
 
 ### bgateway
 
@@ -400,6 +409,95 @@ under `[2, "uhrp advertisement"]` with key id `1`, as the SDK has it, and
 pays providers by BRC-29 under `[2, "3241645161d8"]`, each as its
 specification defines it. Its pieces are CHIRP (BRC-167) profile 1 objects,
 whose roots carry no extension.
+bstore-bridge asks `ls_uhrp`, the upstream UHRP lookup service, at an
+overlay host that serves it; the name is upstream's.
+
+### bweb
+
+A web origin on overlay hosts: a site as a chain of mined tokens over a
+bstore bucket, with hosting offers, servers' advertisements, their terms and
+outcome records on carriers.
+**Provisional** (the specification is a draft; nothing is frozen).
+
+| Kind | Value | Use |
+|---|---|---|
+| Protocol | `[1, "bweb origin"]` | Every bweb derivation (counterparty anyone) and a host's fund key |
+| Key ids | `site`, `site-chain`, `terms`, `hosting`, `serve`, `outcome`, `fund` | The site token, the tree that pays for a chain's first token, a server's terms, a hosting offer, a serving advertisement, an outcome record, the fund key |
+| Tags | `bw` `0x01` to `0x05` | Site token, funding-tree output, hosting output, serving advertisement, terms |
+| Record magic | `bws` `0x01`, `bwt` `0x01`, `bwa` `0x01`, `bwo` `0x01` | Site record, terms, advertisement, outcome |
+| Topics | `tm_bweb_<id>` | One site's topic; `<id>` is the first 56 lowercase hex digits of the site id |
+| Lookup service | `ls_bweb` | Lookup service for every site on a host |
+| Basket | `bweb fund` | A host's wallet basket |
+| Domain strings | `bweb site id v1`, `bweb terms v1`, `bweb abuse report v1`, `bweb abuse action v1` | Hashed into a site id and into a race's commitment; signed in an abuse report and in a desk's action |
+| Permission service label | `bweb` | `bweb/write/<site id>`: publish to the site (borg policy) |
+
+The prefix `bw` is registered to bweb. `0x61`, `0x6f`, `0x73` and `0x74` are
+never assigned as tag type bytes under it, because `bw` followed by one of
+them is the first three bytes of the record magics `bwa`, `bwo`, `bws` and
+`bwt`. `0x00` is not assigned.
+
+bweb owns the `tm_bweb_` topic namespace. **A recorded departure from the
+topic rule:** a site's topic is 64 characters and carries hex digits, where
+BRC-87 allows letters and 50. The owner ruled it on 2026-11-27: one topic
+per site, named by 224 bits of the site id, at the longest name the plane's
+object format carries. A host that enforces BRC-87's form refuses these
+names; overlay-engine does not.
+
+Borrowed, not registered: bweb reads bstore's records and runs its race
+under bstore's identifiers, and pays servers by BRC-29 under
+`[2, "3241645161d8"]`.
+
+### bdns
+
+A DNS zone on overlay hosts: a record set and an origin as chains of mined
+tokens, with attached and host records and leaves pieces on carriers.
+**Provisional** (the specification is a draft; it freezes when the first
+token is minted on a chain that is kept).
+
+| Kind | Value | Use |
+|---|---|---|
+| Protocol | `[1, "bdns records"]` | A record set's derivations (counterparty anyone) |
+| Protocol | `[1, "bdns origin"]` | An origin's derivations (counterparty anyone) |
+| Protocol | `[1, "bdns member"]` | Attached and host records |
+| Protocol | `[1, "bdns fund"]`, key id `fund` | The embedded wallet's funding key |
+| Protocol | `[2, "bdns publisher"]` | The wallet HMAC (counterparty self) a home's publisher key is made from |
+| Key ids | `state`, `chain`, `attach`, `host`, `guard` | The token's lock and field signature; the tree that pays for a chain's first token; an attached record; a host record; a guard's field signature |
+| Tags | `bd` `0x01` to `0x03` | Record set token, funding-tree output, origin token |
+| Tags | `bd` `0x04`, `bd` `0x05` | Retired (version 1's attached and host records); refused, never reassigned |
+| Record magic | `bdr` `0x01`, `bdo` `0x01`, `bda` `0x01`, `bdh` `0x01`, `bdl` `0x01` | Record set, origin, attached record, host record, leaves piece |
+| Topics | `tm_bdns_<id>` | One chain's topic; `<id>` is the first 16 bytes of the chain's identifier written as 28 lowercase letters |
+| Lookup service | `ls_bdns` | Lookup service for every chain on a host |
+| Basket | `bdns fund` | Wallet basket |
+| Domain strings | `bdns record set id v1`, `bdns origin id v1`, `bdns origin commitment v1`, `bdns publisher key v1`, `bdns guard possession v1 ` (with its trailing space) | Hashed into the identifiers and the commitment; the data of the wallet HMAC a publisher key is made from, so that no chain carries the identity key; signed to show possession of a guard key |
+| Permission service label | `bdns` | `bdns/write/<domain>/<name>`: serve behind a name (borg policy) |
+
+The prefix `bd` is registered to bdns. `0x61`, `0x68`, `0x6c`, `0x6f` and
+`0x72` are never assigned as tag type bytes under it, because `bd` followed
+by one of them is the first three bytes of the record magics `bda`, `bdh`,
+`bdl`, `bdo` and `bdr`. `0x00` is not assigned.
+
+bdns owns the `tm_bdns_` topic namespace.
+
+### beefcat
+
+A file through unmined carriers on the plane. Not a member of the family;
+registered so that nothing else takes its names. **Frozen** (beefcat
+`docs/frozen.md`).
+
+| Kind | Value | Use |
+|---|---|---|
+| Protocol | `[1, "beefcat carrier"]` | The carrier's lock (key id `1`) and the fund key (key id `fund`) |
+| Funding tag | `beefcat fund` | A funding-tree output's tag: the whole string, not a two-byte prefix |
+| Chunk magic | `BCAT`, version `1` | The header of a chunk inside a carrier: four letters, outside the record-magic rule because it is not a committed record |
+| Basket | `beefcat fund` | Wallet basket |
+
+beefcat names no topic of its own: a sender and a receiver agree on one.
+
+### overlay-engine
+
+Not an application. Its `anytx` module answers `ls_anytx` (by outpoint, from
+the engine's storage) on whatever topics a host mounts it on; the name is
+recorded here so that no application takes it.
 
 ## Not registered
 
