@@ -172,3 +172,19 @@ func TestAWalletIsHeldToTheWork(t *testing.T) {
 		t.Fatalf("a header that is not 80 bytes: %v %v, want an error", ok, err)
 	}
 }
+
+// A wallet's 200 that carries no header, or no height, is a broken answer,
+// never "not yet" and never a height of zero.
+func TestAWalletsEmptyAnswerIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	ctx := context.Background()
+	if ok, err := client(srv, Wallet, Mainnet).IsValidRootForHeight(ctx, mustHash(t, root900000), 900000); ok || err == nil {
+		t.Fatalf("a 200 with no header: %v %v, want an error", ok, err)
+	}
+	if h, err := client(srv, Wallet, Mainnet).CurrentHeight(ctx); err == nil {
+		t.Fatalf("a 200 with no height: %d, want an error", h)
+	}
+}
