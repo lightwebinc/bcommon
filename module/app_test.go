@@ -51,7 +51,7 @@ var _ Change = (*change)(nil)
 
 // app registers the module the way an application does.
 func app() App {
-	return App{Name: "app", New: func(h Host, getenv func(string) string) (Built, error) {
+	return App{Name: "app", New: func(_ Host, getenv func(string) string) (Built, error) {
 		if getenv("APP_UNITS") == "" {
 			return Built{}, errors.New("app: APP_UNITS is not set")
 		}
