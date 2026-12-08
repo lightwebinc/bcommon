@@ -20,9 +20,9 @@ func minimalProof(mp *transaction.MerklePath, tx *transaction.Transaction) *tran
 	if chaintoken.MinimalPath(mp, id) {
 		return mp // as it came: callers keep the pointer they were handed
 	}
-	min, err := chaintoken.Minimal(mp, id)
+	minimal, err := chaintoken.Minimal(mp, id)
 	if err != nil {
 		return mp
 	}
-	return min
+	return minimal
 }

@@ -253,14 +253,14 @@ func (s *Settler) Settle(ctx context.Context, ps []Payment) (Report, error) {
 		rep.Settled++
 		rep.Sats += r.p.Satoshis
 		if s.Out != nil {
-			fmt.Fprintf(s.Out, "settled %s: %d sat for %s from %s\n", r.p.Txid, r.p.Satoshis, Field(r.p.Class), termsafe.Abbrev(r.p.SenderIdentityKey))
+			_, _ = fmt.Fprintf(s.Out, "settled %s: %d sat for %s from %s\n", r.p.Txid, r.p.Satoshis, Field(r.p.Class), termsafe.Abbrev(r.p.SenderIdentityKey))
 		}
 	}
 	if s.Pool != nil {
 		rep.PoolOutputs, rep.PoolSats = s.Pool.Count(), s.Pool.Balance()
 	}
 	if s.Out != nil {
-		fmt.Fprintln(s.Out, rep.String())
+		_, _ = fmt.Fprintln(s.Out, rep.String())
 	}
 	return rep, nil
 }

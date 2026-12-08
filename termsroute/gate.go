@@ -396,7 +396,7 @@ func ParseAcceptConfig(prefix string, getenv func(string) string) (AcceptConfig,
 		if raw == "" {
 			return "", nil
 		}
-		if !(strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://")) || strings.ContainsAny(raw, " \t") {
+		if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") || strings.ContainsAny(raw, " \t") {
 			return "", fmt.Errorf("%s_%s: %q is not an http(s) URL", prefix, key, raw)
 		}
 		return raw, nil

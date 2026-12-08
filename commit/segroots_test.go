@@ -70,7 +70,7 @@ func TestSegmentRootsDifferential(t *testing.T) {
 		seg := 1 + rng.IntN(64)
 		block := seg << rng.IntN(5)
 		c := make([]byte, rng.IntN(40*block+2))
-		rand.NewChaCha8([32]byte{byte(len(c))}).Read(c)
+		_, _ = rand.NewChaCha8([32]byte{byte(len(c))}).Read(c)
 		want, _ := SegmentRoot(c, seg)
 		if got := segmentRootsOf(t, c, block, seg, rng); got != want {
 			t.Fatalf("size %d seg %d block %d: differs", len(c), seg, block)

@@ -121,9 +121,10 @@ func Sanitize(s string, o Options) string {
 			params.Reset()
 			continue
 		case str:
-			if r == 0x07 || r == 0x9C {
+			switch r {
+			case 0x07, 0x9C:
 				state = text
-			} else if r == 0x1B {
+			case 0x1B:
 				state = strEsc
 			}
 			continue
@@ -317,7 +318,9 @@ func validate(field, s string, bounded bool) error {
 			if j >= len(rs) || rs[j] != '[' {
 				return unsafeText(fmt.Sprintf("%s line %d has an escape sequence that is not a colour (SGR)", field, lines))
 			}
-			for j++; j < len(rs) && (rs[j] >= '0' && rs[j] <= '9' || rs[j] == ';'); j++ {
+			j++
+			for j < len(rs) && (rs[j] >= '0' && rs[j] <= '9' || rs[j] == ';') {
+				j++
 			}
 			if j >= len(rs) || rs[j] != 'm' || j-i-2 > sgrMax {
 				return unsafeText(fmt.Sprintf("%s line %d has an escape sequence that is not a colour (SGR)", field, lines))

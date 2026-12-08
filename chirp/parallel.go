@@ -3,7 +3,6 @@ package chirp
 import (
 	"crypto/sha256"
 	"errors"
-	"hash"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -161,7 +160,7 @@ func (c *ParallelChunker) worker() {
 
 func (c *ParallelChunker) hashContent() {
 	defer c.wg.Done()
-	var h hash.Hash = sha256.New()
+	h := sha256.New()
 	for j := range c.content {
 		h.Write(j.blob)
 		c.release(j)

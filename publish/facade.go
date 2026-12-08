@@ -155,7 +155,7 @@ func (f *Facade) Submit(ctx context.Context, topic string, beef []byte) (Result,
 	if err != nil {
 		return Result{}, fmt.Errorf("publish: facade: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := readAtMost(resp.Body, maxSteak)
 	if err != nil {
 		return Result{}, fmt.Errorf("publish: facade: read: %w", err)

@@ -336,7 +336,7 @@ func TestDefaultClientPolicy(t *testing.T) {
 func TestConcurrentRequestsReuseConnections(t *testing.T) {
 	body := fixture(t, "v1_root_known")
 	var closed atomic.Int64
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/json")
 		_, _ = w.Write(body)
 	}))

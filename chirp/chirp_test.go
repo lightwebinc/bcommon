@@ -199,7 +199,7 @@ func TestContents(t *testing.T) {
 		var emitted [][32]byte
 		ch := NewChunker(func(blob []byte) error { emitted = append(emitted, sha256.Sum256(blob)); return nil })
 		for off := 0; off < len(content); off += 1 << 20 {
-			ch.Write(content[off:min(off+1<<20, len(content))])
+			_, _ = ch.Write(content[off:min(off+1<<20, len(content))])
 		}
 		sb, err := ch.Finish(nil)
 		if err != nil || sb.RootHash != b.RootHash || len(emitted) != len(b.Blobs) {

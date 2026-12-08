@@ -313,7 +313,7 @@ func TestServedThroughTheClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	c.Ingress(l)
 	viaIngress := r.spend(viaRPC, 0)
 	if err := (&publish.TCPIngress{Addr: l.Addr().String()}).Submit(ctx, viaIngress); err != nil {
@@ -327,7 +327,7 @@ func TestServedThroughTheClients(t *testing.T) {
 	if _, err := conn.Write(r.coin().Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	conn.Close()
+	_ = conn.Close()
 	until(t, "the ingress to refuse a raw transaction", func() bool { return c.IngressRefused() == 1 })
 }
 

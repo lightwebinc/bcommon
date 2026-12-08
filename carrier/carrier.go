@@ -451,8 +451,8 @@ func SweepAt(ctx context.Context, w wallet.Interface, originator string, p Param
 			tx.AddInputFromTx(fee, feeVout, feeUnlocker)
 			feeIn = fee.Outputs[feeVout].Satoshis
 		}
-		switch {
-		case fee == nil:
+		switch fee {
+		case nil:
 			// The tree pays for its own sweep; the tombstone carries the rest.
 			if swept <= feeSats {
 				return nil, fmt.Errorf("carrier: sweep inputs %d cannot pay fee %d", swept, feeSats)

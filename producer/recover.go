@@ -19,27 +19,27 @@ import (
 type RecoveryOutcome int
 
 const (
-	// CoinReturned: the node knows no such tree and shows the fee coin
+	// CoinReturned means the node knows no such tree and shows the fee coin
 	// unspent, so the tree had not reached the chain when Recover asked.
 	// The coin is back in the pool. The application keeps the record and
 	// recovers it again on its next start, because a tree handed to the
 	// settlement leg just before the run stopped can still land: see
 	// Recover.
 	CoinReturned RecoveryOutcome = iota + 1
-	// CoinSpent: the node shows the fee coin spent by another transaction,
+	// CoinSpent means the node shows the fee coin spent by another transaction,
 	// named in Recovery.By, and has no proof for the tree: the tree never
 	// reached the chain, or reached the node and lost a double spend, which
 	// a node may go on serving. The coin is out of the pool, nothing is
 	// adopted, nothing is left to recover, and the application drops the
 	// record.
 	CoinSpent
-	// TreeAdopted: the tree is on the chain. Its fee coin is out of the
+	// TreeAdopted means the tree is on the chain. Its fee coin is out of the
 	// pool, its unspent change is in the pool, and it was adopted into the
 	// state and published, as Spend adopts a new tree. Adopt has dropped
 	// the record. When Recover returns it together with a *PublishError,
 	// the tree is adopted and only the publish is to be repeated.
 	TreeAdopted
-	// TreeHeld: the tree is on the chain, its fee coin is out of the pool
+	// TreeHeld means the tree is on the chain, its fee coin is out of the pool
 	// and its unspent change is in it, but the current tree still has
 	// outputs, so the tree is held, behind any tree already held (Held
 	// answers them in order, Prepared the first), and adopted when a spend

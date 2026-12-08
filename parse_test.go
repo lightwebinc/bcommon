@@ -113,7 +113,7 @@ func unguardedParses(root string) (bad []string, files int, err error) {
 			}
 			x, isIdent := sel.X.(*ast.Ident)
 			fn := sel.Sel.Name
-			hit := (isIdent && txName != "" && x.Name == txName && sdkParsers[fn]) || (!(isIdent && x.Name == txName) && sdkReadMethods[fn])
+			hit := (isIdent && txName != "" && x.Name == txName && sdkParsers[fn]) || ((!isIdent || x.Name != txName) && sdkReadMethods[fn])
 			if !hit {
 				return true
 			}

@@ -117,10 +117,10 @@ func Parse(r io.Reader) ([]Record, error) {
 func parseLine(t string) (Record, error) {
 	f := strings.Fields(t)
 	var r Record
-	switch {
-	case f[0] == "@rotated-from":
+	switch f[0] {
+	case "@rotated-from":
 		r.Kind, f = RotatedFrom, f[1:]
-	case f[0] == "@retired":
+	case "@retired":
 		r.Kind, f = Retired, f[1:]
 	default:
 		r.Kind = Active

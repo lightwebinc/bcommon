@@ -312,7 +312,7 @@ func (h *hostSim) admit(a *module.ReplayAnswer, chain string) (admitted []chainh
 	return admitted
 }
 
-func (h *hostSim) chain(c *chainSim, peer *peerSim, latest []*Output) *Chain {
+func (h *hostSim) chain(c *chainSim, _ *peerSim, latest []*Output) *Chain {
 	return &Chain{
 		Name:   c.name,
 		Latest: latest,

@@ -69,11 +69,11 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.URL.Path == "/api/v1/bestblockheader/json":
-		fmt.Fprintf(w, `{"hash":%q,"height":%d}`, n.hashAt(len(n.blocks)), len(n.blocks))
+		_, _ = fmt.Fprintf(w, `{"hash":%q,"height":%d}`, n.hashAt(len(n.blocks)), len(n.blocks))
 	case r.URL.Path == "/api/v1/blocks":
 		off, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		h := len(n.blocks) - off
-		fmt.Fprintf(w, `{"data":[{"height":%d,"hash":%q}]}`, h, n.hashAt(h))
+		_, _ = fmt.Fprintf(w, `{"data":[{"height":%d,"hash":%q}]}`, h, n.hashAt(h))
 	case strings.HasPrefix(r.URL.Path, "/api/v1/block/"):
 		hash := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/block/"), "/json")
 		for i, b := range n.blocks {
@@ -85,7 +85,7 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 			if n.empty[height] {
 				sats = 0
 			}
-			fmt.Fprintf(w, `{"hash":%q,"height":%d,"coinbase_tx":{"txid":%q,"outputs":[`+
+			_, _ = fmt.Fprintf(w, `{"hash":%q,"height":%d,"coinbase_tx":{"txid":%q,"outputs":[`+
 				`{"satoshis":%d,"lockingScript":%q},`+
 				`{"satoshis":1,"lockingScript":"6a"}]}}`,
 				hash, height, fmt.Sprintf("%064x", height), sats, n.fundLock)

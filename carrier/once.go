@@ -157,14 +157,14 @@ func (o *Once) scriptLen() int { return 1 + len(o.key) + 1 + len(o.prefix) + o.n
 type writer interface{ Write([]byte) (int, error) }
 
 func (o *Once) writeScript(w writer) {
-	w.Write([]byte{byte(len(o.key))})
-	w.Write(o.key)
-	w.Write([]byte{script.OpCHECKSIG})
-	w.Write(o.prefix)
+	_, _ = w.Write([]byte{byte(len(o.key))})
+	_, _ = w.Write(o.key)
+	_, _ = w.Write([]byte{script.OpCHECKSIG})
+	_, _ = w.Write(o.prefix)
 	for _, p := range o.parts {
-		w.Write(p)
+		_, _ = w.Write(p)
 	}
-	w.Write(o.tail)
+	_, _ = w.Write(o.tail)
 }
 
 // Size is the carrier's serialized length.

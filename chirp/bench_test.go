@@ -20,7 +20,7 @@ func writeBench(w interface{ Write([]byte) (int, error) }, size int) {
 		genBlob(blob, uint64(i))
 		b := blob[:min(ChunkSize, size-i*ChunkSize)]
 		for off := 0; off < len(b); off += 1 << 20 {
-			w.Write(b[off:min(off+1<<20, len(b))])
+			_, _ = w.Write(b[off:min(off+1<<20, len(b))])
 		}
 	}
 }
@@ -63,13 +63,13 @@ func BenchmarkBuild(b *testing.B) {
 		b.Run("sequential/"+s.name, func(b *testing.B) {
 			b.SetBytes(int64(s.size))
 			for b.Loop() {
-				Build(content, nil)
+				_, _ = Build(content, nil)
 			}
 		})
 		b.Run("parallel-8/"+s.name, func(b *testing.B) {
 			b.SetBytes(int64(s.size))
 			for b.Loop() {
-				BuildParallel(content, nil, 8)
+				_, _ = BuildParallel(content, nil, 8)
 			}
 		})
 	}
@@ -94,9 +94,7 @@ func BenchmarkVerify(b *testing.B) {
 			objects[sha256.Sum256(bl)] = bl
 			order = append(order, bl)
 		}
-		for _, br := range built.Branches {
-			order = append(order, br)
-		}
+		order = append(order, built.Branches...)
 		// The hashes a provider computed as the pieces arrived, for
 		// AddHashed.
 		sums := make([][32]byte, len(order))

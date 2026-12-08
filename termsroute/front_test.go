@@ -60,7 +60,7 @@ func key(name string, labels map[string]string) string {
 	return name + "{" + strings.Join(parts, ",") + "}"
 }
 
-func (h *fakeHost) Log(msg string, extra map[string]any) {
+func (h *fakeHost) Log(msg string, _ map[string]any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.lines = append(h.lines, msg)
@@ -189,7 +189,7 @@ func post(t *testing.T, url string, body []byte, headers map[string]string) (int
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	b, _ := io.ReadAll(res.Body)
 	return res.StatusCode, res.Header, b
 }
@@ -200,7 +200,7 @@ func get(t *testing.T, url string) (int, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	b, _ := io.ReadAll(res.Body)
 	return res.StatusCode, b
 }
@@ -413,7 +413,7 @@ func TestAuthenticatedFreeAndPaid(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(res.Body)
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != 200 || res.Header.Get("x-bsv-auth-identity-key") != payeeKey.PubKey().ToDERHex() || !strings.Contains(string(body), `"caller":"`+clientKey.PubKey().ToDERHex()+`"`) {
 		t.Fatalf("free over BRC-104: %d %s %v", res.StatusCode, body, res.Header)
 	}
@@ -427,7 +427,7 @@ func TestAuthenticatedFreeAndPaid(t *testing.T) {
 		t.Fatal(err)
 	}
 	b2, _ := io.ReadAll(res2.Body)
-	res2.Body.Close()
+	_ = res2.Body.Close()
 	if res2.StatusCode != 401 || !strings.Contains(string(b2), "ERR_AUTH_REPLAYED") {
 		t.Fatalf("replay: %d %s", res2.StatusCode, b2)
 	}
@@ -440,7 +440,7 @@ func TestAuthenticatedFreeAndPaid(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ = io.ReadAll(res.Body)
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != 200 || res.Header.Get("x-bsv-payment-satoshis-paid") != "5" || !strings.Contains(string(body), `"asked":"history"`) {
 		t.Fatalf("paid: %d %s %v", res.StatusCode, body, res.Header)
 	}
@@ -492,7 +492,7 @@ func TestPaymentRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		b, _ := io.ReadAll(res.Body)
-		res.Body.Close()
+		_ = res.Body.Close()
 		var v struct {
 			Code string `json:"code"`
 		}
@@ -510,7 +510,7 @@ func TestPaymentRefusals(t *testing.T) {
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("%v %v", err, res)
 	}
-	res.Body.Close()
+	_ = res.Body.Close()
 	p := r.recv.Payments[0]
 	raw, _ := json.Marshal(map[string]string{"derivationPrefix": p.DerivationPrefix, "derivationSuffix": p.DerivationSuffix, "transaction": base64Of(p.Beef)})
 	if code, c := send(string(raw)); code != 409 || c != "ERR_PAYMENT_REPLAYED" {
@@ -527,7 +527,7 @@ func TestPaymentRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := io.ReadAll(res.Body)
-	res.Body.Close()
+	_ = res.Body.Close()
 	if res.StatusCode != 202 || !strings.Contains(string(b), "ERR_PAYMENT_HELD") || len(held.recv.Payments) != 1 || held.recv.Payments[0].Decision != "hold" || held.recv.Payments[0].Reason != "no-broadcast-leg" {
 		t.Fatalf("held: %d %s %+v", res.StatusCode, b, held.recv.Payments)
 	}
@@ -595,7 +595,10 @@ func TestLedgerFile(t *testing.T) {
 	}
 	h := *p
 	h.Txid, h.Inputs, h.Decision = strings.Repeat("ef", 32), []string{strings.Repeat("ee", 32) + ".1"}, "hold"
-	if l.Claim(&h) != Accepted || l.Claim(&h) != Accepted {
+	if l.Claim(&h) != Accepted {
+		t.Fatal("a held payment is accepted")
+	}
+	if l.Claim(&h) != Accepted {
 		t.Fatal("a held payment is accepted again")
 	}
 	h.Decision = "mined"

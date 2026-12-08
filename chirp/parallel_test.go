@@ -129,13 +129,13 @@ func TestParallelDifferential(t *testing.T) {
 	ext := []Extension{{Type: MediaType, Value: []byte("application/octet-stream")}}
 	for _, n := range sizes {
 		content := make([]byte, n)
-		rand.NewChaCha8([32]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24)}).Read(content)
+		_, _ = rand.NewChaCha8([32]byte{byte(n), byte(n >> 8), byte(n >> 16), byte(n >> 24)}).Read(content)
 		want, err := Build(content, ext)
 		if err != nil {
 			t.Fatal(err)
 		}
 		ch := NewChunker(func([]byte) error { return nil })
-		ch.Write(content)
+		_, _ = ch.Write(content)
 		seq, err := ch.Finish(ext)
 		if err != nil {
 			t.Fatal(err)
@@ -192,7 +192,7 @@ func TestParallelEmitError(t *testing.T) {
 
 func TestParallelAbort(t *testing.T) {
 	c := NewParallelChunker(3, func(int, Child, []byte) error { return nil })
-	c.Write(make([]byte, 3*ChunkSize+5))
+	_, _ = c.Write(make([]byte, 3*ChunkSize+5))
 	c.Abort()
 	c.Abort()
 	if _, err := c.Finish(nil); !errors.Is(err, ErrFinished) {
@@ -229,11 +229,11 @@ func TestParallelOverGiB(t *testing.T) {
 	}
 	seq := NewChunker(func([]byte) error { return nil })
 	byHash := map[[32]byte]int{}
-	par := NewParallelChunker(4, func(i int, ref Child, _ []byte) error { return nil })
+	par := NewParallelChunker(4, func(_ int, _ Child, _ []byte) error { return nil })
 	for i := range blobs {
 		b := piece(i)
-		seq.Write(b)
-		par.Write(b)
+		_, _ = seq.Write(b)
+		_, _ = par.Write(b)
 		byHash[sha256.Sum256(b)] = i
 	}
 	want, err := seq.Finish(nil)

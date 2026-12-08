@@ -189,7 +189,7 @@ func (r *RPC) Call(ctx context.Context, method string, params []any, out any) er
 			return err
 		}
 		raw, err = readAtMost(resp.Body, maxBody)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil {
 			return err
 		}

@@ -154,58 +154,72 @@ func (e *Embedded) WaitForAuthentication(context.Context, any, string) (*wallet.
 // The BRC-100 action flow is not built yet. Until it is, the
 // raw builder with FundUnlocker is the way to spend, and these say so.
 
+// CreateAction is not built yet and answers ErrNotSupported.
 func (e *Embedded) CreateAction(context.Context, wallet.CreateActionArgs, string) (*wallet.CreateActionResult, error) {
 	return nil, notSupported("CreateAction")
 }
 
+// SignAction is not built yet and answers ErrNotSupported.
 func (e *Embedded) SignAction(context.Context, wallet.SignActionArgs, string) (*wallet.SignActionResult, error) {
 	return nil, notSupported("SignAction")
 }
 
+// AbortAction is not built yet and answers ErrNotSupported.
 func (e *Embedded) AbortAction(context.Context, wallet.AbortActionArgs, string) (*wallet.AbortActionResult, error) {
 	return nil, notSupported("AbortAction")
 }
 
+// ListActions is not built yet and answers ErrNotSupported.
 func (e *Embedded) ListActions(context.Context, wallet.ListActionsArgs, string) (*wallet.ListActionsResult, error) {
 	return nil, notSupported("ListActions")
 }
 
+// InternalizeAction is not built yet and answers ErrNotSupported.
 func (e *Embedded) InternalizeAction(context.Context, wallet.InternalizeActionArgs, string) (*wallet.InternalizeActionResult, error) {
 	return nil, notSupported("InternalizeAction")
 }
 
+// RelinquishOutput is not built yet and answers ErrNotSupported.
 func (e *Embedded) RelinquishOutput(context.Context, wallet.RelinquishOutputArgs, string) (*wallet.RelinquishOutputResult, error) {
 	return nil, notSupported("RelinquishOutput")
 }
 
+// AcquireCertificate is not built yet and answers ErrNotSupported.
 func (e *Embedded) AcquireCertificate(context.Context, wallet.AcquireCertificateArgs, string) (*wallet.Certificate, error) {
 	return nil, notSupported("AcquireCertificate")
 }
 
+// ListCertificates is not built yet and answers ErrNotSupported.
 func (e *Embedded) ListCertificates(context.Context, wallet.ListCertificatesArgs, string) (*wallet.ListCertificatesResult, error) {
 	return nil, notSupported("ListCertificates")
 }
 
+// ProveCertificate is not built yet and answers ErrNotSupported.
 func (e *Embedded) ProveCertificate(context.Context, wallet.ProveCertificateArgs, string) (*wallet.ProveCertificateResult, error) {
 	return nil, notSupported("ProveCertificate")
 }
 
+// RelinquishCertificate is not built yet and answers ErrNotSupported.
 func (e *Embedded) RelinquishCertificate(context.Context, wallet.RelinquishCertificateArgs, string) (*wallet.RelinquishCertificateResult, error) {
 	return nil, notSupported("RelinquishCertificate")
 }
 
+// RevealCounterpartyKeyLinkage is not built yet and answers ErrNotSupported.
 func (e *Embedded) RevealCounterpartyKeyLinkage(context.Context, wallet.RevealCounterpartyKeyLinkageArgs, string) (*wallet.RevealCounterpartyKeyLinkageResult, error) {
 	return nil, notSupported("RevealCounterpartyKeyLinkage")
 }
 
+// RevealSpecificKeyLinkage is not built yet and answers ErrNotSupported.
 func (e *Embedded) RevealSpecificKeyLinkage(context.Context, wallet.RevealSpecificKeyLinkageArgs, string) (*wallet.RevealSpecificKeyLinkageResult, error) {
 	return nil, notSupported("RevealSpecificKeyLinkage")
 }
 
+// DiscoverByIdentityKey is not built yet and answers ErrNotSupported.
 func (e *Embedded) DiscoverByIdentityKey(context.Context, wallet.DiscoverByIdentityKeyArgs, string) (*wallet.DiscoverCertificatesResult, error) {
 	return nil, notSupported("DiscoverByIdentityKey")
 }
 
+// DiscoverByAttributes is not built yet and answers ErrNotSupported.
 func (e *Embedded) DiscoverByAttributes(context.Context, wallet.DiscoverByAttributesArgs, string) (*wallet.DiscoverCertificatesResult, error) {
 	return nil, notSupported("DiscoverByAttributes")
 }

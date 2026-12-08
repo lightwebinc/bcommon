@@ -116,7 +116,7 @@ func ExamplePayer_Take() {
 		fmt.Println(err)
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	var lines []string
 	signer, payer, err := exampleProducer(dir, &lines)
 	if err != nil {
@@ -147,7 +147,7 @@ func ExamplePayer_Take() {
 	fmt.Println(errors.As(err, &nc), nc.Held)
 	fmt.Println(err)
 
-	payer.Kept.Load = func(txid string) (*transaction.Transaction, error) { return tx, nil }
+	payer.Kept.Load = func(_ string) (*transaction.Transaction, error) { return tx, nil }
 	payer.Allow = func() []string { return []string{tx.TxID().String()} }
 	next, err := payer.Take(ctx)
 	fmt.Println("spent against the kept copy:", next.Tx == tx, err)
@@ -169,7 +169,7 @@ func ExampleTrees_Spend() {
 		fmt.Println(err)
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	var lines []string
 	signer, payer, err := exampleProducer(dir, &lines)
 	if err != nil {
@@ -222,7 +222,7 @@ func ExampleTrees_Wait() {
 		fmt.Println(err)
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	var lines []string
 	signer, payer, err := exampleProducer(dir, &lines)
 	if err != nil {
@@ -347,7 +347,7 @@ func ExampleTrees_Recover() {
 		fmt.Println(err)
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	var lines []string
 	signer, payer, err := exampleProducer(dir, &lines)
 	if err != nil {
@@ -443,7 +443,7 @@ func ExampleCollector_Collect() {
 	txid := strings.Repeat("ab", 32)
 	c.Collect(context.Background(), []producer.Pending{{
 		What: "anchor", Txid: txid,
-		Proven:  func(mp *transaction.MerklePath, height uint32) { fmt.Println("recorded at", height) },
+		Proven:  func(_ *transaction.MerklePath, height uint32) { fmt.Println("recorded at", height) },
 		Refused: func(err error) { fmt.Println("tell the operator:", err) },
 	}})
 	for _, l := range lines {

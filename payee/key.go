@@ -71,7 +71,7 @@ func CreateKeyFile(path, env string, k *ec.PrivateKey) (string, error) {
 		return "", err
 	}
 	if _, err := f.WriteString(KeyLine(env, k)); err != nil {
-		f.Close()
+		_ = f.Close()
 		return "", err
 	}
 	if err := f.Close(); err != nil {

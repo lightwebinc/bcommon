@@ -1,0 +1,26 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - revive
+  exclusions:
+    rules:
+      # verify.VerifyCarrier is part of the released interface: the
+      # applications that import this library call it by this name.
+      - path: verify/carrier\.go
+        linters: [revive]
+        text: "verify\\.VerifyCarrier by other packages, and that stutters"
+      # resolve.ResolveHandle is part of the released interface, as above.
+      - path: resolve/handle\.go
+        linters: [revive]
+        text: "resolve\\.ResolveHandle by other packages, and that stutters"
+      # A parameter named max on an exported function is part of the released
+      # interface as its documentation shows it, so it keeps its name.
+      - path: (record/record|termsroute/budget|termsroute/sessions)\.go
+        linters: [revive]
+        text: "redefines-builtin-id: redefinition of the built-in function max"
+
+formatters:
+  enable:
+    - gofmt

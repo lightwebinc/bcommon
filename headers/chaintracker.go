@@ -216,7 +216,7 @@ func (c *Client) getOnce(ctx context.Context, path string, into any) (int, strin
 	if err != nil {
 		return 0, "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := readAtMost(resp.Body, maxBody)
 	if err != nil {
 		return resp.StatusCode, "", err

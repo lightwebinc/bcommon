@@ -142,7 +142,7 @@ func TestQuorumMet(t *testing.T) {
 
 func TestQuorumBeyondTheHostsFailsBeforeDialing(t *testing.T) {
 	var hits atomic.Int32
-	one := serve(t, func(w http.ResponseWriter, _ *http.Request) { hits.Add(1) })
+	one := serve(t, func(_ http.ResponseWriter, _ *http.Request) { hits.Add(1) })
 	c := &Client{Source: Static{Bases: []string{one.URL}}, Quorum: 2}
 	if _, err := c.Do(context.Background(), "", get); err == nil || !strings.Contains(err.Error(), "quorum 2 exceeds") {
 		t.Fatalf("got %v", err)
@@ -523,7 +523,7 @@ func TestOneNameAtTwoAddressesIsTwoReplicas(t *testing.T) {
 // other is asked.
 func TestADoneContextEndsTheFanOut(t *testing.T) {
 	var asked atomic.Int32
-	count := func(w http.ResponseWriter, _ *http.Request) { asked.Add(1) }
+	count := func(_ http.ResponseWriter, _ *http.Request) { asked.Add(1) }
 	one, two, three := serve(t, count), serve(t, count), serve(t, count)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

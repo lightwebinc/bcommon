@@ -224,7 +224,7 @@ func (c *Client) attempt(ctx context.Context, h Host, build func(Host) (*http.Re
 		r.Err = err
 		return r
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	r.Status = resp.StatusCode
 	limit := c.MaxBody
 	if limit <= 0 {

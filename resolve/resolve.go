@@ -133,7 +133,7 @@ func get(ctx context.Context, c *http.Client, u *url.URL) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := readBounded(resp.Body, maxBody)
 	if err != nil {
 		return resp.StatusCode, nil, err
