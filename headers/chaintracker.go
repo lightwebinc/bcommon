@@ -59,6 +59,9 @@ type Client struct {
 	// block-headers-service requires one unless its operator turned
 	// authentication off.
 	Token string
+	// Originator names this program to a wallet source; empty is
+	// DefaultOriginator.
+	Originator string
 
 	err error
 
@@ -327,6 +330,8 @@ func (c *Client) CurrentHeight(ctx context.Context) (uint32, error) {
 		return 0, c.err
 	}
 	switch c.Kind {
+	case Wallet:
+		return c.walletHeight(ctx)
 	case WhatsOnChain:
 		var info struct {
 			Blocks uint32 `json:"blocks"`

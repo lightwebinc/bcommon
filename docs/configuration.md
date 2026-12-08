@@ -1018,6 +1018,7 @@ which makes the first two rarer.
 | `chaintracks:https://host/v2` | a chaintracks v2 service (status envelope) | `/header/height/{h}`, `/height` |
 | `bhs:https://host:8080` | a [block-headers-service](https://github.com/bsv-blockchain/block-headers-service); `/api/v1` is added to a URL with no path | `/chain/header/byHeight?height={h}&count=1`, `/chain/tip/longest` |
 | `arcade:https://host` | the chaintracks server an [arcade](https://github.com/bsv-blockchain/arcade) installation embeds, under `/chaintracks/v2` (bare values, no envelope) | `/header/height/{h}`, `/height` |
+| `wallet:http://127.0.0.1:3321` | a BRC-100 wallet's HTTP interface: the headers the wallet itself follows. Each call is a POST that names the caller in `Originator` | `getHeaderForHeight`, `getHeight` |
 | `https://host:port` | an [overlay-bridge](https://github.com/lightwebinc/overlay-bridge) header read API | `/v1/root/{h}`, `/v1/tip` |
 
 `headers.NewSource(spec)` returns the parse error instead; `New` returns a
@@ -1026,9 +1027,10 @@ client that answers every call with it.
 | Field | Default | |
 |---|---|---|
 | `Base` | from the specification | the source's base URL, with no path suffix |
-| `Kind` | from the specification | `Native`, `WhatsOnChain`, `Chaintracks`, `BlockHeadersService` or `Arcade` |
-| `Network` | `main` for WhatsOnChain main, chaintracks, bhs and arcade, `test` for WhatsOnChain test, none for a bridge | sets the proof-of-work floor; set `test` for a testnet chaintracks, bhs or arcade |
+| `Kind` | from the specification | `Native`, `WhatsOnChain`, `Chaintracks`, `BlockHeadersService`, `Arcade` or `Wallet` |
+| `Network` | `main` for WhatsOnChain main, chaintracks, bhs, arcade and a wallet, `test` for WhatsOnChain test, none for a bridge | sets the proof-of-work floor; set `test` for a testnet chaintracks, bhs, arcade or wallet |
 | `Token` | none | a bearer token sent on every request: a block-headers-service requires one unless its operator turned authentication off |
+| `Originator` | `bcommon` | the name a wallet source is called under; an application sets its own |
 | `MinDifficulty` | `MainnetMinDifficulty` (4e9) on `main`, none otherwise | overrides the floor |
 | `HTTP` | a client with no proxy that keeps up to 64 idle connections per host | |
 | `Timeout` | 10 s | used only when `HTTP` is nil |

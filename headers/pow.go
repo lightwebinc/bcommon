@@ -205,6 +205,8 @@ func (c *Client) fullHeader(ctx context.Context, height uint32) (*header, error)
 	var status int
 	var err error
 	switch c.Kind {
+	case Wallet:
+		return c.walletHeader(ctx, height)
 	case WhatsOnChain:
 		status, err = c.get(ctx, "/block/"+h+"/header", &w)
 	case Chaintracks:
