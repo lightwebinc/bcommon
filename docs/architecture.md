@@ -64,6 +64,7 @@ beside the standard library and, where noted, go-sdk.
 | 1 | `store` | `cbor`, `commit` | no |
 | 1 | `record` | `cbor` | no |
 | 1 | `knownkeys` | `guard` | no |
+| 1 | `denylist` | `guard` | no |
 | 1 | `pushdrop` | `guard` | yes |
 | 1 | `nodeapi` | `guard` | yes |
 | 1 | `feepolicy` | `mint` | no |
@@ -493,6 +494,11 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   lacks, and answers the objects to submit in chain order, each token in the
   BEEF of the token and its parent (`chaintoken.TokenBEEF`) with minimal
   paths, its parent first, bounded per call and resumable by a cursor.
+- **`denylist`** owns the one deny file a host's operator keeps: its
+  grammar (`site`, `host`, `owner`, `key`, `root`, `sha256`, `origin`,
+  `domain`, and `h`, the hash of any other entry), what makes a line a
+  problem, and the reload that never fails open. A web node, a zone
+  renderer and a storage provider each open it with the kinds they act on.
 - **`engineask`** owns an application's ask that the overlay engine on its
   own host carry its topics
   ([overlay-engine](https://github.com/lightwebinc/overlay-engine)'s

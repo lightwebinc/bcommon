@@ -506,7 +506,8 @@ func TestTermsafeImportsOnlyTheStandardLibrary(t *testing.T) {
 // unicast is a submit fan-out over the publish leg and nothing else;
 // feepolicy does the policy fetch so that mint stays pure, and reaches
 // nothing but mint; engineask is one HTTP ask to the engine on the host and
-// reaches nothing.
+// reaches nothing; denylist reads one file and reaches guard for what a key
+// is.
 var layers = map[string]struct {
 	module []string
 	tests  []string
@@ -528,6 +529,7 @@ var layers = map[string]struct {
 	"heldpay":    {module: []string{"nodeapi"}, tests: []string{"testchain"}, sdk: true},
 	"resolve":    {sdk: true},
 	"engineask":  {},
+	"denylist":   {module: []string{"guard"}},
 }
 
 // testOnly are the packages that exist for tests and local trials. No
