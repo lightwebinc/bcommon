@@ -141,7 +141,11 @@ func (c *Command) key(out string) error {
 	}
 	env := payee.KeyEnv(c.App)
 	if out == "-" {
-		_, _ = fmt.Fprint(c.stdout(), payee.KeyLine(env, k))
+		// The key line is the whole of what was asked for: a write that
+		// failed is said, never followed by the note that it was printed.
+		if _, err := fmt.Fprint(c.stdout(), payee.KeyLine(env, k)); err != nil {
+			return fmt.Errorf("payee key: the key line was not written: %w", err)
+		}
 		c.note("%s", payee.PrintedKeyNote)
 		return nil
 	}
