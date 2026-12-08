@@ -1084,6 +1084,34 @@ success. `Question.Service` names the lookup service and `Question.Query` is
 marshalled as given. Only an `output-list` answer is accepted, and every host
 asked must answer one.
 
+## The deny file: `denylist.Open`
+
+One file, one entry a line, `kind:value`; blank lines and everything from a
+`#` on are skipped. Each program on a host opens the same file and names the
+kinds it acts on.
+
+| Kind | Value | Read by |
+|---|---|---|
+| `site` | a site's identifier (64 hexadecimal digits) or its bucket's name | web node, zone renderer |
+| `host` | a front-door name, or an address | web node, zone renderer |
+| `owner` | a compressed public key, 66 hexadecimal digits | web node, zone renderer, storage provider |
+| `key` | the same as `owner`, as a zone renderer spells it | zone renderer |
+| `root` | an object's closure root, 64 hexadecimal digits | web node, storage provider |
+| `sha256` | an object's content hash, 64 hexadecimal digits | web node, storage provider |
+| `origin` | a zone origin's identifier, 64 hexadecimal digits | zone renderer |
+| `domain` | a DNS name; it and every domain under it | zone renderer |
+| `h` | the SHA-256 of any other entry's text (`kind:value`, lower case) | every reader |
+
+| `Options` field | |
+|---|---|
+| `Acts` | the kinds this reader acts on (`h` among them to match hashed entries); empty is every kind. Entries of other kinds are passed over |
+| `Check` | a further rule of the reader for an entry it acts on; an error makes the line a problem |
+
+A line that is not an entry is a problem of the list (`Problems`, and
+`Report` once for each load, with line numbers); every other line applies.
+`Refresh` reads the file again when its time or size changed; a file that
+cannot be read leaves the last list in force.
+
 ## Engine topic asks: `engineask.Asker`
 
 | Field | Default | |
