@@ -87,6 +87,9 @@ func TestAKeyIsItsContextsAlone(t *testing.T) {
 	if err != nil || hex.EncodeToString(kid.PublicKey.Compressed()) != a.Hex() {
 		t.Fatalf("the key's wallet: %v", err)
 	}
+	if !a.Private.PubKey().IsEqual(a.Public) {
+		t.Error("the private key is not the public key's")
+	}
 	if a.Wallet.Originator != "test.local" {
 		t.Error("the originator is not carried")
 	}
@@ -120,15 +123,16 @@ func TestFromReproducesAnEarlierKey(t *testing.T) {
 }
 
 func TestLabels(t *testing.T) {
-	good := []string{"bdns/zone", "bdns/zone/example.com", "a/b/c/d/e/f/g/h", "borg/member/" + strings.Repeat("a", 64), "b-web/s_1/x.y"}
+	good := []string{"bdns/zone", "bdns/zone/example.com", "a/b/c/d/e/f/g/h", "borg/member/" + strings.Repeat("a", 66), "b-web/s_1/x.y",
+		"bdns/zone/" + strings.Repeat("a", 255), strings.Repeat("a", 127) + strings.Repeat("/"+strings.Repeat("a", 127), 7)}
 	for _, l := range good {
 		if err := Check(l); err != nil {
 			t.Errorf("Check(%q): %v", l, err)
 		}
 	}
 	bad := []string{"", "bdns", "bdns/", "/zone", "bdns//zone", "BDNS/zone", "bdns/zone/Example.com", "bdns/zone/-x", "bdns/zone/x.",
-		"bdns/zone/a b", "bdns/zone/a@b", "a/b/c/d/e/f/g/h/i", "bdns/" + strings.Repeat("a", 65),
-		strings.Repeat("a/", 3) + strings.Repeat("a", 64) + "/" + strings.Repeat("a", 64) + "/" + strings.Repeat("a", 64) + "/" + strings.Repeat("a", 64), "bdns/zone\n"}
+		"bdns/zone/a b", "bdns/zone/a@b", "a/b/c/d/e/f/g/h/i", "bdns/" + strings.Repeat("a", 256),
+		strings.Repeat("a", 250) + strings.Repeat("/"+strings.Repeat("a", 250), 4), "bdns/zone\n"}
 	for _, l := range bad {
 		if err := Check(l); !errors.Is(err, ErrLabel) {
 			t.Errorf("Check(%q) = %v, want ErrLabel", l, err)

@@ -42,8 +42,8 @@ const Prefix = "bstack context key v1\n"
 
 // Label limits. Frozen.
 const (
-	MaxLabel    = 255
-	MaxSegment  = 64
+	MaxLabel    = 1024
+	MaxSegment  = 255
 	MinSegments = 2
 	MaxSegments = 8
 )
@@ -66,6 +66,10 @@ type Key struct {
 	Wallet *bwallet.Embedded
 	// Public is the context's public key: what a record names.
 	Public *ec.PublicKey
+	// Private is the context's private key, for a caller whose signing
+	// does not go through a wallet call. The process holds it for as long
+	// as it holds the Key; it is the caller's not to write it anywhere.
+	Private *ec.PrivateKey
 }
 
 // Hex is the public key, compressed, in hex.
@@ -85,8 +89,9 @@ func Label(segments ...string) (string, error) {
 }
 
 // Check holds a label to the grammar: 2 to 8 segments joined by "/"; a
-// segment is 1 to 64 of a-z, 0-9, ".", "_" and "-" and begins and ends with
-// a letter or a digit; 255 bytes at most. The first segment names the
+// segment is 1 to 255 of a-z, 0-9, ".", "_" and "-" and begins and ends
+// with a letter or a digit (so a domain name or a key in hex is one
+// segment); 1024 bytes at most. The first segment names the
 // application, the second the kind of context, the rest the unit.
 func Check(label string) error {
 	if label == "" || len(label) > MaxLabel {
@@ -157,5 +162,5 @@ func From(ctx context.Context, w Wallet, originator string, protocol wallet.Prot
 	if err != nil {
 		return nil, fmt.Errorf("contextkey: %w", err)
 	}
-	return &Key{Wallet: &bwallet.Embedded{ProtoWallet: pw, Originator: originator}, Public: pub}, nil
+	return &Key{Wallet: &bwallet.Embedded{ProtoWallet: pw, Originator: originator}, Public: pub, Private: key}, nil
 }

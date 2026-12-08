@@ -48,13 +48,14 @@ nowhere.
 ### Label grammar
 
 ```text
-label   = segment 1*7( "/" segment )        ; 2 to 8 segments, 255 bytes at most
-segment = alnum [ *62( alnum / "." / "_" / "-" ) alnum ]   ; 1 to 64 bytes
+label   = segment 1*7( "/" segment )        ; 2 to 8 segments, 1024 bytes at most
+segment = alnum [ *253( alnum / "." / "_" / "-" ) alnum ]  ; 1 to 255 bytes
 alnum   = %x61-7A / %x30-39                 ; a-z, 0-9
 ```
 
 The first segment names the application, the second the kind of context,
-and the rest name the unit. A label is compared byte for byte: an
+and the rest name the unit. A domain name without its last dot is one
+segment, and so is a key in hexadecimal. A label is compared byte for byte: an
 application lowercases a name before it builds a label.
 
 Each application lists the labels it uses in its own specification; the
