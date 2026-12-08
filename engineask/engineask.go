@@ -208,3 +208,43 @@ func (a *Asker) ask(ctx context.Context) error {
 	}
 	return fmt.Errorf("the engine answered %d", resp.StatusCode)
 }
+
+// settle is how long after a replacing ask the ask is sent once more: past
+// the ten seconds an ask of the replaced one, already on its way when it
+// was stopped, could still take to reach the engine and put the old
+// settings back.
+const settle = 12 * time.Second
+
+// Keep keeps a's ask alive until ctx ends, and closes what it returns when
+// it has stopped. An application whose items change builds a new Asker with
+// the same id and hands Keep the channel the replaced one's Keep returned
+// (after; nil when there is none): Keep waits for the replaced ask to stop,
+// sends the new ask, and when the engine took it starts a.Run a little
+// later, so that the ask is sent once more after a late ask of the
+// replaced one could have put the old items back. An ask the engine did
+// not take goes straight to a.Run, which retries. The caller makes sure
+// after is closed: Keep waits for it whatever happens to ctx.
+func Keep(ctx context.Context, a *Asker, after <-chan struct{}) <-chan struct{} {
+	return keep(ctx, a, after, settle)
+}
+
+func keep(ctx context.Context, a *Asker, after <-chan struct{}, wait time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if after != nil {
+			<-after
+			if a.Ask(ctx) == nil {
+				t := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+		}
+		a.Run(ctx)
+	}()
+	return done
+}

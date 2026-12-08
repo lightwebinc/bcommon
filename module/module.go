@@ -102,8 +102,10 @@
 // ReplayRequest, ReplayObject and ReplayAnswer (ordered replay, by which a
 // chain application's lookup service repairs its host's gaps from a peer
 // through the application's own questions; see replay.go and package
-// github.com/lightwebinc/bcommon/replay). None is in the table above, and
-// the test does not ask for one.
+// github.com/lightwebinc/bcommon/replay), and Refusal, Deferral, Refused
+// and Prechecker (a manager's verdict as a host reads it, and a verdict
+// begun before the topic's lock; see refusal.go). None is in the table
+// above, and the test does not ask for one.
 package module
 
 import (
