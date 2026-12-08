@@ -499,6 +499,33 @@ Not an application. Its `anytx` module answers `ls_anytx` (by outpoint, from
 the engine's storage) on whatever topics a host mounts it on; the name is
 recorded here so that no application takes it.
 
+## Replay-only topic families
+
+A topic family whose application is a chain of tokens is caught up by the
+application's own ordered replay, never by an unordered synchronization of
+unspent outputs: one carries only unspent outputs, so it never carries a
+chain's spent tokens, and it drops what a topic manager refuses without
+retrying it. The families are one table, `module.ReplayOnly` in the Go
+package `module`, which every host reads; the rows below are that table. The
+rule follows the topic name, whichever module manages the topic.
+
+| Topics | Application | Rule |
+|---|---|---|
+| `tm_bsecret_` | bsecret | bsecret `docs/spec.md` section 11.6 |
+| `tm_bstore_` | bstore | bstore `docs/spec.md` section 12.6 |
+| `tm_bstoreblob_` | bstore | bstore `docs/spec.md` section 12.6 |
+| `tm_borg_` | borg | borg `docs/spec.md` section 11.6 |
+| `tm_bchat_` | bchat | **Reserved.** The family is a chain joined by replay; a host that carries such a topic never synchronizes it unordered |
+| `tm_bweb_` | bweb | bweb `docs/spec.md` section 8 |
+| `tm_bdns_` | bdns | bdns `docs/spec.md` section 12 |
+
+A topic belongs to a family when its name starts with the family's prefix,
+trailing underscore included. An application whose specification forbids an
+unordered synchronization registers its family here in the same change that
+adds its row to the table, and a row is never removed: a host built on an
+earlier table would go on synchronizing the family unordered. A family
+not listed (`tm_finger`, `tm_log_`, `tm_bbox_`) may be synchronized unordered.
+
 ## Not registered
 
 Every bcommon package that derives, tags or names takes the value from its
