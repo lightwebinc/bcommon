@@ -27,6 +27,10 @@ const (
 	// under /chaintracks/v2: GET /height and GET /header/height/{h}, each
 	// answering the value bare rather than in a status envelope.
 	Arcade
+	// Wallet is a BRC-100 wallet's HTTP interface: POST getHeight and
+	// POST getHeaderForHeight under the base. The wallet answers a header's
+	// 80 bytes, which are held to their proof of work here.
+	Wallet
 )
 
 func (k Kind) String() string {
@@ -39,6 +43,8 @@ func (k Kind) String() string {
 		return "block-headers-service"
 	case Arcade:
 		return "arcade"
+	case Wallet:
+		return "wallet"
 	default:
 		return "native"
 	}
@@ -77,11 +83,14 @@ const wocBase = "https://api.whatsonchain.com/v1/bsv/"
 //	                             when it requires one
 //	arcade:https://host          an arcade installation's embedded
 //	                             chaintracks server (/chaintracks/v2)
+//	wallet:http://127.0.0.1:3321 a BRC-100 wallet's HTTP interface: the
+//	                             headers the wallet itself follows
 //	https://host:port            an overlay bridge's native /v1 routes
 //
 // and reports the kind, the base URL and the network the kind implies ("" for
 // a native source, which carries no header fields to check). chaintracks,
-// bhs and arcade imply mainnet; set Client.Network for a testnet one.
+// bhs, arcade and wallet imply mainnet; set Client.Network for a testnet
+// one.
 func Parse(spec string) (Kind, string, string, error) {
 	s := strings.TrimSpace(spec)
 	switch {
@@ -111,9 +120,15 @@ func Parse(spec string) (Kind, string, string, error) {
 			return 0, "", "", fmt.Errorf("%w: %q: %v", ErrSource, spec, err)
 		}
 		return Arcade, base + "/chaintracks/v2", Mainnet, nil
+	case strings.HasPrefix(s, "wallet:"):
+		base := strings.TrimRight(strings.TrimPrefix(s, "wallet:"), "/")
+		if err := httpURL(base); err != nil {
+			return 0, "", "", fmt.Errorf("%w: %q: %v", ErrSource, spec, err)
+		}
+		return Wallet, base, Mainnet, nil
 	default:
 		if err := httpURL(s); err != nil {
-			return 0, "", "", fmt.Errorf("%w: %q: %v (use woc:main, chaintracks:URL, bhs:URL, arcade:URL or a bridge URL)", ErrSource, spec, err)
+			return 0, "", "", fmt.Errorf("%w: %q: %v (use woc:main, chaintracks:URL, bhs:URL, arcade:URL, wallet:URL or a bridge URL)", ErrSource, spec, err)
 		}
 		return Native, strings.TrimRight(s, "/"), "", nil
 	}

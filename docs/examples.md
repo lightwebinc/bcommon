@@ -76,7 +76,10 @@ What is trusted, and what is checked:
   the proof of work its bits claim, on mainnet at least
   `headers.MainnetMinDifficulty`, so a lie costs a mined block. Running
   block-headers-service (`bhs:URL`) or arcade's header server
-  (`arcade:URL`) yourself is the sovereign option.
+  (`arcade:URL`) yourself is the sovereign option. A person whose BRC-100
+  wallet already follows a chain tracker can name the wallet instead
+  (`wallet:URL`): every program then checks proofs against the headers the
+  wallet does, each still held to its work.
 - **Transactions and proofs** from WhatsOnChain are checked: a transaction
   must hash to its txid, and `nodeapi.ParseChain` wraps every proof in
   `nodeapi.Checked`, so it must verify against your headers.
