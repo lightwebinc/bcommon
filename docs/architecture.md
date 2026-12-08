@@ -61,6 +61,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `keyed` | none | yes |
 | 0 | `testchain` | none | yes |
 | 0 | `module` | none | yes |
+| 1 | `jsonwallet` | `wirewallet` | yes |
 | 1 | `store` | `cbor`, `commit` | no |
 | 1 | `record` | `cbor` | no |
 | 1 | `knownkeys` | `guard` | no |
@@ -75,6 +76,7 @@ beside the standard library and, where noted, go-sdk.
 | 2 | `chainview` | `nodeapi` | yes |
 | 2 | `publish` | `nodeapi` | yes |
 | 2 | `heldpay` | `nodeapi` | yes |
+| 2 | `principal` | `guard`, `knownkeys`, `resolve` | yes |
 | 3 | `unicast` | `publish` | no |
 | 3 | `authz` | `cbor`, `chaintoken`, `guard`, `pushdrop`, `record` | yes |
 | 3 | `replay` | `chaintoken`, `guard`, `module` | yes |
@@ -82,6 +84,7 @@ beside the standard library and, where noted, go-sdk.
 | 3 | `acceptance` | `chainview`, `nodeapi`, `publish` | yes |
 | 4 | `bwallet` | `funding`, `guard`, `nodeapi`, `pushdrop` | yes |
 | 5 | `race` | `bwallet`, `mint` | yes |
+| 5 | `contextkey` | `bwallet` | yes |
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
@@ -113,6 +116,9 @@ Every edge inside the module:
   feepolicy ─▶ mint
   funding  ──▶ chaintoken, guard
   knownkeys ─▶ guard
+  principal ─▶ guard, knownkeys, resolve
+  contextkey ▶ bwallet
+  jsonwallet ▶ wirewallet
   publish  ──▶ nodeapi
   unicast  ──▶ publish
   heldpay  ──▶ nodeapi
@@ -315,6 +321,16 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
 - **`wirewallet`** owns the wallet wire: a client for a BRC-100 wallet on
   the loopback interface only, and a handler that serves any
   `wallet.Interface` over the wire.
+- **`jsonwallet`** owns the other way to a wallet: the JSON form of the
+  BRC-100 HTTP interface, which a desktop wallet application serves. The
+  client is go-sdk's; the package adds `wallet.Interface`'s method set, the
+  loopback rule, and `Open`, which reads a `json+http` URL as JSON and a
+  plain one as the wire.
+- **`contextkey`** owns the key of one context: one HMAC from the wallet
+  under a frozen protocol and label grammar
+  ([context-keys.md](context-keys.md)), taken as a private key and held in
+  memory behind a `bwallet.Embedded` that has no coin. `From` reproduces a
+  key an application made the same way under its own names.
 - **`nodeapi`** owns the chain views an application reads, as narrow
   interfaces (`TxSource`, `ProofSource`, `SpendSource`, `KnownSource`,
   `Chain`), and the backends behind them: a Teranode JSON-RPC and asset API
@@ -522,6 +538,12 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
 - **`knownkeys`** owns the grammar and store of a pin file: pin, rotate,
   retire, forget. A malformed line is an error, never a skipped pin, and a
   file other users can write is refused.
+- **`principal`** owns the reading of a reference a person typed: a key,
+  a name or an alias. `Resolver` answers the key in the order that asks
+  the least: a key and an alias for a key ask nobody, a pinned name is
+  answered from the pin file, and only then is the name's domain asked. It
+  holds a domain to a pin when asked to check, and checks no certificate:
+  that is `resolve`'s, with the caller's revocation source.
 - **`verify`** owns the refusal vocabulary (`Code`), the SPV verdict on one
   transaction (`Check`) and the carrier check every reader runs
   (`VerifyCarrier`). It refuses a nil chain tracker rather than let the SDK
