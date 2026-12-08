@@ -540,6 +540,19 @@ func TestSpend(t *testing.T) {
 	}
 	verifies(t, tx)
 
+	// One output is spent once, and the sums are held to 64 bits.
+	if _, err := mint.Spend([]mint.Input{bounty}, outs, &bounty, payer.lock, mint.DefaultFees); err == nil {
+		t.Fatal("the bounty given again as the fee coin")
+	}
+	huge := []*transaction.TransactionOutput{{Satoshis: 1 << 63, LockingScript: third.lock}, {Satoshis: 1 << 63, LockingScript: third.lock}}
+	if _, err := mint.Spend([]mint.Input{bounty}, huge, &coin, payer.lock, mint.DefaultFees); err == nil {
+		t.Fatal("outputs that overflow")
+	}
+	var over *mint.InsufficientError
+	if _, err := mint.Spend([]mint.Input{bounty}, []*transaction.TransactionOutput{{Satoshis: 40000, LockingScript: third.lock}}, &coin, payer.lock, mint.DefaultFees); !errors.As(err, &over) {
+		t.Fatalf("outputs above the inputs: %v", err)
+	}
+
 	// Too little for the fee and a change output: nothing to sign for.
 	dusty := holder.coin(150)
 	var short *mint.InsufficientError

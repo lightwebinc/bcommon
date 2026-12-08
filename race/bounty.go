@@ -99,6 +99,12 @@ func (b Bounty) Spends(tx *transaction.Transaction) bool {
 // At checks that tx spends the bounty and that its output vout pays the key
 // derived for w at rank. It verifies no proof: whether tx is mined, or
 // accepted, is the caller's own rule.
+//
+// Each output is checked alone: a spend that pays one rank's key at two
+// outputs passes at both, so a caller that credits by output keeps the
+// outputs it has credited. Only the payer can sign a spend of the bounty,
+// so nothing here asks whose the other inputs are or what the outputs sum
+// to.
 func (b Bounty) At(ctx context.Context, w Deriver, tx *transaction.Transaction, rank int, vout uint32) (*Paid, error) {
 	if rank < 1 || rank > b.ranks() {
 		return nil, ErrRank

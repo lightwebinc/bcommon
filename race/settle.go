@@ -166,7 +166,14 @@ type Settlement struct {
 // settles only if at least t remain, paying k = min(K, remaining) ranks of
 // r by Payouts, each bound to commitment c and its rank. A rank whose
 // payout is 0 is left out of Payees but keeps its number.
+//
+// A K below 1 pays nobody, and a K above MaxK is MaxK: a rank is two bytes
+// in a payee's key.
 func Settle(c [32]byte, r uint64, t, K int, cands []Candidate) Settlement {
+	if K < 1 {
+		return Settlement{}
+	}
+	K = min(K, MaxK)
 	var passed []Candidate
 	for _, x := range Rank(c, cands) {
 		if x.Passed {

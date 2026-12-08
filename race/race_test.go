@@ -455,7 +455,16 @@ func TestSameEffect(t *testing.T) {
 	e.Outputs = e.Outputs[:len(e.Outputs)-1]
 	g, _ := transaction.NewTransactionFromBytes(a.Bytes())
 	g.Inputs[1].SourceTxOutIndex++
-	for i, x := range []*transaction.Transaction{c, d, e, g, nil} {
+	// What a signature covers and a re-encoding cannot change.
+	h, _ := transaction.NewTransactionFromBytes(a.Bytes())
+	h.LockTime++
+	j, _ := transaction.NewTransactionFromBytes(a.Bytes())
+	j.Inputs[0].SequenceNumber--
+	k, _ := transaction.NewTransactionFromBytes(a.Bytes())
+	k.Version++
+	l, _ := transaction.NewTransactionFromBytes(a.Bytes())
+	l.Outputs[0] = nil
+	for i, x := range []*transaction.Transaction{c, d, e, g, h, j, k, l, nil} {
 		if SameEffect(a, x) {
 			t.Errorf("case %d: a different transaction has the same effect", i)
 		}
@@ -484,6 +493,15 @@ func TestSettle(t *testing.T) {
 	if s.Payees[0].Advertiser[1] != 4 || s.Payees[0].Rank != 1 || s.Payees[0].Satoshis+s.Payees[1].Satoshis != 20 ||
 		s.Payees[1].Advertiser[1] != 5 || s.Payees[1].Suffix != DerivationSuffix(2) || s.Payees[0].Prefix != DerivationPrefix(c) {
 		t.Fatalf("%+v", s.Payees)
+	}
+	// A K that is no count pays nobody, whatever t says.
+	for _, k := range []int{0, -1} {
+		if got := Settle(c, 20, 0, k, cands); got.Settled || len(got.Payees) != 0 || len(got.Dropped) != 0 {
+			t.Fatalf("K %d: %+v", k, got)
+		}
+	}
+	if got := Settle(c, 20, 2, MaxK+5, cands); !got.Settled || len(got.Payees) != 3 {
+		t.Fatalf("K above the most ranks: %+v", got)
 	}
 	if got := Settle(c, 20, 4, 4, cands); got.Settled || len(got.Payees) != 0 {
 		t.Fatal("fewer than t live passed candidates settle nothing")
