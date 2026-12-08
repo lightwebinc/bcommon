@@ -1,6 +1,7 @@
 // Package mint builds the mined transactions an application's state lives
-// on: a transition of its state token, a funding tree, and a plain payment,
-// each with a fee input and a change output supplied by the caller.
+// on: a transition of its state token, a funding tree, a plain payment, and
+// a spend of outputs the caller holds, each with a change output supplied by
+// the caller.
 //
 // Every lock script arrives as a parameter and every input arrives with the
 // template that signs it, so the package knows no application's derivation
@@ -299,6 +300,59 @@ func Many(locks []*script.Script, sats uint64, fee []Input, change *script.Scrip
 		return tx, err
 	}
 	return nil, last
+}
+
+// Spend builds and signs a transaction that spends the given inputs first,
+// then fee when it is not nil, into outs in order; change is the last output
+// when it is at or above the dust threshold. It runs the fee loop Payment
+// and Many run. It is the builder for a spend of outputs the caller already
+// holds (a bounty paid out to several keys, or taken back): with a nil fee
+// the spends pay their own fee, and what is left of them is the change.
+//
+// A transaction with no output is refused with an *InsufficientError: with
+// no outs and too little left for a change output there is nothing to sign
+// for.
+func Spend(spends []Input, outs []*transaction.TransactionOutput, fee *Input, change *script.Script, fees Fees) (*transaction.Transaction, error) {
+	all := append([]Input(nil), spends...)
+	if fee != nil {
+		all = append(all, *fee)
+	}
+	if len(all) == 0 {
+		return nil, errors.New("mint: nothing to spend")
+	}
+	for _, in := range all {
+		if in.Tx == nil || outOfRange(in.Vout, in.Tx) || in.Tx.Outputs[in.Vout] == nil || in.Unlocker == nil {
+			return nil, errors.New("mint: input out of range or unsigned")
+		}
+	}
+	for _, o := range outs {
+		if o == nil || o.LockingScript == nil {
+			return nil, errNoLock
+		}
+	}
+	tx, err := build(func() (*transaction.Transaction, uint64, error) {
+		tx := transaction.NewTransaction()
+		var in uint64
+		for _, i := range all {
+			tx.AddInputFromTx(i.Tx, i.Vout, i.Unlocker)
+			in += i.Tx.Outputs[i.Vout].Satoshis
+		}
+		for _, o := range outs {
+			tx.AddOutput(&transaction.TransactionOutput{Satoshis: o.Satoshis, LockingScript: o.LockingScript})
+		}
+		return tx, in, nil
+	}, change, fees)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.Outputs) == 0 {
+		var in uint64
+		for _, i := range all {
+			in += i.Tx.Outputs[i.Vout].Satoshis
+		}
+		return nil, &InsufficientError{Inputs: in, Fee: in}
+	}
+	return tx, nil
 }
 
 // build runs the fee loop over a skeleton the caller assembles: inputs and
