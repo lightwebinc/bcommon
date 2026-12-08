@@ -481,3 +481,86 @@ func TestFundingTreeCap(t *testing.T) {
 		t.Fatalf("one over the cap: %v", err)
 	}
 }
+
+// Spend with one output and one coin signs the transaction Payment signs:
+// the same loop over the same skeleton.
+func TestSpendIsPaymentForOneCoin(t *testing.T) {
+	holder, payer := parties(t)
+	for _, fees := range []mint.Fees{mint.LegacyFees, mint.DefaultFees, mint.NetworkFees} {
+		want, err := mint.Payment(context.Background(), holder.lock, 1000, payer.coin(5000), payer.lock, fees)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coin := payer.coin(5000)
+		got, err := mint.Spend(nil, []*transaction.TransactionOutput{{Satoshis: 1000, LockingScript: holder.lock}}, &coin, payer.lock, fees)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.TxID().String() != want.TxID().String() {
+			t.Fatalf("Spend signed %s, Payment %s", got.TxID(), want.TxID())
+		}
+	}
+}
+
+// Spends go first and in order, then the fee coin; outs keep their order and
+// values; change is last, and is dropped below dust.
+func TestSpend(t *testing.T) {
+	holder, payer := parties(t)
+	third := newParty(t, 0x33)
+	bounty := holder.coin(30000)
+	coin := payer.coin(5000)
+	outs := []*transaction.TransactionOutput{{Satoshis: 17574, LockingScript: third.lock}, {Satoshis: 12426, LockingScript: holder.lock}}
+	tx, err := mint.Spend([]mint.Input{bounty}, outs, &coin, payer.lock, mint.DefaultFees)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.Inputs) != 2 || tx.Inputs[0].SourceTXID.String() != bounty.Tx.TxID().String() || tx.Inputs[1].SourceTXID.String() != coin.Tx.TxID().String() {
+		t.Fatal("inputs: the spends, then the fee coin")
+	}
+	if len(tx.Outputs) != 3 || tx.Outputs[0].Satoshis != 17574 || !tx.Outputs[0].LockingScript.Equals(third.lock) ||
+		tx.Outputs[1].Satoshis != 12426 || !tx.Outputs[2].LockingScript.Equals(payer.lock) || tx.Outputs[2].Satoshis != 5000-paid(tx) {
+		t.Fatal("outputs: outs in order, then the change")
+	}
+	if paid(tx) != 100 {
+		t.Fatalf("fee %d, want the floor", paid(tx))
+	}
+	verifies(t, tx)
+
+	// A coin that leaves less than dust: no change output, the rest to the fee.
+	small := payer.coin(150)
+	tx, err = mint.Spend([]mint.Input{bounty}, outs, &small, payer.lock, mint.DefaultFees)
+	if err != nil || len(tx.Outputs) != 2 || paid(tx) != 150 {
+		t.Fatalf("change below dust is dropped: %v", err)
+	}
+
+	// No fee coin: the spends pay, and what is left is the change.
+	tx, err = mint.Spend([]mint.Input{bounty}, nil, nil, payer.lock, mint.DefaultFees)
+	if err != nil || len(tx.Inputs) != 1 || len(tx.Outputs) != 1 || tx.Outputs[0].Satoshis != 30000-100 {
+		t.Fatalf("a spend that pays its own fee: %v", err)
+	}
+	verifies(t, tx)
+
+	// Too little for the fee and a change output: nothing to sign for.
+	dusty := holder.coin(150)
+	var short *mint.InsufficientError
+	if _, err = mint.Spend([]mint.Input{dusty}, nil, nil, payer.lock, mint.DefaultFees); !errors.As(err, &short) || !errors.Is(err, mint.ErrInsufficient) {
+		t.Fatalf("a transaction with no output: %v", err)
+	}
+	if _, err = mint.Spend([]mint.Input{holder.coin(50)}, nil, nil, payer.lock, mint.DefaultFees); !errors.Is(err, mint.ErrInsufficient) {
+		t.Fatalf("a spend below the fee: %v", err)
+	}
+
+	// Refusals before the loop.
+	if _, err = mint.Spend(nil, outs, nil, payer.lock, mint.DefaultFees); err == nil {
+		t.Fatal("nothing to spend")
+	}
+	if _, err = mint.Spend([]mint.Input{{Tx: bounty.Tx, Vout: 9, Unlocker: bounty.Unlocker}}, outs, &coin, payer.lock, mint.DefaultFees); err == nil {
+		t.Fatal("an input out of range")
+	}
+	if _, err = mint.Spend([]mint.Input{bounty}, []*transaction.TransactionOutput{{Satoshis: 1}}, &coin, payer.lock, mint.DefaultFees); err == nil {
+		t.Fatal("an output with no lock")
+	}
+	if _, err = mint.Spend([]mint.Input{bounty}, outs, &coin, nil, mint.DefaultFees); !errors.Is(err, mint.ErrNoChange) {
+		t.Fatal("no change script")
+	}
+}

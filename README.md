@@ -38,7 +38,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `carrier` | An unmineable carrier transaction that commits a payload, and the funding lock, decode and sweep it spends from |
 | `chaintoken` | The BEEF a host admits a mined chain token, an unmined carrier and a mined sweep in, read exactly as declared on the wire and held to exactly what the object needs, and a token output held to its key |
 | `keyed` | The content key of BRC-369 keyed content, its symmetric key and commitment, the check on an unwrapped key, BRC-2's symmetric form, one BRC-369 segment, and a content key's wrap under a group epoch with the application's domain string |
-| `mint` | Builders for a state transition, a funding tree of at most 1023 funding outputs and a payment, with a fee loop that signs to measure the size and rebuilds at an exact integer rate (satoshis per bytes, as miners publish it) until the fee covers it |
+| `mint` | Builders for a state transition, a funding tree of at most 1023 funding outputs, a payment and a spend of outputs the caller holds, with a fee loop that signs to measure the size and rebuilds at an exact integer rate (satoshis per bytes, as miners publish it) until the fee covers it |
 | `feepolicy` | Where the fee rate comes from: a static policy, or a broadcaster's published `/v1/policy`, cached and held to minimum and maximum rates |
 | `funding` | Funding-tree state kept between runs, and the BEEF kept for transactions spent before they mine |
 | `guard` | A structural walk of a BRC-74 BUMP, a BEEF or a raw transaction before the SDK allocates for it, and a public key taken only in its canonical encoding |
@@ -48,6 +48,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `publish` | The settlement leg (EF to an ingress, hex to a node RPC, arcade by default, ARC) and the BEEF object leg to an overlay host, which never share a socket, plus a transition journal |
 | `producer` | A producer's orchestration: fee inputs and change from a coin pool, settlement, the funding-tree lifecycle, the one kept copy of each unproven transaction, and proof collection that republishes what has mined |
 | `chainview` | Whether a transaction can still mine: a settlement leg's error read as a definitive refusal or as transient, and the input another transaction spent |
+| `race` | A paid race, written once: a bounty in one output, hosts ranked by first sight, the first K that pass paid by rank to keys BRC-29 derives. The decision (`Rank`, `Settle`, `Payouts`), the payee's checks of a spend of the bounty (`Bounty.At`, `Bounty.Find`), and the payer's settlement and reclaim transactions. No state, no wire form, no proof check: those stay each application's |
 | `purse` | The client and payee legs of a BRC-105 payment for a priced question, over the embedded wallet: pay one output on a 402, and take a BRC-29 payment into the pool |
 | `payee` | The payee's side of those payments: the payee key, a host's versioned ledger of accepted payments read and written byte for byte, the host's replay and conflict rule, and an idempotent settle run into the pool with its counts |
 | `unicast` | Publishing without the plane: each object submitted to every host on its own, retried per host, counted against a quorum, an answer that admits nothing optionally confirmed by a lookup, per-host tallies, and a facade that fans out for code that publishes through one |
@@ -104,7 +105,7 @@ Its commands' flags are in [devkit/README.md](devkit/README.md).
 Go, pinned to an exact tag, the latest in [docs/versioning.md](docs/versioning.md):
 
 ```bash
-go get github.com/lightwebinc/bcommon@v0.47.0
+go get github.com/lightwebinc/bcommon@v0.48.0
 ```
 
 TypeScript: the package is packed from the same tag and vendored, so the
@@ -112,10 +113,10 @@ application's lockfile pins its bytes, and the application supplies the
 `@bsv/sdk` peer at the exact version the package names:
 
 ```bash
-git clone --depth 1 --branch v0.47.0 https://github.com/lightwebinc/bcommon
-cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.47.0.tgz
+git clone --depth 1 --branch v0.48.0 https://github.com/lightwebinc/bcommon
+cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.48.0.tgz
 # in the application, with the tarball copied to vendor/
-npm install ./vendor/lightwebinc-bcommon-0.47.0.tgz @bsv/sdk@4.1.2
+npm install ./vendor/lightwebinc-bcommon-0.48.0.tgz @bsv/sdk@4.1.2
 ```
 
 ## Usage

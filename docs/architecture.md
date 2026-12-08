@@ -81,6 +81,7 @@ beside the standard library and, where noted, go-sdk.
 | 3 | `verify` | `carrier`, `guard` | yes |
 | 3 | `acceptance` | `chainview`, `nodeapi`, `publish` | yes |
 | 4 | `bwallet` | `funding`, `guard`, `nodeapi`, `pushdrop` | yes |
+| 5 | `race` | `bwallet`, `mint` | yes |
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
@@ -96,6 +97,7 @@ Every edge inside the module:
   purse    ──▶ producer, bwallet, chainview, funding, guard, mint, nodeapi,
                publish, termsafe
   producer ──▶ bwallet, chaintoken, funding, guard, mint, nodeapi, publish
+  race     ──▶ bwallet, mint
   verify   ──▶ carrier ──▶ pushdrop ──▶ guard
   chaintoken ▶ pushdrop, guard
   authz    ──▶ cbor, chaintoken, guard, pushdrop, record
