@@ -84,7 +84,7 @@ func TestAskShape(t *testing.T) {
 
 // run runs a against e until e has seen n asks, and returns the outcomes
 // and the log lines.
-func run(t *testing.T, a *Asker, e *engine, n int) (oks []bool, logs []string) {
+func run(t *testing.T, a *Asker, _ *engine, n int) (oks []bool, logs []string) {
 	t.Helper()
 	var mu sync.Mutex
 	a.Logf = func(f string, args ...any) { mu.Lock(); logs = append(logs, fmt.Sprintf(f, args...)); mu.Unlock() }

@@ -31,6 +31,7 @@ import (
 // a hostile item recurse without limit.
 const MaxDepth = 16
 
+// The reasons Decode and Encode refuse an item.
 var (
 	ErrNotCanonical = errors.New("cbor: not canonical")
 	ErrUnsupported  = errors.New("cbor: unsupported item")

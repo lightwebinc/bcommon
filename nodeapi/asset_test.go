@@ -302,7 +302,7 @@ func TestHashAtHeightReadsBackFromTheTip(t *testing.T) {
 
 func TestAsset429IsRetried(t *testing.T) {
 	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if atomic.AddInt32(&hits, 1) == 1 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return

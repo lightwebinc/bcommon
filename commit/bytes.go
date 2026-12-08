@@ -263,7 +263,7 @@ func SegmentRoot(content []byte, size int) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	w.Write(content)
+	_, _ = w.Write(content)
 	return w.Root(), nil
 }
 

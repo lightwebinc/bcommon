@@ -20,7 +20,7 @@ const spendBy = "222222222222222222222222222222222222222222222222222222222222222
 // unspent, except output 3, whose status is not evidence. It counts reads.
 func utxoServer(t *testing.T, n int, reads *atomic.Int32) *Asset {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		reads.Add(1)
 		var b strings.Builder
 		b.WriteByte('[')
@@ -115,13 +115,13 @@ func TestSpendCacheForgetsAFailedRead(t *testing.T) {
 	fail := atomic.Bool{}
 	fail.Store(true)
 	var reads atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		reads.Add(1)
 		if fail.Load() {
 			http.Error(w, "no", http.StatusNotFound)
 			return
 		}
-		fmt.Fprintf(w, `[{"txid":%q,"vout":0,"status":"OK"}]`, spendTx)
+		_, _ = fmt.Fprintf(w, `[{"txid":%q,"vout":0,"status":"OK"}]`, spendTx)
 	}))
 	defer srv.Close()
 	c := &SpendCache{Source: &Asset{Base: srv.URL}, TTL: time.Hour}

@@ -141,7 +141,7 @@ func (c *Command) key(out string) error {
 	}
 	env := payee.KeyEnv(c.App)
 	if out == "-" {
-		fmt.Fprint(c.stdout(), payee.KeyLine(env, k))
+		_, _ = fmt.Fprint(c.stdout(), payee.KeyLine(env, k))
 		c.note("%s", payee.PrintedKeyNote)
 		return nil
 	}
@@ -152,7 +152,7 @@ func (c *Command) key(out string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.stdout(), note)
+	_, _ = fmt.Fprintln(c.stdout(), note)
 	return nil
 }
 
@@ -199,7 +199,7 @@ func (c *Command) note(format string, args ...any) {
 		return
 	}
 	if c.Stderr != nil {
-		fmt.Fprintf(c.Stderr, format+"\n", args...)
+		_, _ = fmt.Fprintf(c.Stderr, format+"\n", args...)
 	}
 }
 

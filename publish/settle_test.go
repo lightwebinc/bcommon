@@ -77,7 +77,7 @@ func listen(t *testing.T) *recorder {
 			r.wg.Add(1)
 			go func() {
 				defer r.wg.Done()
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				b, _ := io.ReadAll(c)
 				r.mu.Lock()
 				r.conns = append(r.conns, b)
@@ -85,7 +85,7 @@ func listen(t *testing.T) *recorder {
 			}()
 		}
 	}()
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	return r
 }
 
@@ -172,7 +172,7 @@ type failingConn struct {
 	closed bool
 }
 
-func (c *failingConn) Write(b []byte) (int, error) { return 3, errors.New("peer went away") }
+func (c *failingConn) Write(_ []byte) (int, error) { return 3, errors.New("peer went away") }
 func (c *failingConn) Close() error {
 	c.closed = true
 	return c.Conn.Close()
@@ -225,7 +225,7 @@ func TestTCPIngressDialFailureIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
-	ln.Close() // nothing listens here now
+	_ = ln.Close() // nothing listens here now
 	err = (&TCPIngress{Addr: addr, DialTimeout: time.Second}).Submit(context.Background(), signedTx(t))
 	if err == nil || !strings.Contains(err.Error(), "dial") {
 		t.Fatalf("err %v, want a dial error", err)

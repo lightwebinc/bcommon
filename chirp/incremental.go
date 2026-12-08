@@ -176,7 +176,7 @@ func (v *Incremental) pump() {
 		v.mu.Lock()
 		seen := v.kick
 		v.mu.Unlock()
-		v.walk(false)
+		_ = v.walk(false)
 		v.walking.Unlock()
 		v.mu.Lock()
 		again := v.kick != seen && !v.finished

@@ -13,7 +13,7 @@ import (
 // bidirectional override that would reverse the rest of the line is
 // dropped, and the color survives only when the reader asked for it.
 func ExampleSanitize() {
-	hostile := "status \x1b]0;you have been pwned\x07\x1b[2J\x1b[32mgreen\x1b[0m ‮evil"
+	hostile := "status \x1b]0;you have been pwned\x07\x1b[2J\x1b[32mgreen\x1b[0m \u202eevil"
 
 	fmt.Printf("%q\n", termsafe.Text(hostile))
 	fmt.Printf("%q\n", termsafe.Sanitize(hostile, termsafe.Options{ANSI: true}))

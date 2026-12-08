@@ -246,7 +246,7 @@ func TestTheFloorSitsUnderEveryRealHeader(t *testing.T) {
 func TestA429IsRetriedAndAProvenRootIsReused(t *testing.T) {
 	calls := 0
 	body := sourceFixture(t, "woc-main-900000")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
 		if calls == 1 {
 			w.Header().Set("Retry-After", "0")

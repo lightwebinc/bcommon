@@ -44,7 +44,7 @@ func (a *Asset) get(ctx context.Context, path string) ([]byte, error) {
 		// node that pads an error page still answers 404 here and a caller
 		// still reads that as ErrNotMined.
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}

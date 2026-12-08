@@ -87,7 +87,7 @@ func (t *TCPIngress) Submit(ctx context.Context, tx *transaction.Transaction) er
 	if err != nil {
 		return fmt.Errorf("publish: dial %s: %w", t.Addr, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	deadline := time.Now().Add(t.WriteTimeout)
 	if t.WriteTimeout == 0 {

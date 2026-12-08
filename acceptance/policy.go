@@ -191,6 +191,7 @@ func convert(cents, centsPerCoin uint64) uint64 {
 // may ask to be fast, which changes nothing: the receiver decides.
 type Ask int
 
+// What a payer may ask: nothing, to be fast, or to be held.
 const (
 	AskNone Ask = iota
 	AskFast

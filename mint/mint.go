@@ -138,8 +138,10 @@ func (f Fees) For(size int) (uint64, error) {
 }
 
 var (
+	// ErrInsufficient is a fee input too small for the outputs and the fee.
 	ErrInsufficient = errors.New("mint: fee input cannot cover the outputs and the fee")
-	ErrNoChange     = errors.New("mint: nil change script")
+	// ErrNoChange is a build given no change script.
+	ErrNoChange = errors.New("mint: nil change script")
 	// ErrTreeTooLarge is a funding tree of more than MaxFundingOutputs
 	// funding outputs.
 	ErrTreeTooLarge = errors.New("mint: a funding tree holds at most 1023 funding outputs")

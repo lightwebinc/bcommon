@@ -156,11 +156,11 @@ func TestCertificateFresh(t *testing.T) {
 // Every rule of section 4.1 and every malformed certificate is refused,
 // with ErrCertificate, and no source is asked.
 func TestCheckHandleCertificateRefusals(t *testing.T) {
-	edit := func(old, new string) string {
+	edit := func(old, repl string) string {
 		if !strings.Contains(exCert, old) {
 			t.Fatalf("no %q in the example", old)
 		}
-		return strings.Replace(exCert, old, new, 1)
+		return strings.Replace(exCert, old, repl, 1)
 	}
 	highS := func() string {
 		sig, _ := hex.DecodeString("30450221008becb25058954be7cf6f8c46d3a0411a85a9aed55ef90466651fc75374e2bdcf02205a232796a1c2dd0bd7096428a5e6fb766eee404f441a93a261986486ba3b553c")

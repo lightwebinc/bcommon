@@ -392,7 +392,7 @@ func resolveTo(t *testing.T, ips ...[4]byte) {
 // answerWith serves one DNS exchange in the stream framing a connection that
 // is not a packet connection gets: a two-byte length, then the message.
 func answerWith(c net.Conn, ips [][4]byte) {
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	var n [2]byte
 	if _, err := io.ReadFull(c, n[:]); err != nil {
 		return

@@ -179,7 +179,7 @@ func readWire(b []byte, bound int, inPlace bool) (*Wire, error) {
 			// or subject is checked.
 			start := int64(len(b)) - int64(r.Len())
 			var n int64
-			var err error = errNotInPlace
+			var err = errNotInPlace
 			if inPlace {
 				var t *transaction.Transaction
 				var m int

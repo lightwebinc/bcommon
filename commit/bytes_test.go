@@ -121,7 +121,7 @@ func TestByteTreeVector(t *testing.T) {
 		}
 		w, _ := NewSegmentWriter(v.SegmentSize)
 		for off := 0; off < len(c); off += 1000 {
-			w.Write(c[off:min(off+1000, len(c))])
+			_, _ = w.Write(c[off:min(off+1000, len(c))])
 		}
 		if w.Root() != root || w.Segments() != uint64(o.Segments) {
 			t.Errorf("size %d: writer root %x over %d segments", o.Size, w.Root(), w.Segments())

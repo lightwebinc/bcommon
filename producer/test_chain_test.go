@@ -310,7 +310,7 @@ func (l *testChain) serve(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprintf(w, `{"blockHashes":[%q],"blockHeights":[%d],"subtreeIdxs":[0],"mainChainIndex":0}`, fmt.Sprintf("%064x", h), h)
+		_, _ = fmt.Fprintf(w, `{"blockHashes":[%q],"blockHeights":[%d],"subtreeIdxs":[0],"mainChainIndex":0}`, fmt.Sprintf("%064x", h), h)
 	case strings.HasPrefix(path, "/node/api/v1/utxos/"):
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/node/api/v1/utxos/"), "/json")
 		tx, ok := l.known[id]

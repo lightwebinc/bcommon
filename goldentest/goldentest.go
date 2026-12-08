@@ -86,6 +86,8 @@ type Tracker struct {
 
 var _ chaintracker.ChainTracker = (*Tracker)(nil)
 
+// IsValidRootForHeight reports whether root is the one Roots holds for
+// height; a height Roots does not hold is not valid and not an error.
 func (s *Tracker) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, height uint32) (bool, error) {
 	want, ok := s.Roots[height]
 	if !ok || root == nil {
@@ -94,4 +96,5 @@ func (s *Tracker) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, 
 	return want == root.String(), nil
 }
 
+// CurrentHeight is Tip.
 func (s *Tracker) CurrentHeight(context.Context) (uint32, error) { return s.Tip, nil }

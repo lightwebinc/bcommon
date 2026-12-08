@@ -127,7 +127,7 @@ func TestBadAuthIsAnHTTPError(t *testing.T) {
 
 func Test429IsRetriedOnce(t *testing.T) {
 	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if atomic.AddInt32(&hits, 1) == 1 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -146,7 +146,7 @@ func Test429IsRetriedOnce(t *testing.T) {
 }
 
 func Test429BackoffHonoursContext(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	t.Cleanup(srv.Close)

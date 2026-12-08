@@ -52,7 +52,7 @@ func newHost(t *testing.T, fail int) *host {
 			admit = "[]"
 		}
 		h.held[string(b)] = true
-		fmt.Fprintf(w, `{%q:{"outputsToAdmit":%s,"coinsToRetain":[]}}`, r.Header.Get("x-topics"), admit)
+		_, _ = fmt.Fprintf(w, `{%q:{"outputsToAdmit":%s,"coinsToRetain":[]}}`, r.Header.Get("x-topics"), admit)
 	}))
 	t.Cleanup(h.Close)
 	return h

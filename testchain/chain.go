@@ -543,7 +543,7 @@ func (c *Chain) Ingress(l net.Listener) {
 				return
 			}
 			go func() {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				b, err := io.ReadAll(io.LimitReader(conn, 8<<20))
 				if err != nil || len(b) < 10 || !bytes.Equal(b[4:10], []byte{0, 0, 0, 0, 0, 0xef}) {
 					c.ingressRefused.Add(1)

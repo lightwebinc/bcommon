@@ -148,7 +148,7 @@ func TestAReaderActsOnItsKinds(t *testing.T) {
 
 	// A reader's own rule makes a problem of an entry it acts on, and
 	// leaves another reader's alone.
-	strict, err := Open(path, Options{Acts: []string{"owner", "domain"}, Check: func(kind, value string) error {
+	strict, err := Open(path, Options{Acts: []string{"owner", "domain"}, Check: func(kind, _ string) error {
 		if kind == "owner" || kind == "site" {
 			return errors.New("refused by the reader")
 		}

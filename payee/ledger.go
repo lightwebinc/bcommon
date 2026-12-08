@@ -179,7 +179,7 @@ func readLedgerFile(path string, warn io.Writer) ([]Payment, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return ReadLedger(f, path, warn)
 }
 
@@ -272,6 +272,6 @@ func (c *Claims) Claim(txid string, inputs []string) Claim {
 // say writes one line to w, filtered for the terminal.
 func say(w io.Writer, s string) {
 	if w != nil {
-		fmt.Fprintln(w, termsafe.Text(s))
+		_, _ = fmt.Fprintln(w, termsafe.Text(s))
 	}
 }

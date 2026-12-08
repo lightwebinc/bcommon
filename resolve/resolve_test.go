@@ -334,7 +334,7 @@ func TestResolveRefusesRevoked(t *testing.T) {
 	}
 
 	// revoked:true under a 200 is non-conforming, and still a revocation.
-	revokedOK := func(w http.ResponseWriter, r *http.Request) {
+	revokedOK := func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"metanetHandles":"1.0","handle":"alice","domain":"example.com","identityKey":"` + identityKeyHex + `","certificate":{},"messagebox":"","ttl":0,"revoked":true}`))
 	}
 	c = tlsServer(t, map[string]http.HandlerFunc{
@@ -479,7 +479,7 @@ func TestBadIdentityKeysAreRefused(t *testing.T) {
 		"zz" + identityKeyHex[2:], // not hex
 		"",
 	} {
-		answer := func(w http.ResponseWriter, r *http.Request) {
+		answer := func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"metanetHandles":"1.0","handle":"alice","domain":"example.com","identityKey":"` + bad + `","certificate":{},"messagebox":"","ttl":0,"revoked":false}`))
 		}
 		c := tlsServer(t, map[string]http.HandlerFunc{

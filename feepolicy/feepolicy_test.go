@@ -209,7 +209,7 @@ func TestARCDegradesToCacheThenStatic(t *testing.T) {
 	var notes []string
 	a := arc(c, mint.DefaultFees, srv.URL)
 	a.Max = mint.Rate{Sats: 1, Bytes: 1} // above the network rate, which is the default cap
-	a.Note = func(f string, args ...any) { notes = append(notes, f) }
+	a.Note = func(f string, _ ...any) { notes = append(notes, f) }
 	if f, _ := a.Fees(ctx); f.Rate.Sats != 200 {
 		t.Fatalf("%+v", f)
 	}
@@ -248,7 +248,7 @@ func TestARCDegradesToCacheThenStatic(t *testing.T) {
 
 func TestARCTimeout(t *testing.T) {
 	block := make(chan struct{})
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {
 		case <-block:
 		case <-r.Context().Done():

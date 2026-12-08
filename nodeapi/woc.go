@@ -136,7 +136,7 @@ func (w *WoC) get(ctx context.Context, path string, limit int) (int, []byte, err
 			return 0, nil, err
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil {
 			return 0, nil, err
 		}

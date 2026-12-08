@@ -98,18 +98,24 @@ func (u *derivedUnlocker) EstimateLength(_ *transaction.Transaction, _ uint32) u
 
 // PaymentDestination, DerivedKey, DerivedScript and DerivedUnlocker on the
 // embedded wallet are the Signer's; see signer.go.
+
+// PaymentDestination is the Signer's: the P2PKH script that pays recipient.
 func (e *Embedded) PaymentDestination(ctx context.Context, recipientHex, prefix, suffix string) (*script.Script, error) {
 	return e.Signer().PaymentDestination(ctx, recipientHex, prefix, suffix)
 }
 
+// DerivedKey is the Signer's: our public key under d.
 func (e *Embedded) DerivedKey(ctx context.Context, d *Derivation) (*ec.PublicKey, error) {
 	return e.Signer().DerivedKey(ctx, d)
 }
 
+// DerivedScript is the Signer's: the P2PKH script for DerivedKey.
 func (e *Embedded) DerivedScript(ctx context.Context, d *Derivation) (*script.Script, error) {
 	return e.Signer().DerivedScript(ctx, d)
 }
 
+// DerivedUnlocker is the Signer's: it spends an output locked to the key d
+// derives.
 func (e *Embedded) DerivedUnlocker(d *Derivation) transaction.UnlockingScriptTemplate {
 	return e.Signer().DerivedUnlocker(d)
 }
