@@ -96,9 +96,18 @@ func checkLabel(kind, s string, limit int) error {
 // checkDomain enforces the RFC 1123 section 2.1 hostname shape on an already
 // lowercased domain. A port, a path or a scheme is refused with the rest: the
 // grammar names a host, and anything else is not one.
+//
+// An address is not a domain. The hostname shape alone admits 127.0.0.1 and
+// the forms some resolvers also read as addresses (10.1, 0x7f.0.0.1), so the
+// last label must not be a number: no top-level domain is one (RFC 3696
+// section 2), and a name that ends in one would make the reader fetch from
+// an address its writer chose.
 func checkDomain(d string) error {
 	if len(d) > maxDomain {
 		return fmt.Errorf("domain is %d characters, the limit is %d", len(d), maxDomain)
+	}
+	if isNumber(d[strings.LastIndexByte(d, '.')+1:]) {
+		return fmt.Errorf("domain %q is an address, not a domain name: its last label is a number", d)
 	}
 	for _, label := range strings.Split(d, ".") {
 		if label == "" {
@@ -117,4 +126,27 @@ func checkDomain(d string) error {
 		}
 	}
 	return nil
+}
+
+// isNumber reports whether a label is a number as an address parser may read
+// one: decimal digits, or 0x and hexadecimal digits.
+func isNumber(label string) bool {
+	if h, ok := strings.CutPrefix(label, "0x"); ok {
+		label = h
+		for i := 0; i < len(label); i++ {
+			if c := label[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	if label == "" {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

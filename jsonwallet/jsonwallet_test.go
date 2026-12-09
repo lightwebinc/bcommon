@@ -118,8 +118,10 @@ func TestRequestsAreTheBRC100Forms(t *testing.T) {
 	if _, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if h := d.headers["getPublicKey"]; h.Get("Origin") != "http://bstack.test" || h.Get("Originator") != "http://bstack.test" {
-		t.Errorf("the originator headers: %q %q", h.Get("Origin"), h.Get("Originator"))
+	// Originator is the SDK client's own: the originator as given. Origin
+	// is the same as a browser writes one.
+	if h := d.headers["getPublicKey"]; h.Get("Origin") != "http://bstack.test" || h.Get("Originator") != "bstack.test" {
+		t.Errorf("the originator headers: Origin %q, Originator %q", h.Get("Origin"), h.Get("Originator"))
 	}
 	yes := true
 	if _, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: self, ForSelf: &yes}, ""); err != nil {
@@ -265,5 +267,241 @@ func TestOriginHeader(t *testing.T) {
 		if got := originHeader(in); got != want {
 			t.Errorf("originHeader(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// body is what the wallet was sent for a call, decoded.
+func (d *desktop) body(t *testing.T, call string) map[string]any {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(d.bodies[call]), &m); err != nil {
+		t.Fatalf("%s was sent %q: %v", call, d.bodies[call], err)
+	}
+	return m
+}
+
+// Three arguments leave in the form a wallet that validates takes, where
+// the SDK's own encoding differs.
+func TestArgumentsATypeScriptWalletTakes(t *testing.T) {
+	ctx := context.Background()
+	d, url := newDesktop(t)
+	w, err := Dial("bstack.test", url, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// inputBEEF is an array of byte values, not base64.
+	d.answers["createAction"] = `{"txid":"87610e722b958af4eaf2c697a4b2088ec51c6a52e9b626852410ea1492e8b255"}`
+	if _, err := w.CreateAction(ctx, wallet.CreateActionArgs{Description: "a payment", InputBEEF: []byte{0, 1, 254, 255}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := d.body(t, "createAction")
+	beef, ok := got["inputBEEF"].([]any)
+	if !ok || len(beef) != 4 || beef[0] != 0.0 || beef[1] != 1.0 || beef[2] != 254.0 || beef[3] != 255.0 {
+		t.Errorf("inputBEEF was sent as %#v", got["inputBEEF"])
+	}
+	if got["description"] != "a payment" {
+		t.Errorf("the rest of the arguments: %v", got)
+	}
+
+	// labels is absent when there are none, and an array when there are.
+	d.answers["internalizeAction"] = `{"accepted":true}`
+	args := wallet.InternalizeActionArgs{Tx: []byte{1, 2}, Description: "a payment", Outputs: []wallet.InternalizeOutput{}}
+	if _, err := w.InternalizeAction(ctx, args, ""); err != nil {
+		t.Fatal(err)
+	}
+	got = d.body(t, "internalizeAction")
+	if v, sent := got["labels"]; sent {
+		t.Errorf("labels was sent as %#v", v)
+	}
+	if tx, ok := got["tx"].([]any); !ok || len(tx) != 2 {
+		t.Errorf("tx was sent as %#v", got["tx"])
+	}
+	args.Labels = []string{"a"}
+	if _, err := w.InternalizeAction(ctx, args, ""); err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := d.body(t, "internalizeAction")["labels"].([]any); !ok || len(l) != 1 || l[0] != "a" {
+		t.Errorf("labels were not sent: %v", d.body(t, "internalizeAction"))
+	}
+
+	// include is absent when none was asked for.
+	d.answers["listOutputs"] = `{"totalOutputs":0,"outputs":[]}`
+	if _, err := w.ListOutputs(ctx, wallet.ListOutputsArgs{Basket: "fund"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	got = d.body(t, "listOutputs")
+	if v, sent := got["include"]; sent {
+		t.Errorf("include was sent as %#v", v)
+	}
+	if got["basket"] != "fund" || got["tagQueryMode"] != "any" {
+		t.Errorf("the rest of the arguments: %v", got)
+	}
+}
+
+// A 200 answer with nothing in it is not the call having worked.
+func TestAnEmptyAnswerIsNoSuccess(t *testing.T) {
+	ctx := context.Background()
+	d, url := newDesktop(t)
+	w, err := Dial("bstack.test", url, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]func() error{
+		"createAction": func() error {
+			_, err := w.CreateAction(ctx, wallet.CreateActionArgs{Description: "a payment"}, "")
+			return err
+		},
+		"signAction": func() error {
+			_, err := w.SignAction(ctx, wallet.SignActionArgs{Reference: []byte{1}}, "")
+			return err
+		},
+		"internalizeAction": func() error {
+			_, err := w.InternalizeAction(ctx, wallet.InternalizeActionArgs{Tx: []byte{1}, Description: "a payment"}, "")
+			return err
+		},
+		"getPublicKey": func() error {
+			_, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+			return err
+		},
+		"createHmac": func() error {
+			_, err := w.CreateHMAC(ctx, wallet.CreateHMACArgs{EncryptionArgs: self, Data: []byte{1}}, "")
+			return err
+		},
+		"createSignature": func() error {
+			_, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{EncryptionArgs: self, Data: []byte{1}}, "")
+			return err
+		},
+		"encrypt": func() error {
+			_, err := w.Encrypt(ctx, wallet.EncryptArgs{EncryptionArgs: self, Plaintext: []byte{1}}, "")
+			return err
+		},
+	}
+	for name, call := range calls {
+		for _, empty := range []string{`{}`, `{"unknown":1}`} {
+			d.mu.Lock()
+			d.answers[name] = empty
+			d.mu.Unlock()
+			if err := call(); err == nil {
+				t.Errorf("%s answered %s and the call succeeded", name, empty)
+			} else if !errors.Is(err, ErrEmptyAnswer) && name != "getPublicKey" && name != "createHmac" {
+				// The SDK may refuse an absent key or hmac itself.
+				t.Errorf("%s answered %s: %v, want ErrEmptyAnswer", name, empty, err)
+			}
+		}
+	}
+	d.mu.Lock()
+	d.answers["internalizeAction"] = `{"accepted":false}`
+	d.mu.Unlock()
+	if err := calls["internalizeAction"](); !errors.Is(err, ErrEmptyAnswer) {
+		t.Errorf("accepted false: %v", err)
+	}
+}
+
+// An answer at the bound is read; one byte more is an error that says so.
+func TestTheAnswerBound(t *testing.T) {
+	const head, tail = `{"version":"`, `"}`
+	var size int
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(rw, head)
+		_, _ = rw.Write([]byte(strings.Repeat("v", size-len(head)-len(tail))))
+		_, _ = io.WriteString(rw, tail)
+	}))
+	t.Cleanup(srv.Close)
+
+	// The rule, at a bound small enough to run every time.
+	for _, tc := range []struct {
+		size int
+		over bool
+	}{{1024, false}, {1025, true}, {4096, true}} {
+		size = tc.size
+		hc := &http.Client{Transport: transport{max: 1024}}
+		resp, err := hc.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if tc.over != errors.Is(err, ErrAnswerTooLarge) || (!tc.over && (err != nil || len(b) != tc.size)) {
+			t.Errorf("%d bytes at a bound of 1024: read %d, %v", tc.size, len(b), err)
+		}
+	}
+
+	// The bound Dial sets, at its real size.
+	if testing.Short() {
+		t.Skip("the 64 MiB answers are skipped in short mode")
+	}
+	w, err := Dial("bstack.test", srv.URL, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size = MaxAnswer
+	if v, err := w.GetVersion(context.Background(), nil, ""); err != nil || len(v.Version) != MaxAnswer-len(head)-len(tail) {
+		t.Fatalf("an answer of MaxAnswer bytes: %v", err)
+	}
+	size = MaxAnswer + 1
+	if _, err := w.GetVersion(context.Background(), nil, ""); !errors.Is(err, ErrAnswerTooLarge) {
+		t.Fatalf("an answer one byte over MaxAnswer: %v", err)
+	}
+}
+
+// A wallet answers its own address: a redirect is not followed, to another
+// host or to its own.
+func TestARedirectIsNotFollowed(t *testing.T) {
+	var elsewhere int
+	other := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		elsewhere++
+		_, _ = io.WriteString(rw, `{"version":"elsewhere"}`)
+	}))
+	t.Cleanup(other.Close)
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			http.Redirect(rw, r, other.URL+"/getVersion", code)
+		}))
+		w, err := Dial("bstack.test", srv.URL, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := w.GetVersion(context.Background(), nil, "")
+		srv.Close()
+		if err == nil {
+			t.Errorf("a %d redirect answered %+v", code, v)
+		}
+	}
+	if elsewhere != 0 {
+		t.Errorf("a redirect was followed %d times", elsewhere)
+	}
+}
+
+// The wallet's address is a loopback host and a port, and nothing else.
+func TestTheFormsOfAWalletURL(t *testing.T) {
+	for _, good := range []string{"http://[::1]:3321", Scheme + "http://[::1]:3321/", "http://localhost:3321", "http://127.0.0.2:3321"} {
+		if _, err := Dial("x", good, time.Second); err != nil {
+			t.Errorf("Dial(%q): %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		"http://user:pass@127.0.0.1:3321", // credentials
+		"http://user@127.0.0.1:3321",      // a user name alone
+		"http://127.0.0.1@192.0.2.7:3321", // a loopback address as the user name
+		"http://127.0.0.1:3321@192.0.2.7", // the same, with a port
+		"http://localhost.:3321",          // a rooted name is the resolver's to answer
+		"http://localhost.example.com",    // a name that begins as localhost
+		"http://[::ffff:192.0.2.7]:3321",  // an IPv4-mapped address off this machine
+		"http://[fe80::1]:3321",           // link-local
+		"http://0.0.0.0:3321",             // every interface
+	} {
+		if _, err := Dial("x", bad, time.Second); err == nil {
+			t.Errorf("Dial(%q) was taken", bad)
+		}
+		if _, err := Open("x", Scheme+bad, time.Second); err == nil {
+			t.Errorf("Open(%q) was taken", Scheme+bad)
+		}
+	}
+	// A user name is sent nowhere: the call is refused before a request.
+	if _, err := Dial("x", "http://user:pass@127.0.0.1:3321", time.Second); err == nil || errors.Is(err, wirewallet.ErrNotLoopback) {
+		t.Errorf("credentials on a loopback URL: %v", err)
 	}
 }

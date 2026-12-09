@@ -90,22 +90,25 @@ func ReclaimTx(bounty mint.Input, fee *mint.Input, change *script.Script, fees m
 	return mint.Spend([]mint.Input{bounty}, nil, fee, change, fees)
 }
 
-// SameEffect reports whether b spends exactly a's outpoints, in a's order,
-// and creates exactly a's outputs: a re-encoding of a (the unlocking
-// scripts differ, so the transaction id does).
+// SameEffect reports whether b is a re-encoding of a: the same version and
+// lock time, exactly a's outpoints in a's order with a's sequence numbers,
+// and exactly a's outputs. Only the unlocking scripts may differ, so the
+// transaction id does.
 func SameEffect(a, b *transaction.Transaction) bool {
-	if a == nil || b == nil || len(a.Inputs) != len(b.Inputs) || len(a.Outputs) != len(b.Outputs) {
+	if a == nil || b == nil || len(a.Inputs) != len(b.Inputs) || len(a.Outputs) != len(b.Outputs) ||
+		a.Version != b.Version || a.LockTime != b.LockTime {
 		return false
 	}
 	for i := range a.Inputs {
 		x, y := a.Inputs[i], b.Inputs[i]
-		if x.SourceTXID == nil || y.SourceTXID == nil || *x.SourceTXID != *y.SourceTXID || x.SourceTxOutIndex != y.SourceTxOutIndex {
+		if x == nil || y == nil || x.SourceTXID == nil || y.SourceTXID == nil || *x.SourceTXID != *y.SourceTXID ||
+			x.SourceTxOutIndex != y.SourceTxOutIndex || x.SequenceNumber != y.SequenceNumber {
 			return false
 		}
 	}
 	for i := range a.Outputs {
 		x, y := a.Outputs[i], b.Outputs[i]
-		if x.Satoshis != y.Satoshis || x.LockingScript == nil || y.LockingScript == nil || !bytes.Equal(*x.LockingScript, *y.LockingScript) {
+		if x == nil || y == nil || x.Satoshis != y.Satoshis || x.LockingScript == nil || y.LockingScript == nil || !bytes.Equal(*x.LockingScript, *y.LockingScript) {
 			return false
 		}
 	}

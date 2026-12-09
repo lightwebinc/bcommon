@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -805,5 +807,109 @@ func TestANilClientIsNotANilPointer(t *testing.T) {
 	_, err = ResolveHandle(ctx, nil, m, alice())
 	if want := `resolve: alice@example.com: Get "https://example.com/.well-known/metanet-handles/resolve?handle=alice": context canceled`; !errors.Is(err, context.Canceled) || err.Error() != want {
 		t.Errorf("answer: got %v, want\n%q", err, want)
+	}
+}
+
+// The discovery policy connects to public addresses only. The ranges here
+// are the ones a name could use to reach inside the reader's own network.
+func TestIsPublic(t *testing.T) {
+	for _, tc := range []struct {
+		addr string
+		want bool
+	}{
+		{"93.184.216.34", true},
+		{"2606:2800:220:1:248:1893:25c8:1946", true},
+		{"127.0.0.1", false},              // loopback
+		{"127.255.255.254", false},        // loopback, far end
+		{"::1", false},                    // loopback
+		{"10.0.0.1", false},               // RFC 1918
+		{"172.16.0.1", false},             // RFC 1918
+		{"172.31.255.255", false},         // RFC 1918
+		{"192.168.1.1", false},            // RFC 1918
+		{"169.254.169.254", false},        // link-local (metadata services)
+		{"fe80::1", false},                // link-local
+		{"fe80::1%eth0", false},           // link-local with a zone
+		{"fc00::1", false},                // unique local
+		{"fd12:3456:789a::1", false},      // unique local
+		{"::ffff:127.0.0.1", false},       // IPv4-mapped loopback
+		{"::ffff:10.0.0.1", false},        // IPv4-mapped private
+		{"::ffff:169.254.169.254", false}, // IPv4-mapped link-local
+		{"::ffff:93.184.216.34", true},    // IPv4-mapped public
+		{"0.0.0.0", false},                // unspecified
+		{"::", false},                     // unspecified
+		{"100.64.0.1", false},             // shared address space
+		{"198.18.0.1", false},             // benchmarking
+		{"224.0.0.1", false},              // multicast
+		{"ff02::1", false},                // multicast
+		{"255.255.255.255", false},        // broadcast
+		{"64:ff9b::7f00:1", false},        // NAT64 of 127.0.0.1
+		{"2002:7f00:1::1", false},         // 6to4 of 127.0.0.1
+		{"2001:0:4136:e378::1", false},    // Teredo
+		{"2001:1::1", true},               // beside Teredo, not in it
+		{"fec0::1", false},                // site-local
+		{"192.88.99.1", false},            // 6to4 relay anycast
+		{"172.32.0.1", true},              // just past RFC 1918
+		{"100.128.0.1", true},             // just past the shared space
+	} {
+		if got := IsPublic(netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Errorf("IsPublic(%s) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+	if IsPublic(netip.Addr{}) {
+		t.Error("the zero address is public")
+	}
+}
+
+// The filter is on the address the socket connects to, so it holds for a
+// literal, for a name, and for the URL a manifest names; Policy's
+// AllowPrivate is the one way past it.
+func TestTheClientRefusesAnAddressThatIsNotPublic(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("{}"))
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL) // https://127.0.0.1:port
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(u.Host)
+
+	for _, c := range []*http.Client{nil, NewHTTPClient(time.Second), Policy{Timeout: time.Second}.Client()} {
+		for _, host := range []string{"127.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "localhost"} {
+			target := &url.URL{Scheme: "https", Host: host + ":" + port, Path: "/manifest.json"}
+			if _, _, err := get(context.Background(), c, target); !errors.Is(err, ErrNotPublic) {
+				t.Errorf("GET %s: %v, want ErrNotPublic", target, err)
+			}
+		}
+	}
+
+	// A manifest that points resolution at a private address is refused
+	// the same way: the URL is the domain's, the connection is the reader's.
+	m := &Manifest{Handles: &Handles{Version: "1.0", Resolve: "https://169.254.169.254/latest/meta-data"}}
+	if _, err := ResolveHandle(context.Background(), NewHTTPClient(time.Second), m, Acct{Handle: "alice", Domain: "example.com"}); !errors.Is(err, ErrNotPublic) {
+		t.Errorf("a resolve URL at a link-local address: %v", err)
+	}
+
+	// The opt-in connects. The certificate is not for 127.0.0.1's name
+	// policy here, so trust the test server's own roots.
+	c := Policy{Timeout: 5 * time.Second, AllowPrivate: true}.Client()
+	c.Transport.(*http.Transport).TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig
+	status, _, err := get(context.Background(), c, u)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("AllowPrivate: %d, %v", status, err)
+	}
+}
+
+// An address is not a domain, in any of the forms a resolver may read as one.
+func TestParseAcctRefusesAnAddress(t *testing.T) {
+	for _, bad := range []string{"alice@127.0.0.1", "alice@10.0.0.1", "alice@192.168.1.1", "alice@169.254.169.254", "alice@10.1", "alice@0x7f.0.0.1", "alice@0x7f.0x1", "alice@example.0", "alice@[::1]", "alice@::1"} {
+		if got, err := ParseAcct(bad); err == nil {
+			t.Errorf("ParseAcct(%q) = %+v", bad, got)
+		}
+	}
+	for _, good := range []string{"alice@1.example", "alice@10.0.0.1.example.com", "alice@0x.example", "alice@example.x0"} {
+		if _, err := ParseAcct(good); err != nil {
+			t.Errorf("ParseAcct(%q): %v", good, err)
+		}
 	}
 }

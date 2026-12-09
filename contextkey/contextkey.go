@@ -19,7 +19,9 @@
 package contextkey
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -75,6 +77,37 @@ type Key struct {
 // Hex is the public key, compressed, in hex.
 func (k *Key) Hex() string { return fmt.Sprintf("%x", k.Public.Compressed()) }
 
+// A Key says its label and its public half and nothing else, however it is
+// printed or encoded: a Key handed to a logger, an error or a JSON encoder
+// must not carry the private key with it.
+
+// String is the label and the public key.
+func (k Key) String() string {
+	pub := "none"
+	if k.Public != nil {
+		pub = fmt.Sprintf("%x", k.Public.Compressed())
+	}
+	return fmt.Sprintf("contextkey.Key{%q %s}", k.Label, pub)
+}
+
+// GoString is String: %#v prints no more than %v does.
+func (k Key) GoString() string { return k.String() }
+
+// Format prints String under every verb.
+func (k Key) Format(f fmt.State, _ rune) { _, _ = fmt.Fprint(f, k.String()) }
+
+// MarshalJSON encodes the label and the public key.
+func (k Key) MarshalJSON() ([]byte, error) {
+	out := struct {
+		Label  string `json:"label"`
+		Public string `json:"public,omitempty"`
+	}{Label: k.Label}
+	if k.Public != nil {
+		out.Public = fmt.Sprintf("%x", k.Public.Compressed())
+	}
+	return json.Marshal(out)
+}
+
 // Wallet is what a context key needs of a wallet: one HMAC. Every BRC-100
 // wallet (wallet.Interface) is one.
 type Wallet interface {
@@ -127,7 +160,7 @@ func Derive(ctx context.Context, w Wallet, originator, label string) (*Key, erro
 	if err := Check(label); err != nil {
 		return nil, err
 	}
-	k, err := From(ctx, w, originator, Protocol, KeyID, []byte(Prefix+label))
+	k, err := from(ctx, w, originator, Protocol, KeyID, []byte(Prefix+label))
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +172,22 @@ func Derive(ctx context.Context, w Wallet, originator, label string) (*Key, erro
 // an application that made such keys before this package: bdns's publisher
 // key is From with its own three values, and stays the key it was. New
 // contexts use Derive.
+//
+// From refuses this package's own Protocol and KeyID with a message that
+// begins with Prefix: that form is Derive's, which holds the label to the
+// grammar, and From is not a way around it.
 func From(ctx context.Context, w Wallet, originator string, protocol wallet.Protocol, keyID string, message []byte) (*Key, error) {
+	// A wallet lowers the case of a protocol name and trims the space
+	// around it before it derives, so every such spelling is this protocol.
+	name := strings.ToLower(strings.TrimSpace(protocol.Protocol))
+	if protocol.SecurityLevel == Protocol.SecurityLevel && name == Protocol.Protocol &&
+		keyID == KeyID && bytes.HasPrefix(message, []byte(Prefix)) {
+		return nil, fmt.Errorf("%w: a context key under this package's protocol is made by Derive", ErrLabel)
+	}
+	return from(ctx, w, originator, protocol, keyID, message)
+}
+
+func from(ctx context.Context, w Wallet, originator string, protocol wallet.Protocol, keyID string, message []byte) (*Key, error) {
 	if w == nil {
 		return nil, errors.New("contextkey: no wallet")
 	}

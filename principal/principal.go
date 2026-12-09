@@ -179,15 +179,28 @@ type Resolver struct {
 	// AlwaysAsk asks the domain even for a pinned name and refuses an
 	// answer that differs from the pin (ErrPinMismatch). It costs the
 	// privacy the pin bought; a command that is about to pay may want it.
+	// It needs Names: with Names nil a pinned name is refused (ErrNoNames),
+	// never answered from the pin as if the domain had been asked.
 	AlwaysAsk bool
 }
 
 // Domain is the resolver of names by the two documents a domain publishes
-// (resolve.FetchManifest, resolve.ResolveHandle) over c;
-// resolve.NewHTTPClient makes a c with the policy the package describes.
+// (resolve.FetchManifest, resolve.ResolveHandle) over c.
+//
+// A nil c is the safe default: Domain makes one client with resolve's
+// discovery policy (resolve.NewHTTPClient), which among the rest refuses to
+// connect to an address that is not public, so a name cannot point the
+// reader at the loopback interface or a private network. A c the caller
+// gives is the caller's responsibility: Domain adds nothing to it. A
+// deployment whose domains are served inside a private network gives
+// resolve.Policy{AllowPrivate: true}.Client().
+//
 // It does not check a handle certificate: the caller does, with the
 // revocation source it has, when the act calls for it.
 func Domain(c *http.Client) func(context.Context, resolve.Acct) (*resolve.Handle, error) {
+	if c == nil {
+		c = resolve.NewHTTPClient(0)
+	}
 	return func(ctx context.Context, a resolve.Acct) (*resolve.Handle, error) {
 		m, err := resolve.FetchManifest(ctx, c, a.Domain)
 		if err != nil {
@@ -233,12 +246,15 @@ func (r *Resolver) Resolve(ctx context.Context, s string) (*Resolved, error) {
 		if pinKey, err = guard.ParsePubKeyHex(pin.KeyHex); err != nil {
 			return nil, fmt.Errorf("principal: the pin for %s: %w", acct, err)
 		}
-		if !r.AlwaysAsk || r.Names == nil {
+		if !r.AlwaysAsk {
 			out.Key, out.Via = pinKey, ViaPin
 			return out, nil
 		}
 	}
 	if r.Names == nil {
+		// With AlwaysAsk this refuses a pinned name too: the caller asked
+		// for the domain's word on every name, and a pin answered in its
+		// place would read as a check that was never made.
 		return nil, fmt.Errorf("%w (%s)", ErrNoNames, acct)
 	}
 	h, err := r.Names(ctx, acct)
@@ -259,14 +275,19 @@ func (r *Resolver) Resolve(ctx context.Context, s string) (*Resolved, error) {
 	return out, nil
 }
 
+// MaxAliasBytes is the largest alias file Aliases reads.
+const MaxAliasBytes = 1 << 20
+
 // Aliases reads an alias file: one alias a line, the alias, white space,
 // then a key or a name; "#" begins a comment; blank lines are skipped. An
 // alias given twice, a bad alias, or a value that is no key and no name is
 // an error naming the line: a file a person keeps by hand should not be
-// half read.
+// half read. For the same reason a file above MaxAliasBytes is an error, not
+// a file read up to the limit.
 func Aliases(r io.Reader) (map[string]string, error) {
 	out := map[string]string{}
-	sc := bufio.NewScanner(io.LimitReader(r, 1<<20))
+	lr := &io.LimitedReader{R: r, N: MaxAliasBytes + 1}
+	sc := bufio.NewScanner(lr)
 	for n := 1; sc.Scan(); n++ {
 		line, _, _ := strings.Cut(sc.Text(), "#")
 		f := strings.Fields(line)
@@ -290,6 +311,9 @@ func Aliases(r io.Reader) (map[string]string, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("principal: aliases: %w", err)
+	}
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("principal: aliases: the file is over %d bytes", MaxAliasBytes)
 	}
 	return out, nil
 }

@@ -320,15 +320,35 @@ func Spend(spends []Input, outs []*transaction.TransactionOutput, fee *Input, ch
 	if len(all) == 0 {
 		return nil, errors.New("mint: nothing to spend")
 	}
+	seen := make(map[string]bool, len(all))
+	var total uint64
 	for _, in := range all {
 		if in.Tx == nil || outOfRange(in.Vout, in.Tx) || in.Tx.Outputs[in.Vout] == nil || in.Unlocker == nil {
 			return nil, errors.New("mint: input out of range or unsigned")
 		}
+		at := fmt.Sprintf("%s:%d", in.Tx.TxID(), in.Vout)
+		if seen[at] {
+			return nil, errors.New("mint: one output given twice as an input")
+		}
+		seen[at] = true
+		sats := in.Tx.Outputs[in.Vout].Satoshis
+		if total+sats < total {
+			return nil, errors.New("mint: the inputs' value overflows")
+		}
+		total += sats
 	}
+	var paid uint64
 	for _, o := range outs {
 		if o == nil || o.LockingScript == nil {
 			return nil, errNoLock
 		}
+		if paid+o.Satoshis < paid {
+			return nil, errors.New("mint: the outputs' value overflows")
+		}
+		paid += o.Satoshis
+	}
+	if paid > total {
+		return nil, &InsufficientError{Inputs: total, Outputs: paid}
 	}
 	tx, err := build(func() (*transaction.Transaction, uint64, error) {
 		tx := transaction.NewTransaction()

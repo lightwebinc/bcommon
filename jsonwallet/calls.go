@@ -3,6 +3,8 @@ package jsonwallet
 import (
 	"context"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+
 	"github.com/bsv-blockchain/go-sdk/wallet"
 )
 
@@ -12,12 +14,18 @@ import (
 
 // CreateAction is the BRC-100 call of that name.
 func (c *client) CreateAction(ctx context.Context, args wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
-	return answer(c.j.CreateAction(ctx, args))
+	// An action that was made answers a transaction, its id, one to sign,
+	// or what became of the ones sent with it.
+	return filled("createAction", func(r *wallet.CreateActionResult) bool {
+		return r.Txid != (chainhash.Hash{}) || len(r.Tx) > 0 || r.SignableTransaction != nil || len(r.SendWithResults) > 0 || len(r.NoSendChange) > 0
+	})(c.j.CreateAction(ctx, args))
 }
 
 // SignAction is the BRC-100 call of that name.
 func (c *client) SignAction(ctx context.Context, args wallet.SignActionArgs, _ string) (*wallet.SignActionResult, error) {
-	return answer(c.j.SignAction(ctx, &args))
+	return filled("signAction", func(r *wallet.SignActionResult) bool {
+		return r.Txid != (chainhash.Hash{}) || len(r.Tx) > 0 || len(r.SendWithResults) > 0
+	})(c.j.SignAction(ctx, &args))
 }
 
 // AbortAction is the BRC-100 call of that name.
@@ -32,7 +40,9 @@ func (c *client) ListActions(ctx context.Context, args wallet.ListActionsArgs, _
 
 // InternalizeAction is the BRC-100 call of that name.
 func (c *client) InternalizeAction(ctx context.Context, args wallet.InternalizeActionArgs, _ string) (*wallet.InternalizeActionResult, error) {
-	return answer(c.j.InternalizeAction(ctx, args))
+	// The one member is "accepted", and the interface defines it as true:
+	// an answer without it, or with false, is no acceptance.
+	return filled("internalizeAction", func(r *wallet.InternalizeActionResult) bool { return r.Accepted })(c.j.InternalizeAction(ctx, args))
 }
 
 // ListOutputs is the BRC-100 call of that name.
@@ -54,7 +64,7 @@ func (c *client) RelinquishOutput(ctx context.Context, args wallet.RelinquishOut
 
 // GetPublicKey is the BRC-100 call of that name.
 func (c *client) GetPublicKey(ctx context.Context, args wallet.GetPublicKeyArgs, _ string) (*wallet.GetPublicKeyResult, error) {
-	return answer(c.j.GetPublicKey(ctx, args))
+	return filled("getPublicKey", func(r *wallet.GetPublicKeyResult) bool { return r.PublicKey != nil })(c.j.GetPublicKey(ctx, args))
 }
 
 // RevealCounterpartyKeyLinkage is the BRC-100 call of that name.
@@ -69,7 +79,7 @@ func (c *client) RevealSpecificKeyLinkage(ctx context.Context, args wallet.Revea
 
 // Encrypt is the BRC-100 call of that name.
 func (c *client) Encrypt(ctx context.Context, args wallet.EncryptArgs, _ string) (*wallet.EncryptResult, error) {
-	return answer(c.j.Encrypt(ctx, args))
+	return filled("encrypt", func(r *wallet.EncryptResult) bool { return len(r.Ciphertext) > 0 })(c.j.Encrypt(ctx, args))
 }
 
 // Decrypt is the BRC-100 call of that name.
@@ -79,7 +89,8 @@ func (c *client) Decrypt(ctx context.Context, args wallet.DecryptArgs, _ string)
 
 // CreateHMAC is the BRC-100 call of that name.
 func (c *client) CreateHMAC(ctx context.Context, args wallet.CreateHMACArgs, _ string) (*wallet.CreateHMACResult, error) {
-	return answer(c.j.CreateHMAC(ctx, args))
+	// An absent hmac decodes as 32 zero bytes, which no key gives.
+	return filled("createHmac", func(r *wallet.CreateHMACResult) bool { return r.HMAC != [32]byte{} })(c.j.CreateHMAC(ctx, args))
 }
 
 // VerifyHMAC is the BRC-100 call of that name.
@@ -89,7 +100,10 @@ func (c *client) VerifyHMAC(ctx context.Context, args wallet.VerifyHMACArgs, _ s
 
 // CreateSignature is the BRC-100 call of that name.
 func (c *client) CreateSignature(ctx context.Context, args wallet.CreateSignatureArgs, _ string) (*wallet.CreateSignatureResult, error) {
-	return answer(c.j.CreateSignature(ctx, args))
+	// The SDK decodes an absent signature as one with no R and no S.
+	return filled("createSignature", func(r *wallet.CreateSignatureResult) bool {
+		return r.Signature != nil && r.Signature.R != nil && r.Signature.S != nil
+	})(c.j.CreateSignature(ctx, args))
 }
 
 // VerifySignature is the BRC-100 call of that name.
