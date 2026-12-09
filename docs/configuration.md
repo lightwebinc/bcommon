@@ -509,9 +509,21 @@ the other end.
 `Dial(originator, base, timeout)` connects to a BRC-100 wallet over the JSON
 form of its HTTP interface, which a desktop wallet application serves on
 `http://127.0.0.1:3321` by default. `base` is held to the same loopback
-rule as the wire. The originator is sent in both the `Origin` and the
-`Originator` header, as a scheme and host (`http://` is assumed for a bare
-name); the originator argument of each call is not used.
+rule as the wire, and a URL with a user name or a password is refused. The
+originator is sent in two headers: `Originator` carries it as given, which
+is what go-sdk's JSON client sends, and `Origin` carries it as a scheme and
+host (`http://` is assumed for a bare name), which is what a wallet
+application built for browsers reads. The originator argument of each call
+is not used.
+
+Three arguments are sent in the form a wallet that validates them takes,
+where go-sdk's own encoding differs: `createAction.inputBEEF` as an array of
+byte values, and `internalizeAction.labels` and `listOutputs.include` left
+out when empty. A redirect is not followed. An answer over `MaxAnswer`
+(64 MiB) is `ErrAnswerTooLarge`. A 200 answer that carries none of what the
+call returns is `ErrEmptyAnswer` for `createAction`, `signAction`,
+`internalizeAction` (which must answer `accepted: true`), `getPublicKey`,
+`createHmac`, `createSignature` and `encrypt`.
 
 `Open(originator, url, timeout)` is the one call an application makes for
 its wallet URL setting:
@@ -529,7 +541,10 @@ under it. The wallet argument needs `CreateHMAC` alone, so any
 `wallet.Interface` serves. There is nothing to configure: the protocol, key
 id, message and label grammar are fixed, in
 [context-keys.md](context-keys.md). `From` takes a protocol, key id and
-message for a key an application made this way before the package existed.
+message for a key an application made this way before the package existed;
+it refuses the fixed protocol and key id with a message that begins with the
+fixed prefix, because that key is `Derive`'s. A `Key` printed or encoded as
+JSON shows its label and public key and never its private half.
 
 ## References: `principal`
 
@@ -537,8 +552,11 @@ message for a key an application made this way before the package existed.
 |---|---|---|
 | `Aliases` | none | the person's alias file as `Aliases(reader)` read it: one alias a line, then a key or a name |
 | `Pins` | none | the person's pin file (`knownkeys.Load`); a pinned name is answered from it and its domain is not asked |
-| `Names` | none: a name that is not pinned is `ErrNoNames` | what asks a name's domain; `Domain(resolve.NewHTTPClient(timeout))` is the library's |
-| `AlwaysAsk` | false | ask the domain even for a pinned name, and refuse an answer that differs from the pin (`ErrPinMismatch`) |
+| `Names` | none: a name that is not pinned is `ErrNoNames` | what asks a name's domain; `Domain(nil)` is the library's, with the discovery policy of `resolve`; a client passed to `Domain` is used as given |
+| `AlwaysAsk` | false | ask the domain even for a pinned name, and refuse an answer that differs from the pin (`ErrPinMismatch`); with `Names` unset a pinned name is `ErrNoNames` |
+
+A name's domain is a domain name: an address (`alice@127.0.0.1`) is refused
+by `Parse`. `Aliases` refuses a file over 1 MiB (`MaxAliasBytes`).
 
 `Parse` reads a reference and asks nobody: 66 hexadecimal digits are a key,
 text with an `@` is a name, anything else is an alias.
@@ -1199,7 +1217,13 @@ takes are the engine's own settings
 
 `NewHTTPClient(timeout)` is the discovery policy in one client: system TLS
 roots only, TLS 1.2 minimum, no proxy, redirects only within the origin (at
-most five). A `timeout` of 0 or less means 15 s. `FetchManifest(ctx, c,
+most five), and no connection to an address that is not public
+(`ErrNotPublic`): loopback, private, link-local, unique local, shared and
+the other special ranges, judged on the address connected to after name
+resolution (`IsPublic`). A `timeout` of 0 or less means 15 s.
+`Policy{Timeout, AllowPrivate}.Client()` is the same client with one
+opt-out: `AllowPrivate: true` lets it reach addresses that are not public,
+for a deployment whose domains are served inside a private network. `FetchManifest(ctx, c,
 domain)` and `ResolveHandle(ctx, c, m, acct)` use `NewHTTPClient(0)` when `c`
 is nil. Every answer is bounded at 256 KiB.
 
