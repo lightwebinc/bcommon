@@ -177,7 +177,11 @@ func Derive(ctx context.Context, w Wallet, originator, label string) (*Key, erro
 // begins with Prefix: that form is Derive's, which holds the label to the
 // grammar, and From is not a way around it.
 func From(ctx context.Context, w Wallet, originator string, protocol wallet.Protocol, keyID string, message []byte) (*Key, error) {
-	if protocol == Protocol && keyID == KeyID && bytes.HasPrefix(message, []byte(Prefix)) {
+	// A wallet lowers the case of a protocol name and trims the space
+	// around it before it derives, so every such spelling is this protocol.
+	name := strings.ToLower(strings.TrimSpace(protocol.Protocol))
+	if protocol.SecurityLevel == Protocol.SecurityLevel && name == Protocol.Protocol &&
+		keyID == KeyID && bytes.HasPrefix(message, []byte(Prefix)) {
 		return nil, fmt.Errorf("%w: a context key under this package's protocol is made by Derive", ErrLabel)
 	}
 	return from(ctx, w, originator, protocol, keyID, message)

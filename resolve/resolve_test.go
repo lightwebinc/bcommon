@@ -844,6 +844,10 @@ func TestIsPublic(t *testing.T) {
 		{"255.255.255.255", false},        // broadcast
 		{"64:ff9b::7f00:1", false},        // NAT64 of 127.0.0.1
 		{"2002:7f00:1::1", false},         // 6to4 of 127.0.0.1
+		{"2001:0:4136:e378::1", false},    // Teredo
+		{"2001:1::1", true},               // beside Teredo, not in it
+		{"fec0::1", false},                // site-local
+		{"192.88.99.1", false},            // 6to4 relay anycast
 		{"172.32.0.1", true},              // just past RFC 1918
 		{"100.128.0.1", true},             // just past the shared space
 	} {

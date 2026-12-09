@@ -108,7 +108,7 @@ Its commands' flags are in [devkit/README.md](devkit/README.md).
 Go, pinned to an exact tag, the latest in [docs/versioning.md](docs/versioning.md):
 
 ```bash
-go get github.com/lightwebinc/bcommon@v0.49.1
+go get github.com/lightwebinc/bcommon@v0.50.0
 ```
 
 TypeScript: the package is packed from the same tag and vendored, so the
@@ -116,10 +116,10 @@ application's lockfile pins its bytes, and the application supplies the
 `@bsv/sdk` peer at the exact version the package names:
 
 ```bash
-git clone --depth 1 --branch v0.49.1 https://github.com/lightwebinc/bcommon
-cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.49.1.tgz
+git clone --depth 1 --branch v0.50.0 https://github.com/lightwebinc/bcommon
+cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.50.0.tgz
 # in the application, with the tarball copied to vendor/
-npm install ./vendor/lightwebinc-bcommon-0.49.1.tgz @bsv/sdk@4.1.2
+npm install ./vendor/lightwebinc-bcommon-0.50.0.tgz @bsv/sdk@4.1.2
 ```
 
 ## Usage

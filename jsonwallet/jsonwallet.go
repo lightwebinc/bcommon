@@ -201,9 +201,11 @@ func reshape(call string, body []byte) ([]byte, error) {
 	}
 	switch call {
 	case "createAction":
-		var beef []byte // encoding/json reads base64 into a []byte
+		// encoding/json reads a base64 string into a []byte, and an array
+		// of byte values too: either way the member leaves as an array.
+		var beef []byte
 		if json.Unmarshal(v, &beef) != nil {
-			return body, nil // already an array
+			return body, nil // neither form: the wallet's to refuse
 		}
 		out, err := json.Marshal(wallet.BytesList(beef))
 		if err != nil {

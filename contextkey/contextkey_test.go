@@ -203,6 +203,13 @@ func TestFromRefusesDerivesForm(t *testing.T) {
 			t.Errorf("From(%q) = %v, want ErrLabel", msg, err)
 		}
 	}
+	// A wallet reads these spellings as the same protocol name.
+	for _, name := range []string{"BSTACK CONTEXT KEY", "Bstack Context Key", "  bstack context key ", "\tbstack context key\n"} {
+		p := wallet.Protocol{SecurityLevel: Protocol.SecurityLevel, Protocol: name}
+		if _, err := From(ctx, w, "", p, KeyID, []byte(Prefix+"NOT A LABEL")); !errors.Is(err, ErrLabel) {
+			t.Errorf("From under %q = %v, want ErrLabel", name, err)
+		}
+	}
 	if _, err := From(ctx, w, "", Protocol, "2", []byte(Prefix+"bdns/zone/example.com")); err != nil {
 		t.Errorf("another key id is the caller's own: %v", err)
 	}
