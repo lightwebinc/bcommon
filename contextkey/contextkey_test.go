@@ -3,7 +3,10 @@ package contextkey
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -146,5 +149,91 @@ func TestLabels(t *testing.T) {
 	}
 	if _, err := From(context.Background(), nil, "", Protocol, KeyID, nil); err == nil {
 		t.Error("no wallet is an error")
+	}
+}
+
+// The label's own bound, at the byte.
+func TestTheLabelBoundAtTheByte(t *testing.T) {
+	seven := strings.Repeat(strings.Repeat("a", 127)+"/", 7)
+	at, over := seven+strings.Repeat("a", 128), seven+strings.Repeat("a", 129)
+	if len(at) != MaxLabel || len(over) != MaxLabel+1 {
+		t.Fatalf("the fixtures are %d and %d bytes", len(at), len(over))
+	}
+	if err := Check(at); err != nil {
+		t.Errorf("a label of %d bytes: %v", MaxLabel, err)
+	}
+	if err := Check(over); !errors.Is(err, ErrLabel) {
+		t.Errorf("a label of %d bytes: %v", MaxLabel+1, err)
+	}
+}
+
+// fixed is a wallet whose HMAC is whatever the test says.
+type fixed [32]byte
+
+func (f fixed) CreateHMAC(context.Context, wallet.CreateHMACArgs, string) (*wallet.CreateHMACResult, error) {
+	return &wallet.CreateHMACResult{HMAC: f}, nil
+}
+
+// An HMAC that is no private key is refused: zero, the order, above it.
+func TestAnHMACThatIsNoKeyIsRefused(t *testing.T) {
+	n := ec.S256().Params().N
+	var zero, order, above, below fixed
+	n.FillBytes(order[:])
+	for i := range above {
+		above[i] = 0xff
+	}
+	new(big.Int).Sub(n, big.NewInt(1)).FillBytes(below[:])
+	for name, w := range map[string]fixed{"zero": zero, "the order": order, "above the order": above} {
+		if _, err := Derive(context.Background(), w, "", "bdns/zone/x"); !errors.Is(err, ErrNotAKey) {
+			t.Errorf("%s: %v, want ErrNotAKey", name, err)
+		}
+	}
+	if _, err := Derive(context.Background(), below, "", "bdns/zone/x"); err != nil {
+		t.Errorf("one below the order is a key: %v", err)
+	}
+}
+
+// From is not a way around the label check: this package's own form is
+// Derive's.
+func TestFromRefusesDerivesForm(t *testing.T) {
+	ctx := context.Background()
+	w := root(t, rootHex)
+	for _, msg := range []string{Prefix + "bdns/zone/example.com", Prefix + "NOT A LABEL", Prefix} {
+		if _, err := From(ctx, w, "", Protocol, KeyID, []byte(msg)); !errors.Is(err, ErrLabel) {
+			t.Errorf("From(%q) = %v, want ErrLabel", msg, err)
+		}
+	}
+	if _, err := From(ctx, w, "", Protocol, "2", []byte(Prefix+"bdns/zone/example.com")); err != nil {
+		t.Errorf("another key id is the caller's own: %v", err)
+	}
+}
+
+// A Key printed or encoded says its label and public key, never the
+// private one.
+func TestAKeyNeverPrintsItsPrivateHalf(t *testing.T) {
+	k, err := Derive(context.Background(), root(t, rootHex), "test.local", "bdns/zone/example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := hex.EncodeToString(k.Private.Serialize())
+	dec := k.Private.D.String()
+	j, err := json.Marshal(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jv, _ := json.Marshal(*k)
+	nested, _ := json.Marshal(map[string]any{"key": k, "keys": []Key{*k}})
+	outs := []string{string(j), string(jv), string(nested), fmt.Sprint(k), fmt.Sprint(*k), fmt.Sprintf("%v %+v %#v %s %q %x %d", k, k, k, k, k, k, k),
+		fmt.Sprintf("%v %+v %#v %s", *k, *k, *k, *k), fmt.Errorf("with %v", k).Error()}
+	for _, out := range outs {
+		if strings.Contains(strings.ToLower(out), secret) || strings.Contains(out, dec) || strings.Contains(out, "Private") || strings.Contains(out, "\"D\"") {
+			t.Errorf("the private key is in %q", out)
+		}
+	}
+	if string(j) != `{"label":"bdns/zone/example.com","public":"`+k.Hex()+`"}` || !strings.Contains(fmt.Sprint(k), k.Hex()) {
+		t.Errorf("a key says its label and public key: %s, %s", j, k)
+	}
+	if s := fmt.Sprint(Key{}); !strings.Contains(s, "none") {
+		t.Errorf("an empty key: %s", s)
 	}
 }
