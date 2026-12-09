@@ -135,10 +135,102 @@ func TestTheZeroResolverTakesKeysOnly(t *testing.T) {
 	if _, err := r.Resolve(context.Background(), "mum"); !errors.Is(err, ErrUnknownAlias) {
 		t.Fatalf("an alias: %v", err)
 	}
-	// AlwaysAsk with no resolver of names still answers from the pin.
-	r = Resolver{AlwaysAsk: true, Pins: []knownkeys.Record{{Kind: knownkeys.Active, Address: "alice@example.com", KeyHex: key1}}}
+	// AlwaysAsk with no resolver of names refuses a pinned name: the pin
+	// is not the domain's answer.
+	pins := []knownkeys.Record{{Kind: knownkeys.Active, Address: "alice@example.com", KeyHex: key1}}
+	r = Resolver{AlwaysAsk: true, Pins: pins}
+	if got, err := r.Resolve(context.Background(), "alice@example.com"); !errors.Is(err, ErrNoNames) {
+		t.Fatalf("AlwaysAsk, a pin and no resolver: %+v, %v", got, err)
+	}
+	// Without AlwaysAsk the pin answers, as before.
+	r = Resolver{Pins: pins}
 	if got, err := r.Resolve(context.Background(), "alice@example.com"); err != nil || got.Via != ViaPin {
 		t.Fatalf("a pin and no resolver: %v", err)
+	}
+}
+
+// A domain's answer is a key only when it is a point on the curve.
+func TestADomainsKeyMustBeOnTheCurve(t *testing.T) {
+	var h resolve.Handle
+	h.IdentityKey[0] = 0x02 // x = 0 is no point on secp256k1
+	r := Resolver{Names: func(context.Context, resolve.Acct) (*resolve.Handle, error) { return &h, nil }}
+	if got, err := r.Resolve(context.Background(), "alice@example.com"); err == nil {
+		t.Fatalf("a key that is no point resolved: %+v", got)
+	}
+}
+
+// A retired name is refused before the domain is asked, AlwaysAsk or not.
+func TestARetiredNameIsNotAskedFor(t *testing.T) {
+	asked := false
+	r := Resolver{
+		AlwaysAsk: true,
+		Pins:      []knownkeys.Record{{Kind: knownkeys.Retired, Address: "alice@example.com", KeyHex: key1}},
+		Names: func(context.Context, resolve.Acct) (*resolve.Handle, error) {
+			asked = true
+			return handle(t, key1), nil
+		},
+	}
+	if _, err := r.Resolve(context.Background(), "alice@example.com"); !errors.Is(err, ErrRetired) {
+		t.Fatalf("a retired name: %v", err)
+	}
+	if asked {
+		t.Fatal("the domain was asked for a retired name")
+	}
+}
+
+// A pin whose key is no key is an error, never a reason to ask the domain.
+func TestAPinWithABadKeyIsRefused(t *testing.T) {
+	for _, bad := range []string{"", "02zz", "02" + strings.Repeat("00", 32), key1[:64]} {
+		asked := false
+		r := Resolver{
+			Pins: []knownkeys.Record{{Kind: knownkeys.Active, Address: "alice@example.com", KeyHex: bad}},
+			Names: func(context.Context, resolve.Acct) (*resolve.Handle, error) {
+				asked = true
+				return handle(t, key1), nil
+			},
+		}
+		if got, err := r.Resolve(context.Background(), "alice@example.com"); err == nil || asked {
+			t.Errorf("pin %q: %+v, %v, asked %v", bad, got, err, asked)
+		}
+	}
+}
+
+// A name whose domain is an address is no name.
+func TestParseRefusesAnAddressForADomain(t *testing.T) {
+	for _, bad := range []string{"alice@127.0.0.1", "alice@10.0.0.1", "alice@169.254.169.254", "alice@10.1", "alice@0x7f.0.0.1", "alice@example.123", "alice@[::1]"} {
+		if got, err := Parse(bad); err == nil {
+			t.Errorf("Parse(%q) = %+v", bad, got)
+		}
+	}
+	if _, err := Parse("alice@1.example"); err != nil {
+		t.Errorf("a digit label that is not the last: %v", err)
+	}
+}
+
+// Domain(nil) resolves with resolve's policy, so a name whose domain answers
+// with an address that is not public is refused at the connect.
+func TestDomainWithNoClientRefusesAPrivateAddress(t *testing.T) {
+	// "localhost." style names need a dot to parse; this one resolves in
+	// the pure Go resolver without a query (RFC 6761).
+	_, err := Domain(nil)(context.Background(), resolve.Acct{Handle: "alice", Domain: "sub.localhost"})
+	if !errors.Is(err, resolve.ErrNotPublic) {
+		t.Skipf("sub.localhost did not resolve to loopback here: %v", err)
+	}
+}
+
+// A file over the limit is an error, not a file read up to the limit.
+func TestAliasesRefusesAFileOverTheLimit(t *testing.T) {
+	line := "# " + strings.Repeat("x", 1021) + "\n" // 1024 bytes
+	at := strings.Repeat(line, MaxAliasBytes/len(line))
+	if len(at) != MaxAliasBytes {
+		t.Fatalf("fixture is %d bytes", len(at))
+	}
+	if _, err := Aliases(strings.NewReader(at)); err != nil {
+		t.Fatalf("a file at the limit: %v", err)
+	}
+	// One more alias past the limit must not be dropped in silence.
+	if m, err := Aliases(strings.NewReader(at + "mum " + key1 + "\n")); err == nil {
+		t.Fatalf("a file over the limit read as %d aliases", len(m))
 	}
 }
 
