@@ -847,6 +847,8 @@ func TestIsPublic(t *testing.T) {
 		{"2001:0:4136:e378::1", false},    // Teredo
 		{"2001:1::1", true},               // beside Teredo, not in it
 		{"fec0::1", false},                // site-local
+		{"100::1", false},                 // discard-only
+		{"100:0:0:1::1", true},            // beside the discard prefix, not in it
 		{"192.88.99.1", false},            // 6to4 relay anycast
 		{"172.32.0.1", true},              // just past RFC 1918
 		{"100.128.0.1", true},             // just past the shared space
