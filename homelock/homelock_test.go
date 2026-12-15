@@ -119,11 +119,30 @@ func TestWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start = time.Now()
-	if _, err := Lock(ctx, home, Options{Wait: time.Minute}); !errors.Is(err, ErrInUse) {
-		t.Fatalf("Lock with an ended context: %v, want ErrInUse", err)
+	if _, err := Lock(ctx, home, Options{Wait: time.Minute}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrInUse) || !strings.Contains(err.Error(), home) {
+		t.Fatalf("Lock with an ended context: %v, want context.Canceled naming the home, not ErrInUse", err)
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("an ended context still waited %s", d)
+	}
+
+	// A context that ends during the wait, and one with a deadline.
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := Lock(ctx, home, Options{Wait: time.Minute}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrInUse) {
+		t.Fatalf("Lock canceled while waiting: %v, want context.Canceled", err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if _, err := Lock(ctx, home, Options{Wait: time.Minute}); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrInUse) {
+		t.Fatalf("Lock past its context's deadline: %v, want context.DeadlineExceeded", err)
+	}
+	// With no wait the home is simply in use, whatever the context.
+	if _, err := Lock(ctx, home, Options{}); !errors.Is(err, ErrInUse) {
+		t.Fatalf("Lock without a wait on an ended context: %v, want ErrInUse", err)
 	}
 
 	go func() {
@@ -271,30 +290,49 @@ func TestLeaseOtherHostRefused(t *testing.T) {
 
 // TestLeaseHostIdentity is which leases a host takes for its own.
 func TestLeaseHostIdentity(t *testing.T) {
+	otherBoot := digest("boot", "boot-7")
+	local := func(boot string) identity { return identity{host: "localhost", boot: boot} }
 	for _, tc := range []struct {
 		name       string
 		held, mine identity
+		heldID, id string // Options.HostID on each side
 		same       bool
+		says       string // in the refusal
 	}{
-		{"renamed host, same machine", alpha, identity{host: "renamed.example", machine: alpha.machine, boot: alpha.boot}, true},
-		{"same name, another machine", alpha, identity{host: alpha.host, machine: beta.machine, boot: beta.boot}, false},
-		{"no machine id on either, same name", identity{host: "gamma.example"}, identity{host: "gamma.example"}, true},
-		{"no machine id on either, other name", identity{host: "gamma.example"}, identity{host: "delta.example"}, false},
-		{"machine id on one side only, same name", alpha, identity{host: alpha.host}, true},
-		{"machine id on one side only, other name", alpha, identity{host: "delta.example"}, false},
+		{name: "renamed host, same machine, same boot", held: alpha, mine: identity{host: "renamed.example", machine: alpha.machine, boot: alpha.boot}, same: true},
+		{name: "same machine and name, new boot", held: alpha, mine: identity{host: alpha.host, machine: alpha.machine, boot: otherBoot}, same: true},
+		{name: "clone: same machine id, other name, other boot", held: alpha, mine: identity{host: "clone.example", machine: alpha.machine, boot: otherBoot}, says: `"alpha.example"`},
+		{name: "clone with no boot id", held: identity{host: alpha.host, machine: alpha.machine}, mine: identity{host: "clone.example", machine: alpha.machine}},
+		{name: "same name, another machine", held: alpha, mine: identity{host: alpha.host, machine: beta.machine, boot: beta.boot}, says: "a different machine identity"},
+		{name: "no machine id on either, same name", held: identity{host: "gamma.example"}, mine: identity{host: "gamma.example"}, same: true},
+		{name: "no machine id on either, other name", held: identity{host: "gamma.example"}, mine: identity{host: "delta.example"}},
+		{name: "machine id on one side only, same name", held: alpha, mine: identity{host: alpha.host}, same: true},
+		{name: "machine id on one side only, other name", held: alpha, mine: identity{host: "delta.example"}},
+		{name: "localhost on both, same boot", held: local(alpha.boot), mine: local(alpha.boot), same: true},
+		{name: "localhost on both, other boot", held: local(alpha.boot), mine: local(otherBoot), says: "nothing to be told apart by"},
+		{name: "localhost on both, no boot id", held: local(""), mine: local(""), says: "host id"},
+		{name: "localhost.localdomain", held: identity{host: "LOCALHOST.localdomain", boot: alpha.boot}, mine: identity{host: "LOCALHOST.localdomain", boot: otherBoot}, says: "host id"},
+		{name: "localhost lease, named host", held: local(alpha.boot), mine: identity{host: "gamma.example", boot: otherBoot}},
+		{name: "localhost with a machine id on both", held: identity{host: "localhost", machine: alpha.machine, boot: alpha.boot}, mine: identity{host: "localhost", machine: alpha.machine, boot: otherBoot}, same: true},
+		{name: "host id: a container made again", held: identity{host: "c0ffee000001", boot: alpha.boot}, heldID: "finger-1", mine: identity{host: "c0ffee000002", boot: otherBoot}, id: "finger-1", same: true},
+		{name: "host id: over another machine and name", held: alpha, heldID: "finger-1", mine: beta, id: "finger-1", same: true},
+		{name: "host id: another id on the same machine", held: alpha, heldID: "finger-1", mine: alpha, id: "finger-2", says: "a different machine identity"},
+		{name: "host id: lease has one, this host gives none", held: alpha, heldID: "finger-1", mine: alpha},
+		{name: "host id: this host gives one, lease has none", held: alpha, mine: alpha, id: "finger-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			as(t, tc.held)
-			mustLock(t, home, Options{})()
+			mustLock(t, home, Options{HostID: tc.heldID})()
+			before := leaseBytes(t, home)
 			as(t, tc.mine)
-			unlock, err := Lock(context.Background(), home, Options{})
+			unlock, err := Lock(context.Background(), home, Options{HostID: tc.id, Override: "-take-lease"})
 			if tc.same {
 				if err != nil {
 					t.Fatalf("refused its own home: %v", err)
 				}
 				unlock()
-				if l, _ := ReadLease(home); l.Host != tc.mine.host || l.Machine != tc.mine.machine {
+				if l, _ := ReadLease(home); l.Host != tc.mine.host || l.Machine != tc.mine.machine || l.Boot != tc.mine.boot || l.HostID != digest("hostid", tc.id) {
 					t.Errorf("lease not refreshed: %+v", l)
 				}
 				return
@@ -302,7 +340,113 @@ func TestLeaseHostIdentity(t *testing.T) {
 			if !errors.Is(err, ErrLeased) {
 				t.Fatalf("took another host's home: %v", err)
 			}
+			if !strings.Contains(err.Error(), tc.says) || !strings.Contains(err.Error(), "-take-lease") {
+				t.Errorf("the refusal does not say %q and the override: %v", tc.says, err)
+			}
+			if after := leaseBytes(t, home); string(after) != string(before) {
+				t.Errorf("a refused host changed the lease")
+			}
+			mustLock(t, home, Options{HostID: tc.id, TakeLease: true})()
+			if tc.mine.anonymous() && tc.id == "" && tc.mine.boot == "" {
+				// Nothing at all to know itself by: refused again, until
+				// the application gives it a host id.
+				if _, err := Lock(context.Background(), home, Options{}); !errors.Is(err, ErrLeased) {
+					t.Errorf("a host with no identity took a lease for its own: %v", err)
+				}
+				mustLock(t, home, Options{HostID: "given", TakeLease: true})()
+				mustLock(t, home, Options{HostID: "given"})()
+				return
+			}
+			mustLock(t, home, Options{HostID: tc.id})()
 		})
+	}
+}
+
+// TestHostIDIsHashed: the lease holds a hash of the host id, never the id.
+func TestHostIDIsHashed(t *testing.T) {
+	home := t.TempDir()
+	as(t, alpha)
+	mustLock(t, home, Options{HostID: "finger-production-1"})()
+	b := leaseBytes(t, home)
+	l, err := ReadLease(home)
+	if err != nil || !hashField(l.HostID) || l.HostID == "" || strings.Contains(string(b), "finger-production-1") {
+		t.Errorf("lease %s (%v)", b, err)
+	}
+	if l.HostID == digest("machine", "finger-production-1") {
+		t.Error("a host id hashes as a machine id does")
+	}
+	// The same id on the same boot leaves the file alone.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(home, LeaseFile), old, old); err != nil {
+		t.Fatal(err)
+	}
+	mustLock(t, home, Options{HostID: "finger-production-1"})()
+	if fi, _ := os.Stat(filepath.Join(home, LeaseFile)); !fi.ModTime().Equal(old) {
+		t.Error("the lease was written again under the same host id")
+	}
+}
+
+// TestSweep: temporary files a writer that died left are removed by the
+// next holder, on a lock that is granted and on one the lease refuses, and
+// nothing else in the home is touched.
+func TestSweep(t *testing.T) {
+	home := t.TempDir()
+	as(t, alpha)
+	mustLock(t, home, Options{})()
+	stale := func() {
+		t.Helper()
+		for _, name := range []string{LeaseFile + ".tmp-123", LeaseFile + ".tmp-abc"} {
+			if err := os.WriteFile(filepath.Join(home, name), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stale()
+	mustLock(t, home, Options{})()
+	noTemps(t, home)
+
+	stale()
+	as(t, beta)
+	if _, err := Lock(context.Background(), home, Options{}); !errors.Is(err, ErrLeased) {
+		t.Fatalf("Lock: %v, want ErrLeased", err)
+	}
+	noTemps(t, home)
+
+	keep := filepath.Join(home, "lease.backup")
+	if err := os.WriteFile(keep, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	as(t, alpha)
+	mustLock(t, home, Options{})()
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("the sweep removed a file that is not its own: %v", err)
+	}
+}
+
+// TestIdentifyNames is the host names and machine identifiers that are no
+// identity, as the comparison reads them.
+func TestIdentifyNames(t *testing.T) {
+	for _, n := range []string{"", "localhost", "LocalHost", "localhost.localdomain"} {
+		if !nameless(n) {
+			t.Errorf("%q is taken for a host's own name", n)
+		}
+	}
+	for _, n := range []string{"alpha", "localhost.example", "alpha.localdomain"} {
+		if nameless(n) {
+			t.Errorf("%q is taken for no name", n)
+		}
+	}
+	for raw, want := range map[string]string{"": "", "\n": "", "uninitialized\n": "", " uninitialized ": "", "0123abcd\n": "0123abcd"} {
+		if got := usableMachine(raw); got != want {
+			t.Errorf("usableMachine(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if digest("machine", usableMachine("uninitialized\n")) != "" {
+		t.Error("an uninitialized machine id is hashed as one")
+	}
+	if !(identity{host: "localhost"}).anonymous() || (identity{host: "localhost", machine: alpha.machine}).anonymous() ||
+		(identity{host: "localhost", hostID: "x"}).anonymous() || (identity{host: "alpha"}).anonymous() {
+		t.Error("anonymous: only a host with no machine id, no host id and a name every host has")
 	}
 }
 

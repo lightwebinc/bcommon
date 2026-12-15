@@ -17,6 +17,8 @@
 //     process on another host cannot be seen; the lease is what refuses it.
 //     The first lock writes the lease; the same host refreshes it; another
 //     host is refused until it is told to take the lease (Options.TakeLease).
+//     A host with no lasting identity of its own, such as a container,
+//     is given one by the application (Options.HostID).
 //
 // The lease stays when the lock is released. Moving a home to another host
 // is then an explicit act, taken once, and a home two hosts use by mistake
@@ -67,14 +69,24 @@ type Options struct {
 	// Override is how the user sets TakeLease in this application, for
 	// example "-take-lease" or "APP_TAKE_LEASE=1". A refusal names it.
 	Override string
+	// HostID, when set, is this host's identity for the lease, in place of
+	// both the machine identifier and the host name: a lease is this
+	// host's when it was written under the same HostID, and no other. It
+	// is for a host that has no identity of its own that lasts, above all
+	// a container, whose name is new each time it is made: an application
+	// run in one passes a value that stays the same across restarts (the
+	// deployment's name for the instance). It is hashed before it is
+	// written. Empty uses what the system reports.
+	HostID string
 }
 
 // Lock takes the home for this process: the flock, then the lease. The
 // returned function releases the flock and leaves the lease; it may be
 // called more than once.
 //
-// A home another process on this host holds is ErrInUse, after Options.Wait
-// or when ctx ends. A home leased to another host, or whose lease cannot be
+// A home another process on this host holds is ErrInUse once Options.Wait
+// has passed; when ctx ends first, the error is ctx's (context.Canceled or
+// context.DeadlineExceeded), not ErrInUse. A home leased to another host, or whose lease cannot be
 // read, is a *LeaseError, which matches ErrLeased; the flock is released
 // before it is returned. A home that does not exist is the file system's
 // error (fs.ErrNotExist): Lock creates the two files, never the directory.
@@ -87,6 +99,9 @@ func Lock(ctx context.Context, home string, opt Options) (unlock func(), err err
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, fmt.Errorf("%w: %s", ErrInUse, home)
+		}
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, fmt.Errorf("homelock: waiting for the home %s, which another process holds: %w", home, err)
 		}
 		return nil, err
 	}
@@ -103,7 +118,8 @@ func Lock(ctx context.Context, home string, opt Options) (unlock func(), err err
 }
 
 // flock takes the exclusive lock on f, trying again every poll until wait
-// has passed or ctx ends. A lock still held then is syscall.EWOULDBLOCK.
+// has passed or ctx ends. A lock still held after wait is
+// syscall.EWOULDBLOCK; a wait ctx ended is ctx's error.
 func flock(ctx context.Context, f *os.File, wait time.Duration) error {
 	deadline := time.Now().Add(wait)
 	for {
@@ -119,7 +135,7 @@ func flock(ctx context.Context, f *os.File, wait time.Duration) error {
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return ctx.Err()
 		case <-time.After(poll):
 		}
 	}

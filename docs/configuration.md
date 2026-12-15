@@ -1336,10 +1336,12 @@ not create the directory. Unix only (Linux, FreeBSD, macOS).
 | `Wait` | 0 | how long to wait for a home another process on this host holds; zero refuses at once |
 | `TakeLease` | false | move the lease to this host whatever the lease file says. The application sets it only from an explicit option of its own (a flag, an environment variable), never by default |
 | `Override` | none | how the user sets `TakeLease` in this application, for example `-take-lease`; a refusal names it |
+| `HostID` | none | this host's identity for the lease, in place of both the machine identifier and the host name. For a host with no lasting identity of its own, above all a container: a value that stays the same across restarts. Hashed before it is written |
 
 | Refusal | When |
 |---|---|
-| `ErrInUse` | another process on this host holds the home, after `Wait` or when the context ends |
+| `ErrInUse` | another process on this host holds the home, once `Wait` has passed |
+| the context's error (`context.Canceled`, `context.DeadlineExceeded`), wrapped | the context ended while waiting for a holder; it is not `ErrInUse` |
 | `*LeaseError`, matching `ErrLeased` | the lease names another host (`Holder` is its lease), or the lease file cannot be read as a lease (`Unreadable` says why). The lock is released before it is returned |
 
 The lock is two files in the home, both mode 0600:
@@ -1355,13 +1357,14 @@ The lease rules, applied once the `flock` is held:
 |---|---|
 | absent | written for this host |
 | this host, this boot | left as it is, not written again |
-| this host, another boot (or a new host name) | written again: the process that wrote the old one ended with that boot |
+| this host, another boot or a new host name | written again |
 | another host | refused, naming that host and `Override` |
 | not a lease (empty, cut short, a later version) | refused, naming `Override` |
 | any, with `TakeLease` | written for this host |
 
 The lease is written to a temporary file in the home, synced and renamed
-over the old one, then read back.
+over the old one, then read back. A temporary file a writer that died left
+(`lease.tmp-*`) is removed by the next holder, while it holds the `flock`.
 
 **The lease stays when the lock is released.** A lease that ended with
 each command would refuse nothing between two commands, which is when a
@@ -1371,10 +1374,11 @@ run one command with the application's take-lease option on the second.
 
 **What the lease file holds.** `host` is the host's name as the host
 reports it, in the clear, so that a refusal can say which host to look at.
-`machine` and `boot` are 16 bytes of HMAC-SHA256, keyed with the operating
-system's identifier, over a label fixed in this package; the identifiers
-themselves are never written, and the hashes say only "the same as before"
-or "not". `since` is when this host took the home or last started.
+`machine`, `boot` and `hostid` are 16 bytes of HMAC-SHA256, keyed with the
+operating system's identifier or the application's `HostID`, over a label
+fixed in this package; the values themselves are never written, and the
+hashes say only "the same as before" or "not". `since` is when this host
+took the home or last started.
 
 | System | Machine identifier | Boot identifier |
 |---|---|---|
@@ -1383,9 +1387,40 @@ or "not". `since` is when this host took the home or last started.
 | macOS | `kern.uuid` | `kern.boottime` |
 | other Unix | none | none |
 
-Two hosts that each have a machine identifier are told apart by it alone,
-so a renamed host keeps its homes; where either side has none, the host
-names decide.
+An empty machine identifier, and the `uninitialized` an image carries before
+its first boot, are no identifier.
+
+**Which lease is this host's.** The first row that applies decides:
+
+| Case | The same host when |
+|---|---|
+| the lease or this host has a `HostID` | both have one and they are equal; nothing else is compared |
+| both have a machine identifier | it is equal, **and** the host name or the boot is equal too |
+| the lease's or this host's name is `localhost`, `localhost.localdomain` or empty | the boot is equal |
+| otherwise | the host names are equal |
+
+- Machines made from one image share a machine identifier until it is
+  made again. Two of them have neither a name nor a boot in common, so a
+  machine identifier alone never makes two hosts one. The cost is that a
+  host renamed and restarted before its next command is refused once, and
+  takes its lease back with the override.
+- A lease with this host's name and another machine identity is refused,
+  and the refusal says so (a reinstall, a clone, a container made again).
+- Where neither side has a machine identifier and no `HostID` is given,
+  the host name is the whole identity: two hosts with one name are one
+  host to the lease. A name every host has is no identity at all, so such
+  a host is refused its own lease after a restart; the refusal says to
+  give the application a host id.
+
+**Containers.** A container usually has no machine identifier, and its
+host name is new each time it is made, so without a `HostID` a container
+made again is refused the home it used before. An application that runs
+in a container passes a `HostID` that stays the same across restarts (the
+deployment's name for the instance) from an option of its own. A home
+moves from no `HostID` to one, or from one to another, with the override,
+once. Containers on one host share its kernel, so the `flock` already
+excludes them from each other; the `HostID` must still differ between two
+instances that are not meant to share a home.
 
 **What the lease does not do.** It is a record, not an arbiter:
 
@@ -1395,11 +1430,8 @@ names decide.
   between hosts it refuses neither.
 - On a tree that is copied between hosts, the second host sees the first
   one's lease only once it has been copied.
-- Machines cloned from one image share a machine identifier until it is
-  regenerated, and read as one host.
-- Containers on one host share its boot identifier and often its machine
-  identifier; they also share its kernel, so the `flock` already excludes
-  them from each other.
+- Machines cloned from one image that also share a host name, or a
+  `HostID` given to two instances, read as one host.
 
 `ReadLease(home)` reads the lease without taking anything, for a command
 that reports on a home.

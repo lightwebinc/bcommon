@@ -43,6 +43,10 @@ type Lease struct {
 	// Machine is a hash of the holder's machine identifier, empty where
 	// the system has none.
 	Machine string `json:"machine,omitempty"`
+	// HostID is a hash of the identity the holder's application gave it
+	// (Options.HostID), empty when it gave none. A lease that has one is
+	// held by that identity alone, whatever the machine and the name.
+	HostID string `json:"hostid,omitempty"`
 	// Boot is a hash of the holder's boot identifier, empty where the
 	// system has none. A lease whose Boot is not the host's current one
 	// was written before the host last started, so the process that wrote
@@ -65,6 +69,12 @@ type LeaseError struct {
 	Unreadable string
 	// Override is Options.Override: how the user takes the lease.
 	Override string
+	// Self is this host's name, as a lease would record it.
+	Self string
+	// Nameless is set when this host has nothing a lease could know it
+	// by: no machine identifier, no Options.HostID, and a name every host
+	// has (localhost).
+	Nameless bool
 }
 
 func (e *LeaseError) Error() string {
@@ -75,6 +85,15 @@ func (e *LeaseError) Error() string {
 	if e.Holder == nil {
 		return fmt.Sprintf("homelock: the lease of the home %s cannot be read (%s), so the host that uses it is unknown and a process there cannot be seen from this host. If no other host uses this home, run once with %s to write a new lease",
 			e.Home, e.Unreadable, how)
+	}
+	since := e.Holder.Since.UTC().Format(time.RFC3339)
+	switch {
+	case e.Nameless:
+		return fmt.Sprintf("homelock: the home %s is leased (to %q, since %s), and this host has nothing to be told apart by: no machine identifier, and the name %q. If the lease is this host's, give the application a host id that stays the same across restarts, then run once with %s; if it is another host's and nothing there uses this home any more, run once with %s to move the lease to this host",
+			e.Home, e.Holder.Host, since, e.Self, how, how)
+	case e.Holder.Host == e.Self:
+		return fmt.Sprintf("homelock: the home %s is leased to a host with this host's name, %q, and a different machine identity (since %s): a reinstall, a clone, or a container made again? A process using the home there cannot be seen from this host, and two hosts that use one home spend the same coin twice. If nothing else uses this home any more, run once with %s to move the lease to this host",
+			e.Home, e.Self, since, how)
 	}
 	return fmt.Sprintf("homelock: the home %s is leased to the host %q (since %s). A process using it there cannot be seen from this host, and two hosts that use one home spend the same coin twice. If nothing on %q uses this home any more, run once with %s to move the lease to this host",
 		e.Home, e.Holder.Host, e.Holder.Since.UTC().Format(time.RFC3339), e.Holder.Host, how)
@@ -125,7 +144,7 @@ func parseLease(b []byte) (*Lease, string) {
 		return nil, fmt.Sprintf("its version is %d, and this program reads version %d", l.Version, leaseVersion)
 	case !plainName(l.Host):
 		return nil, "it names no host"
-	case !hashField(l.Machine) || !hashField(l.Boot):
+	case !hashField(l.Machine) || !hashField(l.Boot) || !hashField(l.HostID):
 		return nil, "it is not a lease"
 	}
 	return &l, ""
@@ -155,8 +174,9 @@ func hashField(s string) bool {
 	return err == nil && len(b) == digestLen && s == strings.ToLower(s)
 }
 
-// identity is this host, as a lease records it.
-type identity struct{ host, machine, boot string }
+// identity is this host, as a lease records it. hostID is the hash of
+// Options.HostID, which identify does not set.
+type identity struct{ host, machine, boot, hostID string }
 
 // self answers this host's identity; tests stand another host in.
 var self = identify
@@ -186,29 +206,91 @@ func identify() (identity, error) {
 	if err != nil {
 		return identity{}, fmt.Errorf("homelock: this host's name: %w", err)
 	}
+	if host == "" {
+		// A host with no name is written as the name every host has,
+		// which sameHost takes for no identity.
+		host = "localhost"
+	}
 	if !plainName(host) {
 		return identity{}, fmt.Errorf("homelock: this host's name %q cannot be written to a lease", host)
 	}
-	return identity{host: host, machine: digest("machine", machineID()), boot: digest("boot", bootID())}, nil
+	return identity{host: host, machine: digest("machine", usableMachine(machineID())), boot: digest("boot", bootID())}, nil
 }
 
-// sameHost reports whether a lease is this host's. Two hosts with a machine
-// identifier each are told apart by it alone, so a host that was renamed
-// keeps its homes; without one on either side the names decide.
+// usableMachine is a machine identifier that can tell hosts apart, or
+// nothing: an empty one, and "uninitialized", which systemd writes to
+// /etc/machine-id in an image before its first boot and every host made
+// from the image then has, are none.
+func usableMachine(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "uninitialized" {
+		return ""
+	}
+	return raw
+}
+
+// nameless reports whether a host name is one every host has, and so tells
+// no host from another.
+func nameless(host string) bool {
+	switch strings.ToLower(host) {
+	case "", "localhost", "localhost.localdomain":
+		return true
+	}
+	return false
+}
+
+// sameHost reports whether a lease is this host's.
+//
+//   - Where either side has an application's host id, that alone decides:
+//     both have one and they are equal.
+//   - Where both have a machine identifier, it must be equal, and so must
+//     the host name or the boot. Machines made from one image share a
+//     machine identifier until it is made again, and what tells two of them
+//     apart is that they have neither a name nor a boot in common. A host
+//     that was renamed keeps its homes until it next starts.
+//   - Otherwise the host names decide, unless either is a name every host
+//     has (localhost): then only the same boot is the same host.
 func (l *Lease) sameHost(me identity) bool {
-	if l.Machine != "" && me.machine != "" {
-		return l.Machine == me.machine
+	sameBoot := l.Boot != "" && l.Boot == me.boot
+	switch {
+	case l.HostID != "" || me.hostID != "":
+		return l.HostID == me.hostID
+	case l.Machine != "" && me.machine != "":
+		return l.Machine == me.machine && (l.Host == me.host || sameBoot)
+	case nameless(l.Host) || nameless(me.host):
+		return sameBoot
 	}
 	return l.Host == me.host
+}
+
+// anonymous reports whether this host has nothing a lease could know it by.
+func (me identity) anonymous() bool {
+	return me.hostID == "" && me.machine == "" && nameless(me.host)
+}
+
+// sweep removes what a writeLease that did not finish left in the home. The
+// caller holds the flock, so no temporary file there is in use.
+func sweep(home string) {
+	left, _ := filepath.Glob(filepath.Join(home, LeaseFile+".tmp-*"))
+	for _, name := range left {
+		_ = os.Remove(name)
+	}
 }
 
 // lease checks the home's lease for this host and writes it where it is
 // absent, stale or being taken. The caller holds the flock, so no other
 // process on this host is here at the same time.
 func lease(home string, opt Options) error {
+	sweep(home)
 	me, err := self()
 	if err != nil {
 		return err
+	}
+	me.hostID = digest("hostid", opt.HostID)
+	refuse := func(le *LeaseError) error {
+		le.Override, le.Self = opt.Override, me.host
+		le.Nameless = le.Holder != nil && me.anonymous()
+		return le
 	}
 	if !opt.TakeLease {
 		held, err := ReadLease(home)
@@ -216,19 +298,18 @@ func lease(home string, opt Options) error {
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 		case errors.As(err, &le):
-			le.Override = opt.Override
-			return le
+			return refuse(le)
 		case err != nil:
 			return err
 		case !held.sameHost(me):
-			return &LeaseError{Home: home, Holder: held, Override: opt.Override}
-		case held.Host == me.host && held.Machine == me.machine && held.Boot == me.boot:
+			return refuse(&LeaseError{Home: home, Holder: held})
+		case held.Host == me.host && held.Machine == me.machine && held.Boot == me.boot && held.HostID == me.hostID:
 			// The same host and the same boot: the file stays as it is,
 			// so a tree that is copied between hosts has nothing to copy.
 			return nil
 		}
 	}
-	mine := Lease{Version: leaseVersion, Host: me.host, Machine: me.machine, Boot: me.boot, Since: time.Now().UTC().Truncate(time.Second)}
+	mine := Lease{Version: leaseVersion, Host: me.host, Machine: me.machine, HostID: me.hostID, Boot: me.boot, Since: time.Now().UTC().Truncate(time.Second)}
 	if err := writeLease(home, &mine); err != nil {
 		return err
 	}
@@ -238,8 +319,8 @@ func lease(home string, opt Options) error {
 	if err != nil {
 		return err
 	}
-	if now.Host != mine.Host || now.Machine != mine.Machine || now.Boot != mine.Boot || !now.Since.Equal(mine.Since) {
-		return &LeaseError{Home: home, Holder: now, Override: opt.Override}
+	if now.Host != mine.Host || now.Machine != mine.Machine || now.HostID != mine.HostID || now.Boot != mine.Boot || !now.Since.Equal(mine.Since) {
+		return refuse(&LeaseError{Home: home, Holder: now})
 	}
 	return nil
 }
