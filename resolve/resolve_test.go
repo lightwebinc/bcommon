@@ -848,7 +848,32 @@ func TestIsPublic(t *testing.T) {
 		{"2001:1::1", true},               // beside Teredo, not in it
 		{"fec0::1", false},                // site-local
 		{"100::1", false},                 // discard-only
-		{"100:0:0:1::1", true},            // beside the discard prefix, not in it
+		{"100:0:0:1::1", false},           // dummy prefix
+		{"100:0:0:2::1", true},            // beside the dummy prefix, not in it
+		{"2001:2::1", false},              // benchmarking
+		{"2001:2:1::1", true},             // beside benchmarking, not in it
+		{"3fff::1", false},                // documentation (RFC 9637)
+		{"3fff:fff:ffff::1", false},       // documentation, far end
+		{"3fff:1000::1", true},            // beside documentation, not in it
+		{"5f00::1", false},                // segment routing SIDs
+		{"5f01::1", true},                 // beside the SIDs, not in them
+		{"2001:10::1", false},             // ORCHID
+		{"2001:1f:ffff::1", false},        // ORCHID, far end
+		{"::7f00:1", false},               // IPv4-compatible 127.0.0.1
+		{"::808:808", false},              // IPv4-compatible public address
+		{"::1:0:0:1", true},               // beside IPv4-compatible, not in it
+		{"::ffff:0:7f00:1", false},        // SIIT 127.0.0.1
+		{"::ffff:0:808:808", false},       // SIIT public address
+		{"::fffe:0:808:808", true},        // beside SIIT, not in it
+		{"2001:3::1", true},               // AMT, reachable
+		{"2001:4:112::1", true},           // AS112, reachable
+		{"2001:20::1", true},              // ORCHIDv2, reachable
+		{"2001:30::1", true},              // drone remote ID tags, reachable
+		{"2620:4f:8000::1", true},         // AS112 direct delegation, reachable
+		{"192.31.196.1", true},            // AS112, reachable
+		{"192.52.193.1", true},            // AMT, reachable
+		{"192.175.48.1", true},            // AS112 direct delegation, reachable
+		{"192.0.0.9", false},              // inside the IETF protocol block
 		{"192.88.99.1", false},            // 6to4 relay anycast
 		{"172.32.0.1", true},              // just past RFC 1918
 		{"100.128.0.1", true},             // just past the shared space
