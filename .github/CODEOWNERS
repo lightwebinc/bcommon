@@ -1,2 +1,10 @@
+# Code that moves money (builds or signs a spend, or decides who is paid)
+# is reviewed by the second owner; the last matching line decides.
 # Every change is reviewed by the maintainer.
 * @jefflightweb
+
+/race/ @lightweb-inc
+/mint/ @lightweb-inc
+/purse/ @lightweb-inc
+/payee/ @lightweb-inc
+/bwallet/ @lightweb-inc
