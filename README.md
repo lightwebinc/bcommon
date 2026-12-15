@@ -71,6 +71,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `knownkeys` | The grammar and store of a pinned-key file: pin, rotate, retire, forget |
 | `principal` | What a person typed where a key is wanted: a key, a name (`handle@domain`) or an alias from the person's own file, resolved at the client in the order that tells a domain the least |
 | `verify` | The refusal vocabulary, SPV verdicts on one transaction, and the carrier check a reader runs |
+| `homelock` | The lock an application takes on its home (identity, coin, spend state): a flock that excludes other processes on the host, and a lease file that refuses another host on a shared file tree until it is told to take the home |
 | `termsafe` | Text someone else wrote, filtered before it reaches a terminal, and the same rules checked before a producer publishes text |
 | `sanitize` | The renderer filter: four ordered character rules over a pinned Unicode 15.1 emoji table, which a terminal and a web renderer apply alike before they show text someone else wrote |
 | `goldentest` | Test helpers: a fixed key, hex and transaction parsing that fail the test, and a stub chain tracker |
