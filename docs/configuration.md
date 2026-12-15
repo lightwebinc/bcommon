@@ -1323,3 +1323,83 @@ fresh for each content key. The epoch wrap takes the application's domain
 string as its first argument, never empty (`ErrDomain`), and the epoch's
 symmetric key (`SymmetricKey` of the epoch key) rather than the epoch key
 itself.
+
+## Home lock: `homelock`
+
+An application's home holds its identity, its coin and its record of what
+it spent, in files written whole. `homelock.Lock(ctx, home, Options)` takes
+the home for one process and returns the function that releases it. It does
+not create the directory. Unix only (Linux, FreeBSD, macOS).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `Wait` | 0 | how long to wait for a home another process on this host holds; zero refuses at once |
+| `TakeLease` | false | move the lease to this host whatever the lease file says. The application sets it only from an explicit option of its own (a flag, an environment variable), never by default |
+| `Override` | none | how the user sets `TakeLease` in this application, for example `-take-lease`; a refusal names it |
+
+| Refusal | When |
+|---|---|
+| `ErrInUse` | another process on this host holds the home, after `Wait` or when the context ends |
+| `*LeaseError`, matching `ErrLeased` | the lease names another host (`Holder` is its lease), or the lease file cannot be read as a lease (`Unreadable` says why). The lock is released before it is returned |
+
+The lock is two files in the home, both mode 0600:
+
+| File | What it is |
+|---|---|
+| `lock` | the file an exclusive `flock` is taken on. The lock is the kernel's: it ends with the process, so a crash never leaves it held. It excludes every other process on the same host |
+| `lease` | one line of JSON naming the host that uses the home. A `flock` does not reach across hosts on a network file system or a synchronized folder, so a process on another host cannot be seen; the lease is what refuses it |
+
+The lease rules, applied once the `flock` is held:
+
+| Lease file | Result |
+|---|---|
+| absent | written for this host |
+| this host, this boot | left as it is, not written again |
+| this host, another boot (or a new host name) | written again: the process that wrote the old one ended with that boot |
+| another host | refused, naming that host and `Override` |
+| not a lease (empty, cut short, a later version) | refused, naming `Override` |
+| any, with `TakeLease` | written for this host |
+
+The lease is written to a temporary file in the home, synced and renamed
+over the old one, then read back.
+
+**The lease stays when the lock is released.** A lease that ended with
+each command would refuse nothing between two commands, which is when a
+second host is most likely to pick the home up. Moving a home to another
+host is therefore an explicit act: stop using it on the first host, then
+run one command with the application's take-lease option on the second.
+
+**What the lease file holds.** `host` is the host's name as the host
+reports it, in the clear, so that a refusal can say which host to look at.
+`machine` and `boot` are 16 bytes of HMAC-SHA256, keyed with the operating
+system's identifier, over a label fixed in this package; the identifiers
+themselves are never written, and the hashes say only "the same as before"
+or "not". `since` is when this host took the home or last started.
+
+| System | Machine identifier | Boot identifier |
+|---|---|---|
+| Linux | `/etc/machine-id`, else `/var/lib/dbus/machine-id` | `/proc/sys/kernel/random/boot_id` |
+| FreeBSD | `kern.hostuuid` | `kern.boottime` |
+| macOS | `kern.uuid` | `kern.boottime` |
+| other Unix | none | none |
+
+Two hosts that each have a machine identifier are told apart by it alone,
+so a renamed host keeps its homes; where either side has none, the host
+names decide.
+
+**What the lease does not do.** It is a record, not an arbiter:
+
+- Two hosts that take a home with no lease in the same moment can both
+  succeed. On a shared file system the read-back refuses a host only when
+  the other host's rename landed before it; on a tree that is copied
+  between hosts it refuses neither.
+- On a tree that is copied between hosts, the second host sees the first
+  one's lease only once it has been copied.
+- Machines cloned from one image share a machine identifier until it is
+  regenerated, and read as one host.
+- Containers on one host share its boot identifier and often its machine
+  identifier; they also share its kernel, so the `flock` already excludes
+  them from each other.
+
+`ReadLease(home)` reads the lease without taking anything, for a command
+that reports on a home.

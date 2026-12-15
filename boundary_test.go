@@ -510,7 +510,8 @@ func TestTermsafeImportsOnlyTheStandardLibrary(t *testing.T) {
 // is; contextkey is one HMAC from a wallet and the wallet that holds the
 // result; principal reads a reference and reaches the resolver and the pin
 // file, and no wallet; jsonwallet is the SDK's JSON client under the wire
-// wallet's loopback rule.
+// wallet's loopback rule; homelock is two files in a directory and the
+// standard library.
 var layers = map[string]struct {
 	module []string
 	tests  []string
@@ -536,6 +537,7 @@ var layers = map[string]struct {
 	"contextkey": {module: []string{"bwallet"}, sdk: true},
 	"principal":  {module: []string{"guard", "knownkeys", "resolve"}, sdk: true},
 	"jsonwallet": {module: []string{"wirewallet"}, tests: []string{"contextkey"}, sdk: true},
+	"homelock":   {},
 }
 
 // testOnly are the packages that exist for tests and local trials. No
