@@ -65,10 +65,10 @@ func TestSecondProcessRefused(t *testing.T) {
 	if home := os.Getenv("HOMELOCK_TEST_HOLD"); home != "" {
 		unlock, err := Lock(context.Background(), home, Options{})
 		if err != nil {
-			os.Stdout.WriteString("failed " + err.Error() + "\n")
+			_, _ = os.Stdout.WriteString("failed " + err.Error() + "\n")
 			return
 		}
-		os.Stdout.WriteString("held\n")
+		_, _ = os.Stdout.WriteString("held\n")
 		_, _ = os.Stdin.Read(make([]byte, 1)) // until the parent closes it
 		unlock()
 		return

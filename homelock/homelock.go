@@ -108,10 +108,10 @@ func flock(ctx context.Context, f *os.File, wait time.Duration) error {
 	deadline := time.Now().Add(wait)
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) //nolint:gosec // a file descriptor
-		if err == nil || errors.Is(err, syscall.EINTR) {
-			if err == nil {
-				return nil
-			}
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) || !time.Now().Before(deadline) {
