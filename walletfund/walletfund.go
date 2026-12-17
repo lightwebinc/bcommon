@@ -1,0 +1,199 @@
+// Package walletfund moves coin between an application's pool and a
+// BRC-100 wallet the user already runs (BSV Desktop over jsonwallet, a
+// service wallet over the wire).
+//
+// The wallet is the better holder of coin: it picks the coins, pays the
+// fee at its own rate, keeps its own change and shows its user what each
+// application took. An application's pool then holds only what it spends
+// on postage and fees, filled from the wallet and paid back to it:
+//
+//   - Pay has the wallet pay a script of the application's (createAction);
+//     Import reads that payment for the pool once it has mined;
+//   - Remit hands the wallet a BRC-29 payment the application made to the
+//     wallet's identity key (internalizeAction), with no message box
+//     between; Identity is that key.
+//
+// The wallet asks its user before it spends (Pay). Taking a payment in and
+// giving its identity key spend nothing.
+package walletfund
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/nodeapi"
+	"github.com/lightwebinc/bcommon/purse"
+)
+
+// Payment is a payment the wallet made: its txid and its Atomic BEEF as
+// the wallet answered it (empty when the wallet answered only the txid).
+type Payment struct {
+	Txid string
+	BEEF []byte
+}
+
+// PendingError is a payment the wallet made that is not in the pool: it
+// had not mined when the wait ended, or its transaction could not be read
+// or checked. The coin is at the script it paid, not lost; the application
+// imports it by Txid once it has mined (bwallet.ImportTxid), and says so.
+type PendingError struct {
+	Txid string
+	Err  error
+}
+
+func (e *PendingError) Error() string {
+	return fmt.Sprintf("walletfund: the wallet paid in %s, and the payment is not in the pool yet: %v", e.Txid, e.Err)
+}
+
+func (e *PendingError) Unwrap() error { return e.Err }
+
+// description is a description a wallet takes: 5 to 50 characters.
+func description(d, or string) string {
+	if len(d) < 5 || len(d) > 50 {
+		return or
+	}
+	return d
+}
+
+// Pay has w pay sats to lock in one output at index 0, and broadcast it.
+// The wallet asks its user first. An error means the wallet answered no
+// payment; it may still pay after a timeout while it waits on its user, so
+// the application says that the payment, if made, is imported by its txid.
+func Pay(ctx context.Context, w wallet.Interface, originator string, lock *script.Script, sats uint64, desc string) (*Payment, error) {
+	if lock == nil || sats == 0 {
+		return nil, errors.New("walletfund: a payment needs a script and an amount")
+	}
+	no := false
+	res, err := w.CreateAction(ctx, wallet.CreateActionArgs{
+		Description: description(desc, "Fund an application's pool"),
+		Outputs:     []wallet.CreateActionOutput{{LockingScript: lock.Bytes(), Satoshis: sats, OutputDescription: "application pool coin"}},
+		Options:     &wallet.CreateActionOptions{RandomizeOutputs: &no, AcceptDelayedBroadcast: &no},
+	}, originator)
+	if err != nil {
+		return nil, fmt.Errorf("walletfund: the wallet did not answer with a payment: %w", err)
+	}
+	if res == nil {
+		return nil, errors.New("walletfund: the wallet answered nothing")
+	}
+	return &Payment{Txid: res.Txid.String(), BEEF: res.Tx}, nil
+}
+
+// Awaiter waits for a broadcast transaction to mine and answers its proof:
+// producer.Payer.Await.
+type Awaiter interface {
+	Await(ctx context.Context, what string, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
+}
+
+// Chain reads a mined transaction and its proof by txid: what an import by
+// txid needs (bwallet.ImportTxid).
+type Chain interface {
+	nodeapi.TxSource
+	nodeapi.ProofSource
+}
+
+// Import reads the outputs of p that pay fund, once p has mined, checked
+// against headers: ready for Pool.Add. A payment not yet mined is waited
+// for with await. One whose parents are not all proven (a wallet that paid
+// from change of its own not yet mined) is waited for too, and then read
+// from chain by txid. A payment that is not in the pool when Import returns
+// is a *PendingError naming its txid; a payment that pays nothing to fund
+// is bwallet.ErrPaysNothing.
+func Import(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain) (*bwallet.Import, error) {
+	pending := func(err error) error { return &PendingError{Txid: p.Txid, Err: err} }
+	if len(p.BEEF) == 0 {
+		return nil, pending(errors.New("the wallet handed over no transaction"))
+	}
+	im, err := bwallet.ImportBEEF(ctx, p.BEEF, fund, headers, bwallet.ImportOptions{})
+	switch {
+	case errors.Is(err, bwallet.ErrUnprovenParent):
+		return afterMined(ctx, p, fund, headers, await, chain)
+	case errors.Is(err, bwallet.ErrPaysNothing):
+		return nil, err
+	case err != nil:
+		return nil, pending(err)
+	case im.Mined:
+		return im, nil
+	}
+	mp, _, err := await.Await(ctx, "wallet payment", im.Tx)
+	if err != nil {
+		return nil, pending(err)
+	}
+	im.Tx.MerklePath = mp
+	beef, err := im.Tx.BEEF()
+	if err != nil {
+		return nil, pending(err)
+	}
+	im, err = bwallet.ImportBEEF(ctx, beef, fund, headers, bwallet.ImportOptions{RefuseUnmined: true})
+	if err != nil {
+		return nil, pending(err)
+	}
+	return im, nil
+}
+
+// afterMined waits for a payment whose BEEF the import cannot check yet to
+// mine, and reads it from the chain by txid, as an import by txid does.
+func afterMined(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain) (*bwallet.Import, error) {
+	pending := func(err error) error { return &PendingError{Txid: p.Txid, Err: err} }
+	if chain == nil {
+		return nil, pending(errors.New("it spends change of the wallet's own not yet mined, and there is no chain view to read it from once it mines"))
+	}
+	_, tx, _, err := guard.ParseBEEF(p.BEEF, guard.DefaultBound)
+	if err != nil || tx == nil {
+		return nil, pending(fmt.Errorf("its transaction could not be read: %v", err))
+	}
+	if _, _, err := await.Await(ctx, "wallet payment", tx); err != nil {
+		return nil, pending(err)
+	}
+	im, err := bwallet.ImportTxid(ctx, p.Txid, fund, chain, headers)
+	if err != nil {
+		return nil, pending(err)
+	}
+	return im, nil
+}
+
+// Identity is the identity key of w, in hex: the key a payment back to the
+// wallet is derived for (BRC-29).
+func Identity(ctx context.Context, w wallet.Interface, originator string) (string, error) {
+	res, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	if err != nil {
+		return "", fmt.Errorf("walletfund: the wallet did not give its identity key: %w", err)
+	}
+	if res == nil || res.PublicKey == nil {
+		return "", errors.New("walletfund: the wallet answered no identity key")
+	}
+	return fmt.Sprintf("%x", res.PublicKey.Compressed()), nil
+}
+
+// Remit hands w a BRC-29 payment, beef (Atomic BEEF), whose output vout
+// pays the key derived for w's identity under prefix and suffix (base64, as
+// bwallet.Signer.PaymentDestination took them) by sender (hex). The wallet
+// checks it pays its key and takes it, unmined or mined.
+func Remit(ctx context.Context, w wallet.Interface, originator string, beef []byte, vout uint32, prefix, suffix, senderHex, desc string) error {
+	r, err := purse.Remittance(prefix, suffix, senderHex)
+	if err != nil {
+		return err
+	}
+	res, err := w.InternalizeAction(ctx, wallet.InternalizeActionArgs{
+		Tx:          beef,
+		Description: description(desc, "Payment back from an application"),
+		Labels:      []string{},
+		Outputs: []wallet.InternalizeOutput{{
+			OutputIndex: vout, Protocol: wallet.InternalizeProtocolWalletPayment, PaymentRemittance: r,
+		}},
+	}, originator)
+	if err != nil {
+		return fmt.Errorf("walletfund: the wallet did not take the payment: %w", err)
+	}
+	if res == nil || !res.Accepted {
+		return errors.New("walletfund: the wallet did not accept the payment")
+	}
+	return nil
+}

@@ -89,6 +89,7 @@ beside the standard library and, where noted, go-sdk.
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
+| 7 | `walletfund` | `bwallet`, `guard`, `nodeapi`, `purse` | yes |
 | 8 | `payeecmd` | `payee` | no |
 | 8 | `termsroute` | `acceptance`, `guard`, `module`, `nodeapi`, `payee`, `publish` | yes |
 
@@ -98,6 +99,7 @@ Every edge inside the module:
   termsroute ▶ acceptance, guard, module, nodeapi, payee, publish
   payeecmd ──▶ payee
   payee    ──▶ purse, guard, termsafe
+  walletfund ▶ purse, bwallet, guard, nodeapi
   purse    ──▶ producer, bwallet, chainview, funding, guard, mint, nodeapi,
                publish, termsafe
   producer ──▶ bwallet, chaintoken, funding, guard, mint, nodeapi, publish
@@ -441,6 +443,13 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   the payment, a fee of at most `MaxFee`), and `Record` and `Abort` recover
   a payment a crash left unsent. `Wallet` is what an application holds to
   use either.
+- **`walletfund`** owns coin moving between an application's pool and a
+  BRC-100 wallet: `Pay` has the wallet pay a script of the application's
+  (`createAction`) and `Import` reads that payment for the pool once it
+  has mined, waiting for it, and reading it by txid when the wallet paid
+  from change of its own not yet mined; `Remit` hands the wallet a BRC-29
+  payment to its identity key (`internalizeAction`). A payment made but not
+  pooled is a `PendingError` naming its txid.
 - **`heldpay`** owns a BRC-105 client's side of a payment the server holds
   for confirmation: `Tap`, a transport that keeps the payment sent and sees
   a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105
