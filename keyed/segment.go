@@ -22,6 +22,9 @@ const (
 	// BRC-369 leaves the bound open; this is the one sealing in a single
 	// segment is held to, so that one value never needs a second.
 	MaxSegment = 1 << 20
+	// MaxSegmentAt is the most plaintext one segment of segmented content
+	// holds (SealSegmentAt): 4 MiB, one carrier's data.
+	MaxSegmentAt = 4 << 20
 )
 
 // Refusals of one segment. ErrTag is a holder's (BRC-369 section 5.3's
@@ -111,6 +114,52 @@ func OpenSegment(k [32]byte, salt [SaltLen]byte, ciphertext []byte) ([]byte, err
 	pt, err := g.Open(nil, iv[:], ciphertext, nil)
 	if err != nil {
 		return nil, ErrTag
+	}
+	return pt, nil
+}
+
+// SealSegmentAt encrypts segment i of segmented content under the content
+// key k: AES-256-GCM under SymmetricKey(k), the IV SegmentIV(salt, i), no
+// associated data, the tag after the ciphertext (BRC-369 section 2.3). The
+// plaintext is 0 to MaxSegmentAt bytes. An empty plaintext is the one empty
+// segment a stream may end with (the last carrier of a stream whose data
+// ended on a carrier boundary): it seals to the tag alone, and the tag still
+// binds it to k, the salt and i. Whether an empty segment is the last is the
+// caller's rule, since only the caller's framing marks the last.
+//
+// SealSegment is SealSegmentAt at index 0 with its tighter bounds.
+func SealSegmentAt(k [32]byte, salt [SaltLen]byte, i uint64, plaintext []byte) ([]byte, error) {
+	if len(plaintext) > MaxSegmentAt {
+		return nil, fmt.Errorf("%w: plaintext of %d bytes", ErrSegment, len(plaintext))
+	}
+	g, err := segmentAEAD(k)
+	if err != nil {
+		return nil, err
+	}
+	iv := SegmentIV(salt, i)
+	return g.Seal(make([]byte, 0, len(plaintext)+TagLen), iv[:], plaintext, nil), nil
+}
+
+// OpenSegmentAt reverses SealSegmentAt. A ciphertext shorter than TagLen or
+// longer than MaxSegmentAt + TagLen is ErrSegment, a key that is not a
+// scalar ErrScalar, and a tag that does not verify, under k at index i,
+// ErrTag: a segment moved to another index does not open. A ciphertext of
+// exactly TagLen bytes opens to the empty segment.
+func OpenSegmentAt(k [32]byte, salt [SaltLen]byte, i uint64, ciphertext []byte) ([]byte, error) {
+	if len(ciphertext) < TagLen || len(ciphertext) > MaxSegmentAt+TagLen {
+		return nil, fmt.Errorf("%w: ciphertext of %d bytes", ErrSegment, len(ciphertext))
+	}
+	g, err := segmentAEAD(k)
+	if err != nil {
+		return nil, err
+	}
+	iv := SegmentIV(salt, i)
+	pt, err := g.Open(nil, iv[:], ciphertext, nil)
+	if err != nil {
+		return nil, ErrTag
+	}
+	if pt == nil {
+		pt = []byte{}
 	}
 	return pt, nil
 }

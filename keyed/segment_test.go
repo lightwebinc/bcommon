@@ -244,3 +244,50 @@ func TestSegmentBounds(t *testing.T) {
 		t.Errorf("unwrap a random wrap: %v", err)
 	}
 }
+
+func TestSegmentAt(t *testing.T) {
+	k, err := keyed.SampleKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt := [keyed.SaltLen]byte{1, 2, 3, 4}
+
+	// Index 0 is byte for byte SealSegment.
+	a, _ := keyed.SealSegment(k, salt, []byte("abc"))
+	b, err := keyed.SealSegmentAt(k, salt, 0, []byte("abc"))
+	if err != nil || !bytes.Equal(a, b) {
+		t.Fatalf("index 0 differs from SealSegment: %v", err)
+	}
+
+	for _, n := range []int{0, 1, keyed.MaxSegment + 1, keyed.MaxSegmentAt} {
+		pt := bytes.Repeat([]byte{7}, n)
+		ct, err := keyed.SealSegmentAt(k, salt, 9, pt)
+		if err != nil {
+			t.Fatalf("%d bytes: %v", n, err)
+		}
+		if len(ct) != n+keyed.TagLen {
+			t.Fatalf("%d bytes sealed to %d", n, len(ct))
+		}
+		got, err := keyed.OpenSegmentAt(k, salt, 9, ct)
+		if err != nil || !bytes.Equal(got, pt) || got == nil {
+			t.Fatalf("%d bytes: open %v", n, err)
+		}
+		if _, err := keyed.OpenSegmentAt(k, salt, 8, ct); !errors.Is(err, keyed.ErrTag) {
+			t.Fatalf("%d bytes at another index: %v", n, err)
+		}
+	}
+	if _, err := keyed.SealSegmentAt(k, salt, 0, make([]byte, keyed.MaxSegmentAt+1)); !errors.Is(err, keyed.ErrSegment) {
+		t.Fatalf("over the bound: %v", err)
+	}
+	for _, n := range []int{0, keyed.TagLen - 1, keyed.MaxSegmentAt + keyed.TagLen + 1} {
+		if _, err := keyed.OpenSegmentAt(k, salt, 0, make([]byte, n)); !errors.Is(err, keyed.ErrSegment) {
+			t.Fatalf("ciphertext of %d: %v", n, err)
+		}
+	}
+	// The empty segment is bound to its index and key too.
+	e, _ := keyed.SealSegmentAt(k, salt, 5, nil)
+	e[0] ^= 1
+	if _, err := keyed.OpenSegmentAt(k, salt, 5, e); !errors.Is(err, keyed.ErrTag) {
+		t.Fatalf("flipped empty segment: %v", err)
+	}
+}
