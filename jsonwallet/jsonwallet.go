@@ -6,7 +6,7 @@
 // The client is the SDK's (substrates.HTTPWalletJSON). This package adds
 // what an application needs around it: wallet.Interface's method set, the
 // loopback rule wirewallet holds a URL to, the Origin header beside the
-// SDK's Originator, three arguments in the form a TypeScript wallet
+// SDK's Originator, four arguments in the form a TypeScript wallet
 // validates, a refusal of an answer with nothing in it, and one Open that
 // picks the transport from the URL, so that an application takes either
 // wallet by one setting.
@@ -166,7 +166,7 @@ func (b *bounded) Read(p []byte) (int, error) {
 
 func (b *bounded) Close() error { return b.r.Close() }
 
-// reshape puts three arguments in the form the BRC-100 JSON interface
+// reshape puts four arguments in the form the BRC-100 JSON interface
 // gives them, where the SDK's encoding (go-sdk v1.7.11) differs and a
 // wallet that validates its arguments, as the TypeScript ones do, refuses
 // the call:
@@ -177,6 +177,10 @@ func (b *bounded) Close() error { return b.r.Close() }
 //     when there are none.
 //   - listOutputs' include is one of two words or absent; the SDK sends an
 //     empty string when none was asked for.
+//   - getPublicKey with identityKey names no key to derive; the SDK sends
+//     an empty protocolID ([0,""]) and a null counterparty beside it, and
+//     BSV Desktop 3.3.1 refuses the protocol name as under five
+//     characters. They are left out, as the TypeScript SDK leaves them.
 //
 // A body with none of these is sent as the SDK wrote it, byte for byte.
 func reshape(call string, body []byte) ([]byte, error) {
@@ -188,6 +192,8 @@ func reshape(call string, body []byte) ([]byte, error) {
 		member = "labels"
 	case "listOutputs":
 		member = "include"
+	case "getPublicKey":
+		member = "identityKey"
 	default:
 		return body, nil
 	}
@@ -222,6 +228,13 @@ func reshape(call string, body []byte) ([]byte, error) {
 			return body, nil
 		}
 		delete(args, member)
+	case "getPublicKey":
+		if string(v) != "true" {
+			return body, nil
+		}
+		delete(args, "protocolID")
+		delete(args, "keyID")
+		delete(args, "counterparty")
 	}
 	out, err := json.Marshal(args)
 	if err != nil {

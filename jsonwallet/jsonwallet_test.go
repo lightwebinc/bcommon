@@ -339,6 +339,18 @@ func TestArgumentsATypeScriptWalletTakes(t *testing.T) {
 	if got["basket"] != "fund" || got["tagQueryMode"] != "any" {
 		t.Errorf("the rest of the arguments: %v", got)
 	}
+
+	// The identity key names no protocol, key or counterparty: BSV Desktop
+	// 3.3.1 refused the SDK's empty protocolID ([0,""]) with a 400.
+	if _, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, ""); err != nil {
+		t.Fatal(err)
+	}
+	d.sent(t, "getPublicKey", `{"identityKey":true}`)
+	// A derived key keeps them.
+	if _, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: self}, ""); err != nil {
+		t.Fatal(err)
+	}
+	d.sent(t, "getPublicKey", `{"protocolID":[2,"bstack test"],"keyID":"1","counterparty":"self"}`)
 }
 
 // A 200 answer with nothing in it is not the call having worked.
