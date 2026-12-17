@@ -180,14 +180,17 @@ const (
 // not know the transaction (nodeapi.ErrTxNotFound, a 404), has no proof
 // for it yet (bwallet.ErrUnmined, nodeapi.ErrNotMined), cannot say whether
 // its output is spent (nodeapi.ErrSpendUnknown: WhatsOnChain's "does not
-// know the output" for one it has not indexed), or the headers do not hold
-// the block's height yet (headers.ErrUnknownHeight). The same asking later
-// can succeed; every other error stands.
+// know the output" for one it has not indexed), or the headers have not
+// reached the block's height yet (headers.ErrNotReached, which
+// ImportWith produces from a refused proof by nodeapi.HeadersBehind;
+// headers.ErrUnknownHeight from a tracker that reads headers by height).
+// The same asking later can succeed; every other error stands.
 func Behind(err error) bool {
 	return nodeapi.IsNotFound(err) ||
 		errors.Is(err, bwallet.ErrUnmined) ||
 		errors.Is(err, nodeapi.ErrNotMined) ||
 		errors.Is(err, nodeapi.ErrSpendUnknown) ||
+		errors.Is(err, headers.ErrNotReached) ||
 		errors.Is(err, headers.ErrUnknownHeight)
 }
 
@@ -254,9 +257,6 @@ func afterMined(ctx context.Context, p *Payment, fund *script.Script, headers ch
 	if err != nil || tx == nil {
 		return nil, pending(fmt.Errorf("its transaction could not be read: %v", err))
 	}
-	if _, _, err := await.Await(ctx, "wallet payment", tx); err != nil {
-		return nil, pending(err)
-	}
 	settle, step := opts.Settle, opts.Step
 	if settle == 0 {
 		settle = DefaultSettle
@@ -264,36 +264,69 @@ func afterMined(ctx context.Context, p *Payment, fund *script.Script, headers ch
 	if step <= 0 {
 		step = DefaultStep
 	}
+	// One window for both askings below, from the first answer that says
+	// something is behind. wait returns nil to ask again, or the error
+	// that ends the import.
 	var end time.Time
-	for {
-		im, err := bwallet.ImportTxid(ctx, p.Txid, fund, chain, headers)
-		if err == nil {
-			return im, nil
+	wait := func(err error) error {
+		if settle < 0 {
+			return pending(err)
 		}
-		if !Behind(err) || settle < 0 {
-			return nil, pending(err)
-		}
-		// The block is mined (Await said so), so the payment is safe at
-		// the script it paid: this only waits for the view to show it.
 		if end.IsZero() {
 			end = time.Now().Add(settle)
 		}
 		left := time.Until(end)
 		if left <= 0 {
-			return nil, pending(fmt.Errorf("the chain view was still behind after %s: %w", settle, err))
+			return pending(fmt.Errorf("still behind after %s: %w", settle, err))
 		}
-		wait := min(step, left)
+		w := min(step, left)
 		if opts.Notify != nil {
-			opts.Notify(wait, err)
+			opts.Notify(w, err)
 		}
-		t := time.NewTimer(wait)
+		t := time.NewTimer(w)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return nil, pending(fmt.Errorf("%w (the chain view last answered: %v)", ctx.Err(), err))
+			return pending(fmt.Errorf("%w (last answer: %v)", ctx.Err(), err))
 		case <-t.C:
 		}
 		step = min(2*step, MaxStep)
+		return nil
+	}
+	// The wait for the block reads the proof through the caller's checked
+	// sources, which refuse a good proof when the headers have not reached
+	// its block. That one refusal is asked again; every other error of the
+	// wait stands as it always has.
+	for {
+		_, _, err := await.Await(ctx, "wallet payment", tx)
+		if err == nil {
+			break
+		}
+		behind := nodeapi.HeadersBehind(ctx, err, headers)
+		if behind == nil {
+			return nil, pending(err)
+		}
+		if err := wait(behind); err != nil {
+			return nil, err
+		}
+	}
+	for {
+		im, err := bwallet.ImportTxid(ctx, p.Txid, fund, chain, headers)
+		if err == nil {
+			return im, nil
+		}
+		// The block is mined (Await said so), so the payment is safe at
+		// the script it paid: this only waits for the view, or the
+		// headers, to show it.
+		if b := nodeapi.HeadersBehind(ctx, err, headers); b != nil {
+			err = b
+		}
+		if !Behind(err) {
+			return nil, pending(err)
+		}
+		if err := wait(err); err != nil {
+			return nil, err
+		}
 	}
 }
 

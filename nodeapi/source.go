@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/headers"
 )
 
 // The narrow views of the chain an application reads, each a method a
@@ -205,9 +206,49 @@ func CheckProof(ctx context.Context, mp *transaction.MerklePath, txid string, he
 		return fmt.Errorf("%s: checking its proof against the headers: %w", txid, err)
 	}
 	if !ok {
-		return fmt.Errorf("%w: %s at height %d", ErrProofRefused, txid, mp.BlockHeight)
+		return &RefusedError{Txid: txid, Height: mp.BlockHeight}
 	}
 	return nil
+}
+
+// RefusedError is CheckProof's refusal of a well-formed proof whose root
+// the headers do not hold at its height. It is ErrProofRefused
+// (errors.Is), with the height the proof names, which is what HeadersBehind
+// needs to tell a header source that is behind from a proof that is wrong.
+type RefusedError struct {
+	Txid   string
+	Height uint32
+}
+
+func (e *RefusedError) Error() string {
+	return fmt.Sprintf("%v: %s at height %d", ErrProofRefused, e.Txid, e.Height)
+}
+
+// Unwrap makes a RefusedError an ErrProofRefused.
+func (e *RefusedError) Unwrap() error { return ErrProofRefused }
+
+// HeadersBehind reports whether err is a proof refused only because the
+// headers have not reached the proof's height: err holds a RefusedError,
+// and the tracker's tip is below its height (headers.Reached, one
+// CurrentHeight call). It then returns err wrapped as
+// headers.ErrNotReached, and nil in every other case: no refusal in err,
+// headers at or past the height (the refusal stands), or headers that did
+// not give their tip (nothing is known, so the refusal stands).
+//
+// Nothing calls it by default: CheckProof, Checked and the waits answer as
+// they always have. It is for a caller that knows by other means that the
+// transaction is mined, or that can afford to ask again, and must not take
+// a lagging header source for a forged proof.
+func HeadersBehind(ctx context.Context, err error, tracker chaintracker.ChainTracker) error {
+	var re *RefusedError
+	if tracker == nil || !errors.As(err, &re) {
+		return nil
+	}
+	reached, terr := headers.Reached(ctx, tracker, re.Height)
+	if terr != nil || reached {
+		return nil
+	}
+	return fmt.Errorf("%w: the proof of %s names height %d: %w", headers.ErrNotReached, re.Txid, re.Height, err)
 }
 
 // Sources is a Chain built from a backend per method, which is how an
