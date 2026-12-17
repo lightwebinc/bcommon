@@ -130,8 +130,8 @@ func TestAWalletsNoIsNotYetOnlyAboveItsHeight(t *testing.T) {
 	root := mustHash(t, root900000)
 	ctx := context.Background()
 
-	if ok, err := client(srv, Wallet, Mainnet).IsValidRootForHeight(ctx, root, 900011); ok || err != nil {
-		t.Fatalf("above the wallet's height: %v %v, want false nil", ok, err)
+	if ok, err := client(srv, Wallet, Mainnet).IsValidRootForHeight(ctx, root, 900011); ok || !errors.Is(err, ErrNotReached) {
+		t.Fatalf("above the wallet's height: %v %v, want ErrNotReached", ok, err)
 	}
 	if ok, err := client(srv, Wallet, Mainnet).IsValidRootForHeight(ctx, root, 900005); ok || err == nil {
 		t.Fatalf("a height the wallet should hold: %v %v, want an error", ok, err)

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -95,24 +96,39 @@ func TestWrongRootIsFalseNotAnError(t *testing.T) {
 	}
 }
 
-// The distinction this whole client exists to get right. A height the bridge
-// does not hold is "cannot check yet". A broken service is "something is
-// wrong". A verifier that cannot tell them apart either accepts forgeries
-// during an outage or rejects good proofs during one.
-func TestNotYetAndBrokenAreDifferent(t *testing.T) {
-	notYet := serve(t, map[string]func(w http.ResponseWriter){
-		"/v1/root/999999": func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write(fixture(t, "v1_root_unknown"))
-		},
-	})
-	root, _ := chainhash.NewHashFromHex(strings.Repeat("ab", 32))
-	ok, err := New(notYet.URL).IsValidRootForHeight(context.Background(), root, 999999)
-	if err != nil {
-		t.Fatalf("404 must be (false, nil), got err %v", err)
+// tipAt is a native tip route at height.
+func tipAt(height uint32) func(w http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		_, _ = fmt.Fprintf(w, `{"height":%d,"hash":"%s"}`, height, strings.Repeat("00", 32))
 	}
-	if ok {
-		t.Fatal("404 validated a root")
+}
+
+// The distinction this whole client exists to get right. A height above the
+// source's tip is "cannot check yet" (ErrNotReached), whatever root is asked
+// about. A height the source is past and holds nothing at is a plain no. A
+// broken service is "something is wrong". A verifier that cannot tell them
+// apart either accepts forgeries during an outage or rejects good proofs
+// during one.
+func TestNotYetAndBrokenAreDifferent(t *testing.T) {
+	gone := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write(fixture(t, "v1_root_unknown"))
+	}
+	root, _ := chainhash.NewHashFromHex(strings.Repeat("ab", 32))
+
+	behind := serve(t, map[string]func(w http.ResponseWriter){"/v1/root/999999": gone, "/v1/tip": tipAt(999998)})
+	if ok, err := New(behind.URL).IsValidRootForHeight(context.Background(), root, 999999); ok || !errors.Is(err, ErrNotReached) {
+		t.Fatalf("a height above the tip: (%v, %v), want ErrNotReached", ok, err)
+	}
+	past := serve(t, map[string]func(w http.ResponseWriter){"/v1/root/999999": gone, "/v1/tip": tipAt(999999)})
+	if ok, err := New(past.URL).IsValidRootForHeight(context.Background(), root, 999999); ok || err != nil {
+		t.Fatalf("no header at a height the source has reached: (%v, %v), want (false, nil)", ok, err)
+	}
+	// A source that says "no header there" and cannot say its tip gives no
+	// verdict: behind and absent cannot be told apart without the tip.
+	noTip := serve(t, map[string]func(w http.ResponseWriter){"/v1/root/999999": gone})
+	if ok, err := New(noTip.URL).IsValidRootForHeight(context.Background(), root, 999999); ok || err == nil || errors.Is(err, ErrNotReached) {
+		t.Fatalf("no header and no tip: (%v, %v), want another error", ok, err)
 	}
 
 	broken := serve(t, map[string]func(w http.ResponseWriter){
@@ -443,14 +459,44 @@ func TestABridgeNotYetIsNotReused(t *testing.T) {
 			}
 			_, _ = w.Write(fixture(t, "v1_root_known"))
 		},
+		"/v1/tip": func(w http.ResponseWriter) {
+			if held.Load() {
+				tipAt(101)(w)
+				return
+			}
+			tipAt(100)(w)
+		},
 	})
 	root, _ := chainhash.NewHashFromHex(fixtureField(t, "v1_root_known", "merkleRoot"))
 	c := New(srv.URL)
-	if ok, err := c.IsValidRootForHeight(context.Background(), root, 101); ok || err != nil {
-		t.Fatalf("not yet held: (%v, %v), want (false, nil)", ok, err)
+	if ok, err := c.IsValidRootForHeight(context.Background(), root, 101); ok || !errors.Is(err, ErrNotReached) {
+		t.Fatalf("not yet held: (%v, %v), want ErrNotReached", ok, err)
 	}
 	held.Store(true)
 	if ok, err := c.IsValidRootForHeight(context.Background(), root, 101); !ok || err != nil {
 		t.Fatalf("held now: (%v, %v), want (true, nil)", ok, err)
+	}
+}
+
+// The block arrives between the root asking and the tip asking: the source
+// is asked for the root once more, and a good proof is not refused.
+func TestABlockThatArrivesBetweenTheAskingsIsRead(t *testing.T) {
+	var asked atomic.Int32
+	srv := serve(t, map[string]func(w http.ResponseWriter){
+		"/v1/root/101": func(w http.ResponseWriter) {
+			if asked.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(fixture(t, "v1_root_known"))
+		},
+		"/v1/tip": tipAt(101),
+	})
+	root, _ := chainhash.NewHashFromHex(fixtureField(t, "v1_root_known", "merkleRoot"))
+	if ok, err := New(srv.URL).IsValidRootForHeight(context.Background(), root, 101); !ok || err != nil {
+		t.Fatalf("(%v, %v), want (true, nil)", ok, err)
+	}
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("the root was asked %d times, want 2", n)
 	}
 }

@@ -272,6 +272,12 @@ type Header struct {
 // ErrUnknownHeight is a height the source does not hold yet.
 var ErrUnknownHeight = errors.New("headers: the source does not hold that height")
 
+// ErrNotReached is IsValidRootForHeight's answer for a height above the
+// source's tip: the source is behind, or the block does not exist. It is
+// no verdict on the root asked about, and the same asking later can
+// succeed.
+var ErrNotReached = errors.New("headers: the source has not reached that height")
+
 // HeaderAt reads the header at height from a source that serves header
 // fields (WhatsOnChain, chaintracks, block-headers-service, arcade) and
 // checks it as IsValidRootForHeight does: its fields hash to its hash, the

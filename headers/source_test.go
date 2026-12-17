@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -204,11 +205,37 @@ func TestTestnetHeaderValidatesWithoutAFloor(t *testing.T) {
 
 func TestUnknownHeightAndBrokenSourceStayDistinct(t *testing.T) {
 	root := mustHash(t, root900000)
-	notFound := serveAt(t, "/nothing", 200, nil)
+	// Every header path is a 404; the tip routes of both dialects answer tip.
+	tipped := func(tip uint32) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/chain/info":
+				_, _ = fmt.Fprintf(w, `{"blocks":%d}`, tip)
+			case "/height":
+				_, _ = fmt.Fprintf(w, `{"status":"success","value":{"height":%d}}`, tip)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	behind, past := tipped(899999), tipped(900000)
+	other := mustHash(t, strings.Repeat("11", 32))
 	for _, kind := range []Kind{WhatsOnChain, Chaintracks} {
-		if ok, err := client(notFound, kind, Mainnet).IsValidRootForHeight(context.Background(), root, 900000); ok || err != nil {
-			t.Errorf("%s 404: %v %v, want false nil", kind, ok, err)
+		// Above the tip there is no verdict, for the right root and a wrong one.
+		for _, r := range []*chainhash.Hash{root, other} {
+			if ok, err := client(behind, kind, Mainnet).IsValidRootForHeight(context.Background(), r, 900000); ok || !errors.Is(err, ErrNotReached) {
+				t.Errorf("%s 404 above the tip: %v %v, want ErrNotReached", kind, ok, err)
+			}
 		}
+		if ok, err := client(past, kind, Mainnet).IsValidRootForHeight(context.Background(), root, 900000); ok || err != nil {
+			t.Errorf("%s 404 at a height it has reached: %v %v, want false nil", kind, ok, err)
+		}
+	}
+	notFound := serveAt(t, "/nothing", 200, nil)
+	if ok, err := client(notFound, Chaintracks, Mainnet).IsValidRootForHeight(context.Background(), root, 900000); ok || err == nil || errors.Is(err, ErrNotReached) {
+		t.Errorf("a 404 from a source that gives no tip: %v %v, want another error", ok, err)
 	}
 	broken := serveAt(t, "/header/height/900000", 500, []byte(`{"status":"error","code":"ERR_INTERNAL"}`))
 	if _, err := client(broken, Chaintracks, Mainnet).IsValidRootForHeight(context.Background(), root, 900000); err == nil {

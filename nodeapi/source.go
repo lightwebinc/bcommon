@@ -189,6 +189,11 @@ func (c Checked) Proof(ctx context.Context, txid string) (*transaction.MerklePat
 // CheckProof verifies that mp proves txid against headers: txid at the
 // leaf level, and the root it computes is the one headers hold at its
 // height.
+//
+// A proof headers answer "no" for is ErrProofRefused. Headers that could
+// not answer are another error, wrapped: an outage, or a source that has
+// not reached the proof's height yet (headers.ErrNotReached), which is no
+// verdict on the proof and can be asked again.
 func CheckProof(ctx context.Context, mp *transaction.MerklePath, txid string, headers chaintracker.ChainTracker) error {
 	if mp == nil {
 		return fmt.Errorf("%w: %s: no proof", ErrProofRefused, txid)

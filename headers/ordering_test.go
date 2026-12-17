@@ -2,6 +2,7 @@ package headers
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -16,13 +17,17 @@ import (
 )
 
 // A height the store does not hold answers 404, and IsValidRootForHeight
-// turns that into (false, nil) because the proof cannot be checked yet, which
-// is not the same as a forged proof. A service that pads its 404 page must
-// not turn that into an error: bounding the body before reading the status
+// reads that as "no header there" (ErrNotReached above the tip), which is
+// not the same as a forged proof. A service that pads its 404 page must
+// not turn that into a malformed answer: bounding the body before reading the status
 // would do exactly that, and this is the test that keeps the order right.
 func TestPadded404IsStillNotKnown(t *testing.T) {
 	big := strings.Repeat("x", int(maxBody)+64)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/tip" {
+			_, _ = w.Write([]byte(`{"height":100}`))
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(big))
 	}))
@@ -32,8 +37,8 @@ func TestPadded404IsStillNotKnown(t *testing.T) {
 	c.HTTP = srv.Client()
 	root := chainhash.Hash{}
 	ok, err := c.IsValidRootForHeight(context.Background(), &root, 101)
-	if err != nil {
-		t.Fatalf("a padded 404 must not be an error: %v", err)
+	if !errors.Is(err, ErrNotReached) {
+		t.Fatalf("a padded 404 above the tip must be ErrNotReached: %v", err)
 	}
 	if ok {
 		t.Fatal("a 404 must not validate a root")

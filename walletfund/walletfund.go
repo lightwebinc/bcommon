@@ -180,14 +180,17 @@ const (
 // not know the transaction (nodeapi.ErrTxNotFound, a 404), has no proof
 // for it yet (bwallet.ErrUnmined, nodeapi.ErrNotMined), cannot say whether
 // its output is spent (nodeapi.ErrSpendUnknown: WhatsOnChain's "does not
-// know the output" for one it has not indexed), or the headers do not hold
-// the block's height yet (headers.ErrUnknownHeight). The same asking later
-// can succeed; every other error stands.
+// know the output" for one it has not indexed), or the headers have not
+// reached the block's height yet (headers.ErrNotReached from a proof
+// check; headers.ErrUnknownHeight from a caller's tracker that reads
+// headers by height). The same asking later can succeed; every other
+// error stands.
 func Behind(err error) bool {
 	return nodeapi.IsNotFound(err) ||
 		errors.Is(err, bwallet.ErrUnmined) ||
 		errors.Is(err, nodeapi.ErrNotMined) ||
 		errors.Is(err, nodeapi.ErrSpendUnknown) ||
+		errors.Is(err, headers.ErrNotReached) ||
 		errors.Is(err, headers.ErrUnknownHeight)
 }
 
