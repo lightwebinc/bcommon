@@ -127,6 +127,12 @@ func OpenSegment(k [32]byte, salt [SaltLen]byte, ciphertext []byte) ([]byte, err
 // binds it to k, the salt and i. Whether an empty segment is the last is the
 // caller's rule, since only the caller's framing marks the last.
 //
+// A content key is unique per piece of content, and its salt fresh per
+// key: the IV is only the salt and the index, so two contents sealed under
+// one key reuse IVs, and AES-GCM under a reused IV gives away both
+// plaintexts and the key's authentication. Never seal a second content
+// under k, and never seal one index twice with different plaintexts.
+//
 // SealSegment is SealSegmentAt at index 0 with its tighter bounds.
 func SealSegmentAt(k [32]byte, salt [SaltLen]byte, i uint64, plaintext []byte) ([]byte, error) {
 	if len(plaintext) > MaxSegmentAt {
