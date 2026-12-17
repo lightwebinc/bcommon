@@ -214,7 +214,7 @@ assigned here).
 | Key id | `chain` | The outputs of funding trees that pay for a chain's first token; never a carrier's. The outpoint a chain's first token spends is the organization's origin |
 | Key id | `custody` | The custody key: a member key derived from the root key, to which every epoch key is wrapped like any member's, so that the root's wallet opens an epoch whoever began it. No host or reader rule reads it |
 | Key id | `fund` | The embedded wallet's funding key (tooling; no record or rule reads it) |
-| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self |
+| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self  Registered now; frozen with the principal work, not with version 2 |
 | Tag | `bo` `0x01` | Token output, first field |
 | Tag | `bo` `0x02` | Funding-tree output |
 | Tag | `bo` `0x04` | Anchor output |
@@ -233,6 +233,7 @@ assigned here).
 | Certificate type | `KzJ/8GuFwAoQxydDzCOm9JCesu0IOOX5OB9fz8EAvkE=` | A membership grant: base64 of SHA-256 of `"borg membership grant v2"` |
 | Context labels | `borg/principal/<name>`, `borg/recovery/<name>`, `borg/member/<org hex>` | The context keys of a principal's root, its default recovery key, and a member key per organization |
 | Domain string | `borg index v2` | HKDF info prefix of an index page's sealing key |
+| Domain string | `borg group receiving v2` | HKDF info of a group epoch's receiving key: the epoch key is the input, `hall \|\| origin \|\| group \|\| epoch` the salt |
 | Permission service label | `borg` | The administration of an organization. A signer holds its `borg/` permissions in the organization record, beside its key, and nowhere else: `borg/admit/grant`, `borg/revoke/grant`, `borg/define/<role>`, `borg/bind/<role>`, `borg/group/<group as 32 hexadecimal digits>`, `borg/index/page`, `borg/drop/signer` (borg `docs/spec.md`). A `borg/` permission in a policy record grants nothing |
 
 The prefix `bo` is registered to borg. `0x67`, `0x69`, `0x6d`, `0x6f`, `0x70`
