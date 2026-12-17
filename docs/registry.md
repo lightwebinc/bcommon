@@ -214,7 +214,7 @@ assigned here).
 | Key id | `chain` | The outputs of funding trees that pay for a chain's first token; never a carrier's. The outpoint a chain's first token spends is the organization's origin |
 | Key id | `custody` | The custody key: a member key derived from the root key, to which every epoch key is wrapped like any member's, so that the root's wallet opens an epoch whoever began it. No host or reader rule reads it |
 | Key id | `fund` | The embedded wallet's funding key (tooling; no record or rule reads it) |
-| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self  Registered now; frozen with the principal work, not with version 2 |
+| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self. Registered now; frozen with the principal work, not with version 2 |
 | Tag | `bo` `0x01` | Token output, first field |
 | Tag | `bo` `0x02` | Funding-tree output |
 | Tag | `bo` `0x04` | Anchor output |
