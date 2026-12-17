@@ -29,6 +29,12 @@ type toolbox struct {
 	held    map[string]*held
 	n       int
 	calls   []string
+	// fees, when set, is the stand-in's own fee schedule (a greedy one);
+	// extra adds an output of 1 satoshi to it; failSend refuses that many
+	// sends.
+	fees     *mint.Fees
+	extra    []byte
+	failSend int
 }
 
 type held struct {
@@ -39,6 +45,10 @@ type held struct {
 func (w *toolbox) CreateAction(ctx context.Context, args wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
 	if args.Options != nil && len(args.Options.SendWith) > 0 {
 		w.calls = append(w.calls, "send")
+		if w.failSend > 0 {
+			w.failSend--
+			return nil, errors.New("toolbox: the network is unreachable")
+		}
 		for _, id := range args.Options.SendWith {
 			for ref, h := range w.held {
 				if *h.tx.TxID() == id {
@@ -64,7 +74,16 @@ func (w *toolbox) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 	}
 	change, _ := w.p.Signer().FundScript()
 	dest := script.Script(o.LockingScript)
-	tx, err := mint.Payment(ctx, &dest, o.Satoshis, fee, change, w.p.Fees)
+	fees := w.p.Fees
+	if w.fees != nil {
+		fees = *w.fees
+	}
+	var tx *transaction.Transaction
+	if w.extra != nil {
+		tx, err = mint.Spend(nil, []*transaction.TransactionOutput{{Satoshis: o.Satoshis, LockingScript: &dest}, {Satoshis: 1, LockingScript: (*script.Script)(&w.extra)}}, &fee, change, fees)
+	} else {
+		tx, err = mint.Payment(ctx, &dest, o.Satoshis, fee, change, fees)
+	}
 	if err != nil {
 		payer.GiveBack()
 		return nil, err
@@ -177,4 +196,71 @@ func (r *redirect) CreateAction(ctx context.Context, args wallet.CreateActionArg
 		args.Outputs[0].LockingScript = r.to
 	}
 	return r.toolbox.CreateAction(ctx, args, o)
+}
+
+// A wallet that spends more than the payment and the fee cap is refused,
+// and its action aborted: a greedy fee, or an output that is neither the
+// payment nor change.
+func TestExternalBoundsWhatTheWalletSpends(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	inner := r.purse(t, 0)
+	lock := p2pkhTo(t, r.purse(t, 0))
+	greedy := mint.Fees{Floor: 5_000, Dust: 1}
+	for name, w := range map[string]*toolbox{
+		"a fee of 5,000":  {fees: &greedy},
+		"an extra output": {extra: []byte{0x6a, 0x01, 0x01}},
+	} {
+		w.p, w.settler, w.held = inner, inner.Settler, map[string]*held{}
+		coins := inner.Pool.Count()
+		e := &External{Interface: w, MaxPay: 100}
+		_, err := e.CreateAction(ctx, wallet.CreateActionArgs{Outputs: []wallet.CreateActionOutput{{Satoshis: 7, LockingScript: lock}}}, "")
+		if !errors.Is(err, ErrOverMaxFee) || inner.Pool.Count() != coins || len(w.held) != 0 {
+			t.Fatalf("%s: %v, %d held", name, err, len(w.held))
+		}
+	}
+}
+
+// A send the wallet fails keeps the payment: settle retries it, and the
+// record sees it open until it is sent. Abort recovers one left open.
+func TestExternalKeepsAFailedSend(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	inner := r.purse(t, 0)
+	w := &toolbox{p: inner, settler: inner.Settler, held: map[string]*held{}, failSend: 1}
+	open := map[string]bool{}
+	e := &External{Interface: w, MaxPay: 100, Record: func(ref []byte, _ string, o bool) error {
+		if o {
+			open[string(ref)] = true
+		} else {
+			delete(open, string(ref))
+		}
+		return nil
+	}}
+	lock := p2pkhTo(t, r.purse(t, 0))
+	if _, err := e.CreateAction(ctx, wallet.CreateActionArgs{Outputs: []wallet.CreateActionOutput{{Satoshis: 7, LockingScript: lock}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.SettleContext(ctx)
+	if tx == nil || err == nil || len(open) != 1 || r.chain.Tx(tx.TxID().String()) != nil {
+		t.Fatalf("a failed send: %v %v, %d open", tx, err, len(open))
+	}
+	tx, err = e.SettleContext(ctx)
+	if tx == nil || err != nil || len(open) != 0 || r.chain.Tx(tx.TxID().String()) == nil {
+		t.Fatalf("the retry: %v %v, %d open", tx, err, len(open))
+	}
+	// A payment a crash left open: the application aborts it by its record.
+	coins := inner.Pool.Count()
+	if _, err := e.CreateAction(ctx, wallet.CreateActionArgs{Outputs: []wallet.CreateActionOutput{{Satoshis: 7, LockingScript: lock}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &External{Interface: w, Record: e.Record}
+	for ref := range open {
+		if err := restarted.Abort(ctx, []byte(ref)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(open) != 0 || inner.Pool.Count() != coins {
+		t.Fatalf("recovery: %d open, %d coins (want %d)", len(open), inner.Pool.Count(), coins)
+	}
 }

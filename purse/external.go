@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -69,8 +70,18 @@ type External struct {
 	Originator string
 	// MaxPay is the most one CreateAction pays; zero pays nothing.
 	MaxPay uint64
+	// MaxFee is the most a payment may pay the miner, in satoshis; zero is
+	// DefaultMaxFee. With MaxPay it bounds what the wallet may spend.
+	MaxFee uint64
 	// Timeout bounds a settle or a refund; zero is a minute.
 	Timeout time.Duration
+	// Record, when set, is told of each payment the wallet holds unsent
+	// (open true) and of each it no longer holds (open false: sent or
+	// aborted). A payment left open by a crash between CreateAction and a
+	// settle or refund keeps the coins it reserved in the wallet; an
+	// application that records them aborts them at its next start (Abort).
+	// An error from Record refuses the payment before it is returned.
+	Record func(reference []byte, txid string, open bool) error
 
 	made []external
 }
@@ -81,6 +92,18 @@ type external struct {
 	tx        *transaction.Transaction
 	reference []byte
 }
+
+// DefaultMaxFee is the fee cap of an External with none set: what 10,000
+// bytes pay at the network rate, far above any one-output payment.
+const DefaultMaxFee = 1000
+
+// Label marks every action an External asks of a wallet, so that one left
+// unsent shows in the wallet's list of actions.
+const Label = "purse payment"
+
+// ErrOverMaxFee is a wallet's payment that pays the miner more than MaxFee,
+// or spends what cannot be accounted for.
+var ErrOverMaxFee = errors.New("purse: the wallet's payment spends more than the payment and the fee cap")
 
 // ErrNoTransaction is a wallet that answered an action without the
 // transaction a payee needs.
@@ -112,7 +135,7 @@ func (e *External) CreateAction(ctx context.Context, args wallet.CreateActionArg
 	res, err := e.Interface.CreateAction(ctx, wallet.CreateActionArgs{
 		Description: desc,
 		Outputs:     []wallet.CreateActionOutput{{LockingScript: o.LockingScript, Satoshis: o.Satoshis, OutputDescription: outputDescription(o.OutputDescription)}},
-		Labels:      args.Labels,
+		Labels:      append(slices.Clone(args.Labels), Label),
 		Options:     &wallet.CreateActionOptions{SignAndProcess: &no, RandomizeOutputs: &no},
 	}, e.Originator)
 	if err != nil {
@@ -148,8 +171,53 @@ func (e *External) CreateAction(ctx context.Context, args wallet.CreateActionArg
 		_ = e.abort(ctx, ref)
 		return nil, fmt.Errorf("purse: the wallet's transaction does not pay output 0 as asked")
 	}
+	// What the wallet spent beyond its change: the payment and the fee.
+	// Every input's value is in the BEEF; the fee is what the inputs hold
+	// above every output. A wallet is trusted with its own change outputs
+	// (it alone can tell them), so any other output must at least look like
+	// change: P2PKH. The fee is bounded by MaxFee.
+	if err := e.bounded(tx); err != nil {
+		_ = e.abort(ctx, ref)
+		return nil, err
+	}
+	if e.Record != nil {
+		if err := e.Record(ref, txid.String(), true); err != nil {
+			_ = e.abort(ctx, ref)
+			return nil, fmt.Errorf("purse: recording payment %s: %w", txid, err)
+		}
+	}
 	e.made = append(e.made, external{txid: *txid, tx: tx, reference: ref})
 	return &wallet.CreateActionResult{Txid: *txid, Tx: signed.Tx}, nil
+}
+
+// bounded checks a wallet's payment spends no more than its payment output,
+// its change and at most MaxFee.
+func (e *External) bounded(tx *transaction.Transaction) error {
+	var in uint64
+	for i, txin := range tx.Inputs {
+		src := txin.SourceTxOutput()
+		if src == nil {
+			return fmt.Errorf("%w: input %d's value is not in the BEEF", ErrOverMaxFee, i)
+		}
+		in += src.Satoshis
+	}
+	out := tx.TotalOutputSatoshis()
+	if in < out {
+		return fmt.Errorf("%w: outputs above inputs", ErrOverMaxFee)
+	}
+	for i, o := range tx.Outputs[1:] {
+		if o.LockingScript == nil || !o.LockingScript.IsP2PKH() {
+			return fmt.Errorf("%w: output %d is not the payment and not change", ErrOverMaxFee, i+1)
+		}
+	}
+	maxFee := e.MaxFee
+	if maxFee == 0 {
+		maxFee = DefaultMaxFee
+	}
+	if fee := in - out; fee > maxFee {
+		return fmt.Errorf("%w: a fee of %d satoshis, at most %d allowed", ErrOverMaxFee, fee, maxFee)
+	}
+	return nil
 }
 
 // outputDescription is the description a wallet takes: 5 to 50 characters.
@@ -168,16 +236,35 @@ func (e *External) timeout() time.Duration {
 }
 
 // abort lets a payment go; an abort that fails leaves its coins reserved
-// in the wallet until the wallet's own cleanup, and is reported by the
+// in the wallet until it is aborted again (Abort), and is reported by the
 // caller that can say so.
 func (e *External) abort(ctx context.Context, ref []byte) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout())
 	defer cancel()
-	_, err := e.AbortAction(ctx, wallet.AbortActionArgs{Reference: ref}, e.Originator)
-	return err
+	if _, err := e.AbortAction(ctx, wallet.AbortActionArgs{Reference: ref}, e.Originator); err != nil {
+		return err
+	}
+	if e.Record != nil {
+		return e.Record(ref, "", false)
+	}
+	return nil
+}
+
+// Abort aborts the payment the wallet holds unsent under reference: the
+// recovery of one a crash left open (see Record).
+func (e *External) Abort(ctx context.Context, reference []byte) error {
+	return e.abort(ctx, reference)
 }
 
 // SettleContext has the wallet send the last payment and aborts the rest.
+//
+// It returns the kept payment, and an error that joins what failed:
+//   - an earlier payment that could not be aborted is dropped from this
+//     External (Record still holds it open, for Abort);
+//   - when the wallet does not send the kept payment, it stays this
+//     External's: SettleContext again retries the send, RefundContext
+//     aborts it. The payee holds it too and may broadcast it, in which case
+//     the wallet learns of it when it mines.
 func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction, error) {
 	if len(e.made) == 0 {
 		return nil, nil
@@ -189,17 +276,23 @@ func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction,
 			errs = append(errs, fmt.Errorf("purse: abort payment %s: %w", m.txid, err))
 		}
 	}
-	e.made = nil
+	e.made = []external{last}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout())
 	defer cancel()
 	no := false
 	if _, err := e.Interface.CreateAction(sctx, wallet.CreateActionArgs{
 		Description: "Send an accepted payment",
+		Labels:      []string{Label},
 		Options:     &wallet.CreateActionOptions{SendWith: []chainhash.Hash{last.txid}, AcceptDelayedBroadcast: &no},
 	}, e.Originator); err != nil {
-		// The payee holds the payment and broadcasts it; the wallet learns
-		// of it when it mines. Its change is not lost.
-		errs = append(errs, fmt.Errorf("purse: the wallet did not send payment %s (the payee broadcasts it): %w", last.txid, err))
+		errs = append(errs, fmt.Errorf("purse: the wallet did not send payment %s (kept: settle again to retry, refund to abort): %w", last.txid, err))
+		return last.tx, errors.Join(errs...)
+	}
+	e.made = nil
+	if e.Record != nil {
+		if err := e.Record(last.reference, last.txid.String(), false); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return last.tx, errors.Join(errs...)
 }
@@ -207,11 +300,14 @@ func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction,
 // RefundContext aborts every payment made.
 func (e *External) RefundContext(ctx context.Context) error {
 	var errs []error
+	var kept []external
 	for _, m := range e.made {
 		if err := e.abort(ctx, m.reference); err != nil {
 			errs = append(errs, fmt.Errorf("purse: abort payment %s: %w", m.txid, err))
+			kept = append(kept, m)
 		}
 	}
-	e.made = nil
+	// One the wallet would not abort stays, for a later refund.
+	e.made = kept
 	return errors.Join(errs...)
 }

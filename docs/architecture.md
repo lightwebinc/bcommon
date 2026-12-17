@@ -436,8 +436,11 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   `RefusedError`. `External` is the client leg over any BRC-100 wallet,
   held to the same rules: the wallet is asked for the payment unsigned,
   signs it unsent (`noSend`), and on settle sends the accepted one
-  (`sendWith`) and aborts the rest. `Wallet` is what an application holds
-  to use either.
+  (`sendWith`) and aborts the rest; a send that fails keeps the payment
+  for a retry. It bounds what the wallet spends (only P2PKH change beside
+  the payment, a fee of at most `MaxFee`), and `Record` and `Abort` recover
+  a payment a crash left unsent. `Wallet` is what an application holds to
+  use either.
 - **`heldpay`** owns a BRC-105 client's side of a payment the server holds
   for confirmation: `Tap`, a transport that keeps the payment sent and sees
   a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105
