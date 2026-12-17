@@ -3,6 +3,8 @@ package carrier
 import (
 	"bytes"
 	"context"
+	"errors"
+	"math/big"
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -111,5 +113,51 @@ func TestFundingNamed(t *testing.T) {
 	spends("sweep 1", sw, 1, funding.Outputs[1])
 	if !bytes.Equal(*sw.Outputs[0].LockingScript, *lock) {
 		t.Fatal("the tombstone is not under the funding derivation")
+	}
+}
+
+// A funding output not locked to the wallet's funding key is refused
+// before anything is signed, and a funding derivation that is not valid is
+// refused as pushdrop.ErrDerivation.
+func TestFundingChecked(t *testing.T) {
+	ctx := context.Background()
+	w, _ := wallet.NewCompletedProtoWallet(goldentest.FixedKey())
+	rk, _ := ec.PrivateKeyFromBytes(append(make([]byte, 31), 7))
+	rec := pushdrop.Derivation{Protocol: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryApp, Protocol: "carrier named"}, KeyID: "1"}
+	fd := rec
+	fd.KeyID, fd.Counterparty = "fund", rk.PubKey()
+	named := Params{Derivation: rec, Funding: &fd, FundingTag: []byte("fund")}
+	plain := Params{Derivation: rec, FundingTag: []byte("fund")}
+	// A tree locked under the unnamed derivation, spent as if named, and
+	// the other way about.
+	for name, c := range map[string]struct{ lockP, spendP Params }{
+		"unnamed tree, named spend": {plain, named},
+		"named tree, unnamed spend": {named, plain},
+	} {
+		lock, err := FundingLock(ctx, w, "test", c.lockP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree := transaction.NewTransaction()
+		tree.AddOutput(&transaction.TransactionOutput{Satoshis: 5000, LockingScript: lock})
+		if _, err := Mint(ctx, w, "test", c.spendP, []byte("abc"), tree, 0); !errors.Is(err, ErrFundingKey) {
+			t.Errorf("%s: Mint %v", name, err)
+		}
+		if _, err := MintOnce(ctx, w, "test", c.spendP, []byte("a"), []byte("b"), []byte("c"), tree, 0); !errors.Is(err, ErrFundingKey) {
+			t.Errorf("%s: MintOnce %v", name, err)
+		}
+		if _, err := SweepAt(ctx, w, "test", c.spendP, tree, []uint32{0}, nil, 0, nil, lock, mint.Fees{SatPerByte: 1, Floor: 20}); !errors.Is(err, ErrFundingKey) {
+			t.Errorf("%s: SweepAt %v", name, err)
+		}
+	}
+	bad := fd
+	bad.Protocol.Protocol = "x"
+	offCurve := fd
+	offCurve.Counterparty = &ec.PublicKey{Curve: ec.S256(), X: big.NewInt(1), Y: big.NewInt(1)}
+	for name, f := range map[string]pushdrop.Derivation{"bad name": bad, "off the curve": offCurve} {
+		p := Params{Derivation: rec, Funding: &f, FundingTag: []byte("fund")}
+		if _, err := FundingLock(ctx, w, "test", p); !errors.Is(err, pushdrop.ErrDerivation) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

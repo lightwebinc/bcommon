@@ -70,6 +70,9 @@ func MintOnce(ctx context.Context, w wallet.Interface, originator string, p Para
 	if n <= 1 {
 		return nil, errors.New("carrier: MintOnce needs a payload of two bytes or more (use Mint)")
 	}
+	if err := p.checkFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
+		return nil, err
+	}
 	d := p.Derivation
 	args := wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: d.Party()}
 	fd := p.FundingDerivation()

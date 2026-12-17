@@ -110,6 +110,9 @@ func (d Derivation) Validate() error {
 	if strings.HasSuffix(name, " protocol") {
 		return fmt.Errorf("%w: protocol name %q ends in \" protocol\"", ErrDerivation, name)
 	}
+	if c := d.Counterparty; c != nil && (c.X == nil || c.Y == nil || !ec.S256().IsOnCurve(c.X, c.Y)) {
+		return fmt.Errorf("%w: the counterparty is not a point on the curve", ErrDerivation)
+	}
 	return nil
 }
 
