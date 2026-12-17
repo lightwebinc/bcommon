@@ -546,7 +546,7 @@ it refuses the fixed protocol and key id with a message that begins with the
 fixed prefix, because that key is `Derive`'s. A `Key` printed or encoded as
 JSON shows its label and public key and never its private half.
 
-## References: `principal`
+## References: `keyref`
 
 | `Resolver` field | Default | |
 |---|---|---|
