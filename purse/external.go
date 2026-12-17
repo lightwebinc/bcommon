@@ -1,0 +1,217 @@
+package purse
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/lightwebinc/bcommon/guard"
+)
+
+// Wallet is what an application hands the SDK's AuthFetch to pay for a
+// priced question (BRC-105), and settles or refunds once the host has
+// answered. A Purse (the embedded wallet) and an External (any BRC-100
+// wallet: BSV Desktop over jsonwallet, a service wallet over the wire) are
+// both one, so an application holds a Wallet and does not care which.
+type Wallet interface {
+	wallet.Interface
+	// SettleContext keeps the last payment the host accepted and lets every
+	// earlier one go. It returns the kept payment, or nil when none was
+	// made.
+	SettleContext(ctx context.Context) (*transaction.Transaction, error)
+	// RefundContext lets every payment go: the host accepted none.
+	RefundContext(ctx context.Context) error
+}
+
+var (
+	_ Wallet = (*Purse)(nil)
+	_ Wallet = (*External)(nil)
+)
+
+// SettleContext is Settle: the embedded wallet keeps its pool on disk and
+// reaches nothing to settle.
+func (p *Purse) SettleContext(context.Context) (*transaction.Transaction, error) {
+	return p.Settle(), nil
+}
+
+// RefundContext is Refund.
+func (p *Purse) RefundContext(context.Context) error {
+	p.Refund()
+	return nil
+}
+
+// External is the client leg of a BRC-105 payment over any BRC-100 wallet:
+// the wallet picks the coins, pays the fee, signs and keeps its change, and
+// External holds it to the same rules a Purse keeps.
+//
+//   - CreateAction pays exactly one P2PKH output of at most MaxPay, at
+//     index 0, and nothing else. It asks the wallet for the action unsigned
+//     (signAndProcess false), signs it without sending (noSend), and returns
+//     the payment as Atomic BEEF: the payee broadcasts it, as with a Purse.
+//   - SettleContext has the wallet send the last payment (sendWith), so it
+//     tracks the payment and its change, and aborts every earlier one, so
+//     the coins they reserved go back to it.
+//   - RefundContext aborts every payment made.
+//
+// Every other call (keys, signatures, InternalizeAction for a payment to
+// this identity) goes to the wallet as it is: a BRC-100 wallet checks and
+// takes a payment itself.
+type External struct {
+	wallet.Interface
+	// Originator is the name the calls are made under; the wallet keeps
+	// its permissions by it.
+	Originator string
+	// MaxPay is the most one CreateAction pays; zero pays nothing.
+	MaxPay uint64
+	// Timeout bounds a settle or a refund; zero is a minute.
+	Timeout time.Duration
+
+	made []external
+}
+
+// external is one payment the wallet made and has not sent.
+type external struct {
+	txid      chainhash.Hash
+	tx        *transaction.Transaction
+	reference []byte
+}
+
+// ErrNoTransaction is a wallet that answered an action without the
+// transaction a payee needs.
+var ErrNoTransaction = errors.New("purse: the wallet answered no transaction")
+
+// CreateAction asks the wallet for the payment, under the rules a Purse
+// keeps. See External.
+func (e *External) CreateAction(ctx context.Context, args wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
+	if len(args.Inputs) != 0 || len(args.Outputs) != 1 || len(args.InputBEEF) != 0 {
+		return nil, fmt.Errorf("%w: only one payment output, funded by this wallet", ErrRefusedAction)
+	}
+	o := args.Outputs[0]
+	switch {
+	case o.Satoshis == 0:
+		return nil, fmt.Errorf("%w: a payment of nothing", ErrRefusedAction)
+	case o.Satoshis > e.MaxPay:
+		return nil, fmt.Errorf("%w: %d satoshis asked, at most %d allowed", ErrOverMaxPay, o.Satoshis, e.MaxPay)
+	case len(o.LockingScript) == 0:
+		return nil, fmt.Errorf("%w: no locking script", ErrRefusedAction)
+	}
+	if dest := script.Script(o.LockingScript); !dest.IsP2PKH() {
+		return nil, fmt.Errorf("%w: the payment output is not P2PKH", ErrRefusedAction)
+	}
+	desc := args.Description
+	if len(desc) < 5 || len(desc) > 50 {
+		desc = "Payment for a priced question"
+	}
+	no, yes := false, true
+	res, err := e.Interface.CreateAction(ctx, wallet.CreateActionArgs{
+		Description: desc,
+		Outputs:     []wallet.CreateActionOutput{{LockingScript: o.LockingScript, Satoshis: o.Satoshis, OutputDescription: outputDescription(o.OutputDescription)}},
+		Labels:      args.Labels,
+		Options:     &wallet.CreateActionOptions{SignAndProcess: &no, RandomizeOutputs: &no},
+	}, e.Originator)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || res.SignableTransaction == nil || len(res.SignableTransaction.Reference) == 0 {
+		return nil, fmt.Errorf("%w: it was asked for the payment unsigned and answered no reference", ErrNoTransaction)
+	}
+	ref := res.SignableTransaction.Reference
+	signed, err := e.SignAction(ctx, wallet.SignActionArgs{
+		Reference: ref,
+		// The wallet's own inputs are its to sign; there are no others.
+		Spends:  map[uint32]wallet.SignActionSpend{},
+		Options: &wallet.SignActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no},
+	}, e.Originator)
+	if err != nil {
+		_ = e.abort(ctx, ref)
+		return nil, err
+	}
+	if signed == nil || len(signed.Tx) == 0 {
+		_ = e.abort(ctx, ref)
+		return nil, ErrNoTransaction
+	}
+	_, tx, txid, err := guard.ParseBEEF(signed.Tx, guard.DefaultBound)
+	if err != nil || tx == nil {
+		_ = e.abort(ctx, ref)
+		return nil, fmt.Errorf("purse: the wallet's payment is not a BEEF with its subject: %v", err)
+	}
+	// The wallet made what was asked: the payment at index 0, of the
+	// amount and to the script asked, and no other output but its change.
+	if len(tx.Outputs) == 0 || tx.Outputs[0].Satoshis != o.Satoshis || tx.Outputs[0].LockingScript == nil ||
+		string(*tx.Outputs[0].LockingScript) != string(o.LockingScript) {
+		_ = e.abort(ctx, ref)
+		return nil, fmt.Errorf("purse: the wallet's transaction does not pay output 0 as asked")
+	}
+	e.made = append(e.made, external{txid: *txid, tx: tx, reference: ref})
+	return &wallet.CreateActionResult{Txid: *txid, Tx: signed.Tx}, nil
+}
+
+// outputDescription is the description a wallet takes: 5 to 50 characters.
+func outputDescription(d string) string {
+	if len(d) < 5 || len(d) > 50 {
+		return "payment for a priced question"
+	}
+	return d
+}
+
+func (e *External) timeout() time.Duration {
+	if e.Timeout > 0 {
+		return e.Timeout
+	}
+	return time.Minute
+}
+
+// abort lets a payment go; an abort that fails leaves its coins reserved
+// in the wallet until the wallet's own cleanup, and is reported by the
+// caller that can say so.
+func (e *External) abort(ctx context.Context, ref []byte) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout())
+	defer cancel()
+	_, err := e.AbortAction(ctx, wallet.AbortActionArgs{Reference: ref}, e.Originator)
+	return err
+}
+
+// SettleContext has the wallet send the last payment and aborts the rest.
+func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction, error) {
+	if len(e.made) == 0 {
+		return nil, nil
+	}
+	last := e.made[len(e.made)-1]
+	var errs []error
+	for _, m := range e.made[:len(e.made)-1] {
+		if err := e.abort(ctx, m.reference); err != nil {
+			errs = append(errs, fmt.Errorf("purse: abort payment %s: %w", m.txid, err))
+		}
+	}
+	e.made = nil
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout())
+	defer cancel()
+	no := false
+	if _, err := e.Interface.CreateAction(sctx, wallet.CreateActionArgs{
+		Description: "Send an accepted payment",
+		Options:     &wallet.CreateActionOptions{SendWith: []chainhash.Hash{last.txid}, AcceptDelayedBroadcast: &no},
+	}, e.Originator); err != nil {
+		// The payee holds the payment and broadcasts it; the wallet learns
+		// of it when it mines. Its change is not lost.
+		errs = append(errs, fmt.Errorf("purse: the wallet did not send payment %s (the payee broadcasts it): %w", last.txid, err))
+	}
+	return last.tx, errors.Join(errs...)
+}
+
+// RefundContext aborts every payment made.
+func (e *External) RefundContext(ctx context.Context) error {
+	var errs []error
+	for _, m := range e.made {
+		if err := e.abort(ctx, m.reference); err != nil {
+			errs = append(errs, fmt.Errorf("purse: abort payment %s: %w", m.txid, err))
+		}
+	}
+	e.made = nil
+	return errors.Join(errs...)
+}

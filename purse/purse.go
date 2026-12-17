@@ -20,8 +20,9 @@
 // the wallet. After a question is answered the caller calls Settle when the
 // host accepted a payment and Refund when it did not.
 //
-// A remote BRC-100 wallet does both actions itself; an application that
-// uses one needs neither.
+// A remote BRC-100 wallet does both actions itself. External holds one to
+// the same rules (one payment output, at most MaxPay, unsent until the host
+// accepts it), and Wallet is what an application holds to use either.
 package purse
 
 import (

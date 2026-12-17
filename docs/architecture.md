@@ -433,7 +433,11 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   the identity derives for the remittance and the sender, and the
   transaction must verify against the headers, before it is broadcast and
   pooled with its derivation. A payment the network will never mine is a
-  `RefusedError`.
+  `RefusedError`. `External` is the client leg over any BRC-100 wallet,
+  held to the same rules: the wallet is asked for the payment unsigned,
+  signs it unsent (`noSend`), and on settle sends the accepted one
+  (`sendWith`) and aborts the rest. `Wallet` is what an application holds
+  to use either.
 - **`heldpay`** owns a BRC-105 client's side of a payment the server holds
   for confirmation: `Tap`, a transport that keeps the payment sent and sees
   a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105
