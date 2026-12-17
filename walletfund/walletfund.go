@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/headers"
 	"github.com/lightwebinc/bcommon/nodeapi"
 	"github.com/lightwebinc/bcommon/purse"
 )
@@ -141,7 +143,56 @@ type Chain interface {
 // when chain can say what spent an output (nodeapi.SpendSource, as every
 // chain view does); without one, the pool must refuse an outpoint it holds
 // or held, as bwallet.Pool.Add does for one it holds.
-func Import(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain) (*bwallet.Import, error) {
+//
+// The read by txid follows the block closely, and a chain view indexes a
+// block some time after it is mined: an answer that only says the view is
+// behind (see Behind) is asked again, as Options says. Import is
+// ImportWith and the zero Options.
+func Import(ctx context.Context, p *Payment, fund *script.Script, hc chaintracker.ChainTracker, await Awaiter, chain Chain) (*bwallet.Import, error) {
+	return ImportWith(ctx, p, fund, hc, await, chain, Options{})
+}
+
+// Options is how long ImportWith goes on asking a chain view that is
+// behind the block that mined the payment.
+type Options struct {
+	// Settle bounds the asking, from the first answer that the view is
+	// behind. Zero is DefaultSettle; negative asks once.
+	Settle time.Duration
+	// Step is the first wait between two askings; each wait after it is
+	// twice the last, up to MaxStep. Zero is DefaultStep.
+	Step time.Duration
+	// Notify, when set, is told before each wait: how long it is, and
+	// what the view answered.
+	Notify func(wait time.Duration, err error)
+}
+
+// DefaultSettle, DefaultStep and MaxStep are Options' zero values: a chain
+// view is asked again for five minutes, after 5 s, 10 s, 20 s and then
+// every 30 s.
+const (
+	DefaultSettle = 5 * time.Minute
+	DefaultStep   = 5 * time.Second
+	MaxStep       = 30 * time.Second
+)
+
+// Behind reports an import's error that only says the chain view, or the
+// headers, have not caught up with a block that is mined: the view does
+// not know the transaction (nodeapi.ErrTxNotFound, a 404), has no proof
+// for it yet (bwallet.ErrUnmined, nodeapi.ErrNotMined), cannot say whether
+// its output is spent (nodeapi.ErrSpendUnknown: WhatsOnChain's "does not
+// know the output" for one it has not indexed), or the headers do not hold
+// the block's height yet (headers.ErrUnknownHeight). The same asking later
+// can succeed; every other error stands.
+func Behind(err error) bool {
+	return nodeapi.IsNotFound(err) ||
+		errors.Is(err, bwallet.ErrUnmined) ||
+		errors.Is(err, nodeapi.ErrNotMined) ||
+		errors.Is(err, nodeapi.ErrSpendUnknown) ||
+		errors.Is(err, headers.ErrUnknownHeight)
+}
+
+// ImportWith is Import with its Options.
+func ImportWith(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain, opts Options) (*bwallet.Import, error) {
 	pending := func(err error) error { return &PendingError{Txid: p.Txid, Err: err} }
 	if len(p.BEEF) == 0 {
 		return nil, pending(errors.New("the wallet handed over no transaction"))
@@ -149,7 +200,7 @@ func Import(ctx context.Context, p *Payment, fund *script.Script, headers chaint
 	im, err := bwallet.ImportBEEF(ctx, p.BEEF, fund, headers, bwallet.ImportOptions{})
 	switch {
 	case errors.Is(err, bwallet.ErrUnprovenParent):
-		return afterMined(ctx, p, fund, headers, await, chain)
+		return afterMined(ctx, p, fund, headers, await, chain, opts)
 	case errors.Is(err, bwallet.ErrPaysNothing):
 		return nil, fmt.Errorf("%w: payment %s", err, p.Txid)
 	case err != nil:
@@ -194,7 +245,7 @@ func unspent(ctx context.Context, im *bwallet.Import, chain Chain) (*bwallet.Imp
 
 // afterMined waits for a payment whose BEEF the import cannot check yet to
 // mine, and reads it from the chain by txid, as an import by txid does.
-func afterMined(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain) (*bwallet.Import, error) {
+func afterMined(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain, opts Options) (*bwallet.Import, error) {
 	pending := func(err error) error { return &PendingError{Txid: p.Txid, Err: err} }
 	if chain == nil {
 		return nil, pending(errors.New("it spends change of the wallet's own not yet mined, and there is no chain view to read it from once it mines"))
@@ -206,11 +257,44 @@ func afterMined(ctx context.Context, p *Payment, fund *script.Script, headers ch
 	if _, _, err := await.Await(ctx, "wallet payment", tx); err != nil {
 		return nil, pending(err)
 	}
-	im, err := bwallet.ImportTxid(ctx, p.Txid, fund, chain, headers)
-	if err != nil {
-		return nil, pending(err)
+	settle, step := opts.Settle, opts.Step
+	if settle == 0 {
+		settle = DefaultSettle
 	}
-	return im, nil
+	if step <= 0 {
+		step = DefaultStep
+	}
+	var end time.Time
+	for {
+		im, err := bwallet.ImportTxid(ctx, p.Txid, fund, chain, headers)
+		if err == nil {
+			return im, nil
+		}
+		if !Behind(err) || settle < 0 {
+			return nil, pending(err)
+		}
+		// The block is mined (Await said so), so the payment is safe at
+		// the script it paid: this only waits for the view to show it.
+		if end.IsZero() {
+			end = time.Now().Add(settle)
+		}
+		left := time.Until(end)
+		if left <= 0 {
+			return nil, pending(fmt.Errorf("the chain view was still behind after %s: %w", settle, err))
+		}
+		wait := min(step, left)
+		if opts.Notify != nil {
+			opts.Notify(wait, err)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, pending(fmt.Errorf("%w (the chain view last answered: %v)", ctx.Err(), err))
+		case <-t.C:
+		}
+		step = min(2*step, MaxStep)
+	}
 }
 
 // Identity is the identity key of w, in hex: the key a payment back to the
