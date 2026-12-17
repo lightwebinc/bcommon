@@ -195,44 +195,54 @@ underscore and the suffix taking 19 characters, `<name>` has at most 31.
 
 ### borg
 
-Organizations and groups replicated by overlay hosts: a membership roll and
-groups as chains of mined tokens, membership grants (BRC-52 certificates) and
-epoch-key wraps on unmined carriers.
+People and organizations replicated by overlay hosts: an organization is one
+chain of mined tokens that commits to its membership grants (BRC-52
+certificates), policy records, group records and sealed index pages, each on
+an unmined carrier issued by the root key or by a signer the root names.
+Version 2 of the contract (borg `docs/spec.md`); version 1 records are not
+admitted by any host.
 **Provisional** until its first publish (not yet committed on chain;
 assigned here).
 
 | Kind | Value | Use |
 |---|---|---|
 | Protocol | `[1, "borg organisation"]` | Every borg derivation (`[1, "borg"]` is under five characters and cannot derive) |
-| Key id | `org` | An organization token's lock and field signature |
-| Key id | `group` | A group token's lock and field signature |
-| Key id | `record` | A wrap carrier's record output and field signature, and the outputs of funding trees that fund wraps |
-| Key id | `grant` | A grant carrier's record output and field signature, and the outputs of funding trees that fund grants |
-| Key id | `policy` | A policy carrier's record output and field signature, and the outputs of funding trees that fund policy records |
-| Key id | `chain` | The outputs of funding trees that pay for a chain's first token; never a carrier's |
-| Key id | `fund` | The embedded wallet's funding key |
-| Key id | `signer` | The organization's signer key: a member key every instance of the organization's tooling derives from the organization's identity key, to which an epoch key is wrapped like any member's, so that a second device catches up on a key the first one sampled. No host or reader rule reads it |
-| Tag | `bo` `0x01` | Organization token, first field |
+| Key id | `org` | A token output's lock (the root's key, and each signer's key in the multisignature branch) and the token's field signature |
+| Key id | `anchor` | The anchor output of a root token: only the root key spends it |
+| Key id | `recover` | The recovery anchor output of a root token, and a recovery token's field signature: only the recovery key spends it |
+| Key id | `carrier` | Every carrier's record output and field signature, and the outputs of the one kind of funding tree that funds carriers, under the carrier's issuer |
+| Key id | `chain` | The outputs of funding trees that pay for a chain's first token; never a carrier's. The outpoint a chain's first token spends is the organization's origin |
+| Key id | `custody` | The custody key: a member key derived from the root key, to which every epoch key is wrapped like any member's, so that the root's wallet opens an epoch whoever began it. No host or reader rule reads it |
+| Key id | `fund` | The embedded wallet's funding key (tooling; no record or rule reads it) |
+| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self. Registered now; frozen with the principal work, not with version 2 |
+| Tag | `bo` `0x01` | Token output, first field |
 | Tag | `bo` `0x02` | Funding-tree output |
-| Tag | `bo` `0x03` | Group token, first field |
-| Record magic | `boo` `0x01` | Organization record, version 1 |
-| Record magic | `bog` `0x01` | Group record, version 1 |
-| Record magic | `bom` `0x01` | Membership grant record, version 1 |
-| Record magic | `bop` `0x01` | Policy record, version 1: a role definition or a binding |
-| Record magic | `bow` `0x01` | Epoch-key wrap record, version 1 |
-| Topics | `tm_borg_<name>_<suffix>` | One topic per hall, shared by many organizations; `<suffix>` is 10 random lowercase letters chosen when the hall is created |
+| Tag | `bo` `0x04` | Anchor output |
+| Tag | `bo` `0x05` | Recovery anchor output |
+| Record magic | `boo` `0x02` | Organization record |
+| Record magic | `bom` `0x02` | Membership grant record |
+| Record magic | `bog` `0x02` | Group record |
+| Record magic | `bop` `0x02` | Policy record: a role definition, a binding, or a binding to another organization's members |
+| Record magic | `bow` `0x02` | Epoch-key wrap record |
+| Record magic | `boi` `0x02` | Sealed index page |
+| Organization name | `[hall, origin]` | The hall and the outpoint (txid then index, 36 bytes) the organization's first token spends. A key names no organization |
+| Topics | `tm_borg_<name>_<suffix>` | One topic per hall, shared by many organizations; `<suffix>` is 10 lowercase letters, random or derived by a principal's wallet |
 | Lookup service | `ls_borg` | Lookup service for every hall on a host |
 | Host route | `<base>/ls_borg/terms` | The host terms document for priced questions |
-| Baskets | `borg fund`, `borg grant funding`, `borg policy funding`, `borg record funding`, `borg chain funding`, `borg chain`, `borg kill tombstone` | Wallet baskets |
-| Certificate type | `poEEbYGwpJbTzKTeSRBJzV31s8PNknNycAbyjDV3ALc=` | A membership grant: base64 of SHA-256 of `"borg membership grant v1"` |
-| Permission service label | `borg` | Reserved for the administration of an organization (borg `docs/spec.md` section 5A.2): defining and retiring roles, binding and unbinding them, admitting and revoking grants, changing groups. This version defines no action under it, so a permission under `borg/` is well formed and grants nothing; a later version that lets a delegated signer make a change will name the `borg/` permission it must hold |
+| Baskets | `borg anchor`, `borg carrier funding`, `borg chain funding`, `borg fund`, `borg chain`, `borg kill tombstone` | Wallet baskets. `borg anchor` holds the current anchor apart from every other coin |
+| Certificate type | `KzJ/8GuFwAoQxydDzCOm9JCesu0IOOX5OB9fz8EAvkE=` | A membership grant: base64 of SHA-256 of `"borg membership grant v2"` |
+| Context labels | `borg/principal/<name>`, `borg/recovery/<name>`, `borg/member/<org hex>` | The context keys of a principal's root, its default recovery key, and a member key per organization |
+| Domain string | `borg index v2` | HKDF info prefix of an index page's sealing key |
+| Domain string | `borg group receiving v2` | HKDF info of a group epoch's receiving key: the epoch key is the input, `hall \|\| origin \|\| group \|\| epoch` the salt |
+| Permission service label | `borg` | The administration of an organization. A signer holds its `borg/` permissions in the organization record, beside its key, and nowhere else: `borg/admit/grant`, `borg/revoke/grant`, `borg/define/<role>`, `borg/bind/<role>`, `borg/group/<group as 32 hexadecimal digits>`, `borg/index/page`, `borg/drop/signer` (borg `docs/spec.md`). A `borg/` permission in a policy record grants nothing |
 
-The prefix `bo` is registered to borg. `0x67`, `0x6d`, `0x6f`, `0x70` and
-`0x77` are never assigned as tag type bytes under it, because `bo` `0x67`,
-`bo` `0x6d`, `bo` `0x6f`, `bo` `0x70` and `bo` `0x77` are the first three
-bytes of the record magics `bog`, `bom`, `boo`, `bop` and `bow`. `0x00` is
-not assigned. A record's version is the fourth byte of its magic and is never
-in a tag.
+The prefix `bo` is registered to borg. `0x67`, `0x69`, `0x6d`, `0x6f`, `0x70`
+and `0x77` are never assigned as tag type bytes under it, because `bo` `0x67`,
+`bo` `0x69`, `bo` `0x6d`, `bo` `0x6f`, `bo` `0x70` and `bo` `0x77` are the
+first three bytes of the record magics `bog`, `boi`, `bom`, `boo`, `bop` and
+`bow`. `0x00` is not assigned, and `0x03` (the group token of version 1) is
+never assigned again. A record's version is the fourth byte of its magic and
+is never in a tag.
 
 borg owns the `tm_borg_` topic namespace: no other application names a topic
 that starts with it. A hall's topic carries entropy under the rule above,
