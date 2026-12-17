@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -84,6 +85,9 @@ type External struct {
 	Record func(reference []byte, txid string, open bool) error
 
 	made []external
+	// unsent is a payment the host accepted that the wallet did not send:
+	// it must be settled again or refunded before another is made.
+	unsent bool
 }
 
 // external is one payment the wallet made and has not sent.
@@ -105,6 +109,10 @@ const Label = "purse payment"
 // or spends what cannot be accounted for.
 var ErrOverMaxFee = errors.New("purse: the wallet's payment spends more than the payment and the fee cap")
 
+// ErrUnsentPayment is a CreateAction while an accepted payment the wallet
+// did not send is still kept: SettleContext again, or RefundContext, first.
+var ErrUnsentPayment = errors.New("purse: an accepted payment the wallet did not send is kept; settle again or refund before paying again")
+
 // ErrNoTransaction is a wallet that answered an action without the
 // transaction a payee needs.
 var ErrNoTransaction = errors.New("purse: the wallet answered no transaction")
@@ -112,6 +120,9 @@ var ErrNoTransaction = errors.New("purse: the wallet answered no transaction")
 // CreateAction asks the wallet for the payment, under the rules a Purse
 // keeps. See External.
 func (e *External) CreateAction(ctx context.Context, args wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
+	if e.unsent {
+		return nil, ErrUnsentPayment
+	}
 	if len(args.Inputs) != 0 || len(args.Outputs) != 1 || len(args.InputBEEF) != 0 {
 		return nil, fmt.Errorf("%w: only one payment output, funded by this wallet", ErrRefusedAction)
 	}
@@ -241,13 +252,26 @@ func (e *External) timeout() time.Duration {
 func (e *External) abort(ctx context.Context, ref []byte) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout())
 	defer cancel()
-	if _, err := e.AbortAction(ctx, wallet.AbortActionArgs{Reference: ref}, e.Originator); err != nil {
+	if _, err := e.AbortAction(ctx, wallet.AbortActionArgs{Reference: ref}, e.Originator); err != nil && !gone(err) {
 		return err
 	}
 	if e.Record != nil {
 		return e.Record(ref, "", false)
 	}
 	return nil
+}
+
+// gone reports a wallet's answer that it holds no abortable action under a
+// reference: one already sent or aborted, or one it never had. Nothing is
+// held for it any more, so its record is closed.
+func gone(err error) bool {
+	s := strings.ToLower(err.Error())
+	for _, w := range []string{"not found", "not abortable", "cannot be aborted", "can not be aborted", "unknown reference", "no such action"} {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
 }
 
 // Abort aborts the payment the wallet holds unsent under reference: the
@@ -263,7 +287,8 @@ func (e *External) Abort(ctx context.Context, reference []byte) error {
 //     External (Record still holds it open, for Abort);
 //   - when the wallet does not send the kept payment, it stays this
 //     External's: SettleContext again retries the send, RefundContext
-//     aborts it. The payee holds it too and may broadcast it, in which case
+//     aborts it, and CreateAction refuses (ErrUnsentPayment) until one of
+//     them has. The payee holds it too and may broadcast it, in which case
 //     the wallet learns of it when it mines.
 func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction, error) {
 	if len(e.made) == 0 {
@@ -286,9 +311,10 @@ func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction,
 		Options:     &wallet.CreateActionOptions{SendWith: []chainhash.Hash{last.txid}, AcceptDelayedBroadcast: &no},
 	}, e.Originator); err != nil {
 		errs = append(errs, fmt.Errorf("purse: the wallet did not send payment %s (kept: settle again to retry, refund to abort): %w", last.txid, err))
+		e.unsent = true
 		return last.tx, errors.Join(errs...)
 	}
-	e.made = nil
+	e.made, e.unsent = nil, false
 	if e.Record != nil {
 		if err := e.Record(last.reference, last.txid.String(), false); err != nil {
 			errs = append(errs, err)
@@ -309,5 +335,6 @@ func (e *External) RefundContext(ctx context.Context) error {
 	}
 	// One the wallet would not abort stays, for a later refund.
 	e.made = kept
+	e.unsent = e.unsent && len(kept) > 0
 	return errors.Join(errs...)
 }

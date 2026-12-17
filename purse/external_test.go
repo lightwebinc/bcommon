@@ -111,7 +111,7 @@ func (w *toolbox) AbortAction(_ context.Context, args wallet.AbortActionArgs, _ 
 	w.calls = append(w.calls, "abort")
 	h := w.held[string(args.Reference)]
 	if h == nil {
-		return nil, errors.New("toolbox: nothing to abort")
+		return nil, errors.New("toolbox: action with reference not found")
 	}
 	h.payer.GiveBack()
 	delete(w.held, string(args.Reference))
@@ -245,6 +245,10 @@ func TestExternalKeepsAFailedSend(t *testing.T) {
 	if tx == nil || err == nil || len(open) != 1 || r.chain.Tx(tx.TxID().String()) != nil {
 		t.Fatalf("a failed send: %v %v, %d open", tx, err, len(open))
 	}
+	// Nothing more is paid while it is kept.
+	if _, err := e.CreateAction(ctx, wallet.CreateActionArgs{Outputs: []wallet.CreateActionOutput{{Satoshis: 7, LockingScript: lock}}}, ""); !errors.Is(err, ErrUnsentPayment) {
+		t.Fatalf("a payment while one is unsent: %v", err)
+	}
 	tx, err = e.SettleContext(ctx)
 	if tx == nil || err != nil || len(open) != 0 || r.chain.Tx(tx.TxID().String()) == nil {
 		t.Fatalf("the retry: %v %v, %d open", tx, err, len(open))
@@ -262,5 +266,11 @@ func TestExternalKeepsAFailedSend(t *testing.T) {
 	}
 	if len(open) != 0 || inner.Pool.Count() != coins {
 		t.Fatalf("recovery: %d open, %d coins (want %d)", len(open), inner.Pool.Count(), coins)
+	}
+	// A record whose action the wallet no longer holds (sent or aborted
+	// already) is closed, not left open.
+	open["stale"] = true
+	if err := restarted.Abort(ctx, []byte("stale")); err != nil || len(open) != 0 {
+		t.Fatalf("a stale record: %v, %d open", err, len(open))
 	}
 }
