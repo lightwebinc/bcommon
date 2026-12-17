@@ -35,6 +35,9 @@ type toolbox struct {
 	fees     *mint.Fees
 	extra    []byte
 	failSend int
+	// status, when set, is what a send answers for each transaction, with
+	// no error and nothing sent ("none": no result at all).
+	status wallet.ActionResultStatus
 }
 
 type held struct {
@@ -49,7 +52,15 @@ func (w *toolbox) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 			w.failSend--
 			return nil, errors.New("toolbox: the network is unreachable")
 		}
+		res := &wallet.CreateActionResult{}
 		for _, id := range args.Options.SendWith {
+			if w.status != "" {
+				if w.status != "none" {
+					res.SendWithResults = append(res.SendWithResults, wallet.SendWithResult{Txid: id, Status: w.status})
+				}
+				continue
+			}
+			res.SendWithResults = append(res.SendWithResults, wallet.SendWithResult{Txid: id, Status: wallet.ActionResultStatusUnproven})
 			for ref, h := range w.held {
 				if *h.tx.TxID() == id {
 					if err := w.settler.Submit(ctx, h.tx); err != nil {
@@ -60,7 +71,7 @@ func (w *toolbox) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 				}
 			}
 		}
-		return &wallet.CreateActionResult{}, nil
+		return res, nil
 	}
 	w.calls = append(w.calls, "create")
 	if args.Options == nil || args.Options.SignAndProcess == nil || *args.Options.SignAndProcess || args.Options.RandomizeOutputs == nil || *args.Options.RandomizeOutputs {
@@ -272,5 +283,66 @@ func TestExternalKeepsAFailedSend(t *testing.T) {
 	open["stale"] = true
 	if err := restarted.Abort(ctx, []byte("stale")); err != nil || len(open) != 0 {
 		t.Fatalf("a stale record: %v, %d open", err, len(open))
+	}
+}
+
+// A wallet-toolbox wallet answers a send it could not make with a status
+// and no error: only "unproven" and "sending" say the payment is the
+// wallet's to finish; "failed", no result, or another status keep it.
+func TestExternalReadsTheSendStatus(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	inner := r.purse(t, 0)
+	lock := p2pkhTo(t, r.purse(t, 0))
+	for _, c := range []struct {
+		status wallet.ActionResultStatus
+		want   error
+	}{
+		{wallet.ActionResultStatusFailed, ErrSendFailed},
+		{"none", ErrNoSendResult},
+		{"nonfinal", ErrNoSendResult},
+		{wallet.ActionResultStatusSending, nil},
+		{wallet.ActionResultStatusUnproven, nil},
+	} {
+		w := &toolbox{p: inner, settler: inner.Settler, held: map[string]*held{}, status: c.status}
+		open := 0
+		e := &External{Interface: w, MaxPay: 100, Record: func(_ []byte, _ string, o bool) error {
+			if o {
+				open++
+			} else {
+				open--
+			}
+			return nil
+		}}
+		if _, err := e.CreateAction(ctx, wallet.CreateActionArgs{Outputs: []wallet.CreateActionOutput{{Satoshis: 7, LockingScript: lock}}}, ""); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := e.SettleContext(ctx)
+		if tx == nil || !errors.Is(err, c.want) || (c.want == nil && err != nil) {
+			t.Fatalf("status %q: %v %v", c.status, tx, err)
+		}
+		_, again := e.CreateAction(ctx, wallet.CreateActionArgs{Outputs: []wallet.CreateActionOutput{{Satoshis: 7, LockingScript: lock}}}, "")
+		if c.want != nil {
+			// Kept: its record stays open, nothing more is paid, and a
+			// refund aborts it.
+			if open != 1 || !errors.Is(again, ErrUnsentPayment) {
+				t.Fatalf("status %q: %d open, a payment while kept: %v", c.status, open, again)
+			}
+			if err := e.RefundContext(ctx); err != nil || open != 0 {
+				t.Fatalf("status %q: refund %v, %d open", c.status, err, open)
+			}
+			continue
+		}
+		if open != 1 || again != nil {
+			t.Fatalf("status %q: %d open after a new payment (%v)", c.status, open, again)
+		}
+		if err := e.RefundContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The stand-in sent nothing for the first: let its coin go.
+		for ref, h := range w.held {
+			h.payer.GiveBack()
+			delete(w.held, ref)
+		}
 	}
 }

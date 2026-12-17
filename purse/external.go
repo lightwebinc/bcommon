@@ -280,12 +280,65 @@ func (e *External) Abort(ctx context.Context, reference []byte) error {
 	return e.abort(ctx, reference)
 }
 
+// ErrSendFailed is a wallet that answered a send with the status "failed"
+// for the payment: it does not know the transaction, holds it in a state
+// it cannot send from, or the network refused it (a double spend, an
+// invalid transaction). A wallet-toolbox wallet says so in its result and
+// returns no error.
+var ErrSendFailed = errors.New("purse: the wallet answered that the send failed")
+
+// ErrNoSendResult is a wallet that answered a send without a result for
+// the payment, or with a status that is not one of BRC-100's: nothing says
+// it was sent.
+var ErrNoSendResult = errors.New("purse: the wallet answered no result for the payment")
+
+// Send has a wallet send a payment it holds unsent (a createAction that
+// carries only sendWith) and judges the answer by the wallet's status for
+// that transaction, not by the absence of an error: a wallet-toolbox
+// wallet answers a send it could not make with status "failed" and no
+// error.
+//
+//   - "unproven": broadcast now, or sent before; "sending": queued, the
+//     wallet goes on sending it. Both are the wallet's to finish: nil.
+//   - "failed": ErrSendFailed.
+//   - no result for txid, or another status: ErrNoSendResult.
+//
+// The status is returned with either.
+func Send(ctx context.Context, w wallet.Interface, originator string, txid chainhash.Hash) (wallet.ActionResultStatus, error) {
+	no := false
+	res, err := w.CreateAction(ctx, wallet.CreateActionArgs{
+		Description: "Send an accepted payment",
+		Labels:      []string{Label},
+		Options:     &wallet.CreateActionOptions{SendWith: []chainhash.Hash{txid}, AcceptDelayedBroadcast: &no},
+	}, originator)
+	if err != nil {
+		return "", err
+	}
+	if res != nil {
+		for _, r := range res.SendWithResults {
+			if r.Txid != txid {
+				continue
+			}
+			switch r.Status {
+			case wallet.ActionResultStatusUnproven, wallet.ActionResultStatusSending:
+				return r.Status, nil
+			case wallet.ActionResultStatusFailed:
+				return r.Status, fmt.Errorf("%w (payment %s)", ErrSendFailed, txid)
+			default:
+				return r.Status, fmt.Errorf("%w (payment %s, status %q)", ErrNoSendResult, txid, r.Status)
+			}
+		}
+	}
+	return "", fmt.Errorf("%w (payment %s)", ErrNoSendResult, txid)
+}
+
 // SettleContext has the wallet send the last payment and aborts the rest.
 //
 // It returns the kept payment, and an error that joins what failed:
 //   - an earlier payment that could not be aborted is dropped from this
 //     External (Record still holds it open, for Abort);
-//   - when the wallet does not send the kept payment, it stays this
+//   - when the wallet does not send the kept payment (an error, or a
+//     result that does not say sent: see Send), it stays this
 //     External's: SettleContext again retries the send, RefundContext
 //     aborts it, and CreateAction refuses (ErrUnsentPayment) until one of
 //     them has. The payee holds it too and may broadcast it, in which case
@@ -304,12 +357,7 @@ func (e *External) SettleContext(ctx context.Context) (*transaction.Transaction,
 	e.made = []external{last}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout())
 	defer cancel()
-	no := false
-	if _, err := e.Interface.CreateAction(sctx, wallet.CreateActionArgs{
-		Description: "Send an accepted payment",
-		Labels:      []string{Label},
-		Options:     &wallet.CreateActionOptions{SendWith: []chainhash.Hash{last.txid}, AcceptDelayedBroadcast: &no},
-	}, e.Originator); err != nil {
+	if _, err := Send(sctx, e.Interface, e.Originator, last.txid); err != nil {
 		errs = append(errs, fmt.Errorf("purse: the wallet did not send payment %s (kept: settle again to retry, refund to abort): %w", last.txid, err))
 		e.unsent = true
 		return last.tx, errors.Join(errs...)
