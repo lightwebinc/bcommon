@@ -39,6 +39,8 @@ var vectors = []struct{ label, public string }{
 	{"bweb/site/shop", "03fcdf10ab037cf57c6efcff7e72c1bac55caa9e5b0cc4e87f345df03141da0778"},
 	{"borg/member/87610e722b958af4eaf2c697a4b2088ec51c6a52e9b626852410ea1492e8b255", "02658b22e3f4f0aef886b7fa2ca3488b2cdd8990e49fcff257451c0aa5554e5d94"},
 	{"bfinger/face/example.com/alice", "03fd9acf823053c570cce2e6f088f8d9f3b4664507da1bd94890376ef21cc7ef93"},
+	{"borg/principal/default", "0288d2c1bd4b89fcdabe264f759d7796e8f9a1b978567df2bb635fa1320bb89ca0"},
+	{"borg/recovery/default", "02124580690c4c1206493eb4b548284310d374ccd781511d3029d03a1755205620"},
 }
 
 func TestVectors(t *testing.T) {

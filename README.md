@@ -70,6 +70,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `authz` | The record of one authorization decision: a signed receipt naming the subject, the organization token it rested on and the grants and policy records it was decided against, under the library's own `[1, "authz decision"]` protocol; evidence, never authority |
 | `resolve` | BRC-169 handle resolution and BRC-180 overlay discovery, under a strict HTTPS client policy, and the BRC-52 handle certificate checked against the domain's certifier key and a revocation source |
 | `knownkeys` | The grammar and store of a pinned-key file: pin, rotate, retire, forget |
+| `principal` | A wallet's organization of one in borg: the root key and hall derived from the wallet, a device key, an organization found or minted in the background without making the application wait, and the local queue of units for the sealed index, committed on a 36-block grid; [docs/principal.md](docs/principal.md) |
 | `keyref` | What a person typed where a key is wanted: a key, a name (`handle@domain`) or an alias from the person's own file, resolved at the client in the order that tells a domain the least |
 | `verify` | The refusal vocabulary, SPV verdicts on one transaction, and the carrier check a reader runs |
 | `homelock` | The lock an application takes on its home (identity, coin, spend state): a flock that excludes other processes on the host, and a lease file that refuses another host on a shared file tree until it is told to take the home |

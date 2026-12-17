@@ -86,6 +86,7 @@ beside the standard library and, where noted, go-sdk.
 | 4 | `bwallet` | `funding`, `guard`, `nodeapi`, `pushdrop` | yes |
 | 5 | `race` | `bwallet`, `mint` | yes |
 | 5 | `contextkey` | `bwallet` | yes |
+| 6 | `principal` | `contextkey` | yes |
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
@@ -121,6 +122,7 @@ Every edge inside the module:
   knownkeys ─▶ guard
   keyref ─▶ guard, knownkeys, resolve
   contextkey ▶ bwallet
+  principal ─▶ contextkey
   jsonwallet ▶ wirewallet
   publish  ──▶ nodeapi
   unicast  ──▶ publish

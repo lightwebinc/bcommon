@@ -215,7 +215,7 @@ assigned here).
 | Key id | `custody` | The custody key: a member key derived from the root key, to which every epoch key is wrapped like any member's, so that the root's wallet opens an epoch whoever began it. No host or reader rule reads it |
 | Key id | `fund` | The embedded wallet's funding key (tooling; no record or rule reads it) |
 | Protocol | `[1, "borg verdict receipt"]`, key id `receipt` | The signature on a version 2 verdict receipt (borg `docs/spec.md` section 17.1): the deciding service's wallet signs SHA-256 of the receipt record. Security level 1, counterparty anyone, so a checker derives the key from the receipt's `by` alone. Not version 1's `[1, "authz decision"]` |
-| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self. Registered now; frozen with the principal work, not with version 2 |
+| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self, data `borg principal hall v2` and a line feed (bcommon `principal`, [principal.md](principal.md)). Frozen with B5 |
 | Tag | `bo` `0x01` | Token output, first field |
 | Tag | `bo` `0x02` | Funding-tree output |
 | Tag | `bo` `0x04` | Anchor output |

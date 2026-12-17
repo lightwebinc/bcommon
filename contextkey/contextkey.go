@@ -212,3 +212,29 @@ func from(ctx context.Context, w Wallet, originator string, protocol wallet.Prot
 	}
 	return &Key{Wallet: &bwallet.Embedded{ProtoWallet: pw, Originator: originator}, Public: pub, Private: key}, nil
 }
+
+// The labels of borg's organization of one (borg docs/spec.md, bcommon
+// docs/registry.md). <name> is one label segment; DefaultName is the name a
+// principal takes when the application names none. Frozen.
+const (
+	BorgPrincipalKind = "principal"
+	BorgRecoveryKind  = "recovery"
+	BorgMemberKind    = "member"
+)
+
+// BorgPrincipal is the label of a principal's root key:
+// "borg/principal/<name>".
+func BorgPrincipal(name string) (string, error) { return Label("borg", BorgPrincipalKind, name) }
+
+// BorgRecovery is the label of a principal's default recovery key:
+// "borg/recovery/<name>".
+func BorgRecovery(name string) (string, error) { return Label("borg", BorgRecoveryKind, name) }
+
+// BorgMember is the label of a member key for the organization whose root
+// key is org: "borg/member/<org, compressed, hex>".
+func BorgMember(org *ec.PublicKey) (string, error) {
+	if org == nil {
+		return "", fmt.Errorf("%w: no organization key", ErrLabel)
+	}
+	return Label("borg", BorgMemberKind, fmt.Sprintf("%x", org.Compressed()))
+}
