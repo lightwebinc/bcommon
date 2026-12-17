@@ -224,8 +224,12 @@ func TestPayFailureNamesTheTxid(t *testing.T) {
 	lock := script.Script([]byte{0x51})
 	id := strings.Repeat("Ab", 32)
 	var pe *PendingError
-	if _, err := Pay(ctx, failing{why: "broadcast of " + id + " failed: 503"}, "t", &lock, 5, "x"); !errors.As(err, &pe) || pe.Txid != strings.ToLower(id) {
-		t.Fatalf("a failure naming the payment: %v", err)
+	if _, err := Pay(ctx, failing{why: "WERR_REVIEW_ACTIONS: action " + id + " was not sent: 503"}, "t", &lock, 5, "x"); !errors.As(err, &pe) || pe.Txid != strings.ToLower(id) {
+		t.Fatalf("a review error naming the payment: %v", err)
+	}
+	// Any other error naming a txid names an input, not the payment.
+	if _, err := Pay(ctx, failing{why: "insufficient funds: input " + id + ".0 is spent"}, "t", &lock, 5, "x"); err == nil || errors.As(err, &pe) || !strings.Contains(err.Error(), "import it by its txid") {
+		t.Fatalf("an error naming an input: %v", err)
 	}
 	if _, err := Pay(ctx, failing{why: "the user refused"}, "t", &lock, 5, "x"); err == nil || errors.As(err, &pe) {
 		t.Fatalf("a refusal is no pending payment: %v", err)

@@ -66,12 +66,14 @@ func description(d, or string) string {
 }
 
 // Pay has w pay sats to lock in one output at index 0, and broadcast it.
-// The wallet asks its user first. A wallet that made the payment and then
-// failed (its broadcast, say) and named the txid in its error answers a
-// *PendingError with that txid: the payment may still mine. Any other error
-// means the wallet answered no payment; it may still pay after a timeout
-// while it waits on its user, so the application says that the payment, if
-// made, is imported by its txid.
+// The wallet asks its user first. A wallet-toolbox wallet that made the
+// payment and could not finish sending it answers a review error
+// (WERR_REVIEW_ACTIONS) naming the payment: that is a *PendingError with
+// its txid, as the payment may still mine. Any other error is no payment
+// as far as Pay can tell; a txid it happens to name may be an input or a
+// conflicting transaction, so none is taken from it. The wallet may also
+// still pay after a timeout while it waits on its user: the error says the
+// payment, if made, is imported by its txid.
 func Pay(ctx context.Context, w wallet.Interface, originator string, lock *script.Script, sats uint64, desc string) (*Payment, error) {
 	if lock == nil || sats == 0 {
 		return nil, errors.New("walletfund: a payment needs a script and an amount")
@@ -83,10 +85,10 @@ func Pay(ctx context.Context, w wallet.Interface, originator string, lock *scrip
 		Options:     &wallet.CreateActionOptions{RandomizeOutputs: &no, AcceptDelayedBroadcast: &no},
 	}, originator)
 	if err != nil {
-		if txid := txidIn(err); txid != "" {
+		if txid := reviewedTxid(err); txid != "" {
 			return nil, &PendingError{Txid: txid, Err: err}
 		}
-		return nil, fmt.Errorf("walletfund: the wallet did not answer with a payment: %w", err)
+		return nil, fmt.Errorf("walletfund: the wallet did not answer with a payment (if it made one, import it by its txid once mined): %w", err)
 	}
 	if res == nil {
 		return nil, errors.New("walletfund: the wallet answered nothing")
@@ -97,9 +99,16 @@ func Pay(ctx context.Context, w wallet.Interface, originator string, lock *scrip
 // txidRE is a transaction id as a wallet writes one in an error.
 var txidRE = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
 
-// txidIn is the one txid an error names, or "" when it names none or more
-// than one.
-func txidIn(err error) string {
+// reviewMarker is wallet-toolbox's error for an action it made and could
+// not finish sending: the action's txid is in it.
+const reviewMarker = "WERR_REVIEW_ACTIONS"
+
+// reviewedTxid is the one txid a wallet-toolbox review error names, or ""
+// for any other error, or one that names none or more than one.
+func reviewedTxid(err error) string {
+	if !strings.Contains(err.Error(), reviewMarker) {
+		return ""
+	}
 	m := txidRE.FindAllString(err.Error(), -1)
 	if len(m) != 1 {
 		return ""
