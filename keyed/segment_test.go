@@ -291,3 +291,16 @@ func TestSegmentAt(t *testing.T) {
 		t.Fatalf("flipped empty segment: %v", err)
 	}
 }
+
+func TestAppendSegmentAt(t *testing.T) {
+	k, _ := keyed.SampleKey(nil)
+	salt := [keyed.SaltLen]byte{9}
+	want, _ := keyed.SealSegmentAt(k, salt, 3, []byte("body"))
+	got, err := keyed.AppendSegmentAt([]byte("head"), k, salt, 3, []byte("body"))
+	if err != nil || string(got[:4]) != "head" || !bytes.Equal(got[4:], want) {
+		t.Fatalf("%x %v", got, err)
+	}
+	if out, err := keyed.AppendSegmentAt([]byte("head"), k, salt, 0, make([]byte, keyed.MaxSegmentAt+1)); !errors.Is(err, keyed.ErrSegment) || string(out) != "head" {
+		t.Fatalf("over the bound: %q %v", out, err)
+	}
+}

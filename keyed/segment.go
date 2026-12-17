@@ -135,15 +135,23 @@ func OpenSegment(k [32]byte, salt [SaltLen]byte, ciphertext []byte) ([]byte, err
 //
 // SealSegment is SealSegmentAt at index 0 with its tighter bounds.
 func SealSegmentAt(k [32]byte, salt [SaltLen]byte, i uint64, plaintext []byte) ([]byte, error) {
+	return AppendSegmentAt(make([]byte, 0, len(plaintext)+TagLen), k, salt, i, plaintext)
+}
+
+// AppendSegmentAt is SealSegmentAt appending the segment to dst, so a
+// caller that builds a record around it (a header, then the ciphertext)
+// writes the ciphertext once, in place. dst and plaintext must not
+// overlap. On an error dst is returned unchanged.
+func AppendSegmentAt(dst []byte, k [32]byte, salt [SaltLen]byte, i uint64, plaintext []byte) ([]byte, error) {
 	if len(plaintext) > MaxSegmentAt {
-		return nil, fmt.Errorf("%w: plaintext of %d bytes", ErrSegment, len(plaintext))
+		return dst, fmt.Errorf("%w: plaintext of %d bytes", ErrSegment, len(plaintext))
 	}
 	g, err := segmentAEAD(k)
 	if err != nil {
-		return nil, err
+		return dst, err
 	}
 	iv := SegmentIV(salt, i)
-	return g.Seal(make([]byte, 0, len(plaintext)+TagLen), iv[:], plaintext, nil), nil
+	return g.Seal(dst, iv[:], plaintext, nil), nil
 }
 
 // OpenSegmentAt reverses SealSegmentAt. A ciphertext shorter than TagLen or
