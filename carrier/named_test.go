@@ -95,7 +95,7 @@ func TestFundingNamed(t *testing.T) {
 	}
 	spends("carrier", tx, 0, funding.Outputs[1])
 
-	c, err := Decode(tx, func(b []byte) (bool, error) { return true, nil })
+	c, err := Decode(tx, func([]byte) (bool, error) { return true, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
