@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -52,7 +53,7 @@ func (r *rig) home(t *testing.T, funded bool) *bwallet.Embedded {
 	}
 	if funded {
 		r.chain.SetHold(false)
-		if _, _, err := bwallet.FundFromCoinbase(context.Background(), e.Signer(), e.Pool, r.rpc, r.asset, 102, 0); err != nil {
+		if _, _, err := bwallet.FundFromCoinbase(context.Background(), e.Signer(), e.Pool, r.rpc, r.asset, 110, 0); err != nil {
 			t.Fatal(err)
 		}
 		r.chain.SetHold(true)
@@ -187,6 +188,47 @@ func TestImportRefusals(t *testing.T) {
 	}
 	if _, err := Pay(ctx, w, "test", fund, 0, "x"); err == nil {
 		t.Fatal("a payment of nothing")
+	}
+	// A payment that pays another script names its txid.
+	if p, err = Pay(ctx, w, "test", other, 7_000, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Import(ctx, p, fund, r.chain, miner{c: r.chain}, r.asset); !errors.Is(err, bwallet.ErrPaysNothing) || !strings.Contains(err.Error(), p.Txid) {
+		t.Fatalf("pays nothing, no txid: %v", err)
+	}
+	// One imported, spent since, and handed over again is refused.
+	p, _ = Pay(ctx, w, "test", fund, 7_000, "x")
+	im, err := Import(ctx, p, fund, r.chain, miner{c: r.chain}, r.asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.chain.SpendElsewhere(im.Txid, im.Outputs[0].Vout, strings.Repeat("ee", 32))
+	if _, err := Import(ctx, p, fund, r.chain, miner{c: r.chain}, r.asset); !errors.Is(err, bwallet.ErrSpent) {
+		t.Fatalf("a spent payment again: %v", err)
+	}
+}
+
+// failing is a wallet whose createAction fails after it made the payment,
+// naming it, as a wallet whose broadcast failed does.
+type failing struct {
+	wallet.Interface
+	why string
+}
+
+func (f failing) CreateAction(context.Context, wallet.CreateActionArgs, string) (*wallet.CreateActionResult, error) {
+	return nil, errors.New(f.why)
+}
+
+func TestPayFailureNamesTheTxid(t *testing.T) {
+	ctx := context.Background()
+	lock := script.Script([]byte{0x51})
+	id := strings.Repeat("Ab", 32)
+	var pe *PendingError
+	if _, err := Pay(ctx, failing{why: "broadcast of " + id + " failed: 503"}, "t", &lock, 5, "x"); !errors.As(err, &pe) || pe.Txid != strings.ToLower(id) {
+		t.Fatalf("a failure naming the payment: %v", err)
+	}
+	if _, err := Pay(ctx, failing{why: "the user refused"}, "t", &lock, 5, "x"); err == nil || errors.As(err, &pe) {
+		t.Fatalf("a refusal is no pending payment: %v", err)
 	}
 }
 

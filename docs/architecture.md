@@ -449,7 +449,9 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   has mined, waiting for it, and reading it by txid when the wallet paid
   from change of its own not yet mined; `Remit` hands the wallet a BRC-29
   payment to its identity key (`internalizeAction`). A payment made but not
-  pooled is a `PendingError` naming its txid.
+  pooled is a `PendingError` naming its txid, also when the wallet's own
+  error names the payment it made; a payment imported before and spent
+  since is refused (`bwallet.ErrSpent`) when the chain view can say so.
 - **`heldpay`** owns a BRC-105 client's side of a payment the server holds
   for confirmation: `Tap`, a transport that keeps the payment sent and sees
   a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105

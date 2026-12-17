@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -64,9 +66,12 @@ func description(d, or string) string {
 }
 
 // Pay has w pay sats to lock in one output at index 0, and broadcast it.
-// The wallet asks its user first. An error means the wallet answered no
-// payment; it may still pay after a timeout while it waits on its user, so
-// the application says that the payment, if made, is imported by its txid.
+// The wallet asks its user first. A wallet that made the payment and then
+// failed (its broadcast, say) and named the txid in its error answers a
+// *PendingError with that txid: the payment may still mine. Any other error
+// means the wallet answered no payment; it may still pay after a timeout
+// while it waits on its user, so the application says that the payment, if
+// made, is imported by its txid.
 func Pay(ctx context.Context, w wallet.Interface, originator string, lock *script.Script, sats uint64, desc string) (*Payment, error) {
 	if lock == nil || sats == 0 {
 		return nil, errors.New("walletfund: a payment needs a script and an amount")
@@ -78,12 +83,28 @@ func Pay(ctx context.Context, w wallet.Interface, originator string, lock *scrip
 		Options:     &wallet.CreateActionOptions{RandomizeOutputs: &no, AcceptDelayedBroadcast: &no},
 	}, originator)
 	if err != nil {
+		if txid := txidIn(err); txid != "" {
+			return nil, &PendingError{Txid: txid, Err: err}
+		}
 		return nil, fmt.Errorf("walletfund: the wallet did not answer with a payment: %w", err)
 	}
 	if res == nil {
 		return nil, errors.New("walletfund: the wallet answered nothing")
 	}
 	return &Payment{Txid: res.Txid.String(), BEEF: res.Tx}, nil
+}
+
+// txidRE is a transaction id as a wallet writes one in an error.
+var txidRE = regexp.MustCompile(`\b[0-9a-fA-F]{64}\b`)
+
+// txidIn is the one txid an error names, or "" when it names none or more
+// than one.
+func txidIn(err error) string {
+	m := txidRE.FindAllString(err.Error(), -1)
+	if len(m) != 1 {
+		return ""
+	}
+	return strings.ToLower(m[0])
 }
 
 // Awaiter waits for a broadcast transaction to mine and answers its proof:
@@ -105,7 +126,12 @@ type Chain interface {
 // from change of its own not yet mined) is waited for too, and then read
 // from chain by txid. A payment that is not in the pool when Import returns
 // is a *PendingError naming its txid; a payment that pays nothing to fund
-// is bwallet.ErrPaysNothing.
+// is bwallet.ErrPaysNothing, with its txid.
+//
+// A payment imported before and spent since is refused (bwallet.ErrSpent)
+// when chain can say what spent an output (nodeapi.SpendSource, as every
+// chain view does); without one, the pool must refuse an outpoint it holds
+// or held, as bwallet.Pool.Add does for one it holds.
 func Import(ctx context.Context, p *Payment, fund *script.Script, headers chaintracker.ChainTracker, await Awaiter, chain Chain) (*bwallet.Import, error) {
 	pending := func(err error) error { return &PendingError{Txid: p.Txid, Err: err} }
 	if len(p.BEEF) == 0 {
@@ -116,11 +142,11 @@ func Import(ctx context.Context, p *Payment, fund *script.Script, headers chaint
 	case errors.Is(err, bwallet.ErrUnprovenParent):
 		return afterMined(ctx, p, fund, headers, await, chain)
 	case errors.Is(err, bwallet.ErrPaysNothing):
-		return nil, err
+		return nil, fmt.Errorf("%w: payment %s", err, p.Txid)
 	case err != nil:
 		return nil, pending(err)
 	case im.Mined:
-		return im, nil
+		return unspent(ctx, im, chain)
 	}
 	mp, _, err := await.Await(ctx, "wallet payment", im.Tx)
 	if err != nil {
@@ -134,6 +160,25 @@ func Import(ctx context.Context, p *Payment, fund *script.Script, headers chaint
 	im, err = bwallet.ImportBEEF(ctx, beef, fund, headers, bwallet.ImportOptions{RefuseUnmined: true})
 	if err != nil {
 		return nil, pending(err)
+	}
+	return unspent(ctx, im, chain)
+}
+
+// unspent refuses an import any output of which chain shows spent: a
+// payment imported once and spent since, handed over again.
+func unspent(ctx context.Context, im *bwallet.Import, chain Chain) (*bwallet.Import, error) {
+	sp, ok := chain.(nodeapi.SpendSource)
+	if !ok || sp == nil {
+		return im, nil
+	}
+	for _, o := range im.Outputs {
+		by, err := sp.Spender(ctx, o.TxID, o.Vout)
+		if err != nil {
+			return nil, &PendingError{Txid: im.Txid, Err: fmt.Errorf("the chain view could not say whether output %d is spent: %w", o.Vout, err)}
+		}
+		if by != "" {
+			return nil, fmt.Errorf("%w: output %d of payment %s, by %s", bwallet.ErrSpent, o.Vout, im.Txid, by)
+		}
 	}
 	return im, nil
 }
