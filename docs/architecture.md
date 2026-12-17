@@ -499,11 +499,9 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
 ### Reader
 
 - **`headers`** owns the chain tracker, the root of trust for every proof a
-  reader checks. A 404 from the header service for a height above its tip
-  is "not reached yet" (`ErrNotReached`: no verdict, ask again), and any
-  other failure is an error, never a false answer, so neither an outage
-  nor a source that is behind is read as a forged proof. A "no" is only a
-  root that differs at a height the source holds or is past. A source that serves header fields (WhatsOnChain,
+  reader checks. A 404 from the header service is "not held yet", and any
+  other failure is an error, never a false answer, so an outage is not read
+  as a forged proof. A source that serves header fields (WhatsOnChain,
   chaintracks, block-headers-service, arcade's header server) has each
   header's proof of work checked against the network's floor, and
   `HeaderAt` hands an application with no node a block's checked hash and

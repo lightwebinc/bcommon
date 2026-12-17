@@ -272,10 +272,10 @@ type Header struct {
 // ErrUnknownHeight is a height the source does not hold yet.
 var ErrUnknownHeight = errors.New("headers: the source does not hold that height")
 
-// ErrNotReached is IsValidRootForHeight's answer for a height above the
-// source's tip: the source is behind, or the block does not exist. It is
-// no verdict on the root asked about, and the same asking later can
-// succeed.
+// ErrNotReached marks a height above a header source's tip: the source is
+// behind, or the block does not exist, and from one source the two cannot
+// be told apart. No header call returns it by default; a caller that asks
+// Reached, to tell "not yet" from "no", produces it.
 var ErrNotReached = errors.New("headers: the source has not reached that height")
 
 // HeaderAt reads the header at height from a source that serves header

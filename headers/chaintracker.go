@@ -222,7 +222,7 @@ func (c *Client) getOnce(ctx context.Context, path string, into any) (int, strin
 		return resp.StatusCode, "", err
 	}
 	// Status first. A 404 means the store does not hold that height yet, and
-	// IsValidRootForHeight reads that as "no header there" on purpose; a service
+	// IsValidRootForHeight turns that into (false, nil) on purpose; a service
 	// that padded its 404 page must not come back as a malformed answer.
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, resp.Header.Get("Retry-After"), nil
@@ -239,22 +239,13 @@ func (c *Client) getOnce(ctx context.Context, path string, into any) (int, strin
 // IsValidRootForHeight reports whether root is the merkle root committed at
 // height.
 //
-// There are three answers, and the distinction is load-bearing:
-//
-//   - (true, nil) and (false, nil): the source holds a header at height, or
-//     is past height and holds none there, and root is or is not its root.
-//   - ErrNotReached: the source has no header at height and its tip is
-//     below height. The source is behind, or that block does not exist, and
-//     from one source the two cannot be told apart: the proof cannot be
-//     checked yet, which is no verdict, never a refusal. A source that has
-//     stalled must not call a fresh proof forged.
-//   - any other error: the source could not be asked (an outage, a status
-//     that is not ok, a forged header).
-//
-// Collapsing them makes an unreachable, misconfigured or lagging header
-// service look exactly like a forged proof, and a verifier that cannot
-// tell those apart will either accept forgeries during an outage or reject
-// good proofs during one, depending on which way it guessed.
+// A 404 is (false, nil): the bridge does not hold that height yet, which means
+// the proof cannot be checked, not that anything is broken. Any OTHER non-ok
+// status is an ERROR, and the distinction is load-bearing. Collapsing the two
+// makes an unreachable or misconfigured header service look exactly like a
+// forged proof, and a verifier that cannot tell those apart will either accept
+// forgeries during an outage or reject good proofs during one, depending on
+// which way it guessed.
 func (c *Client) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
 	if root == nil {
 		return false, nil
@@ -269,48 +260,19 @@ func (c *Client) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash,
 	if hit, ok := c.keptRoot(height); ok && (hit == *root || c.Kind != Native) {
 		return hit == *root, nil
 	}
-	// A source that answers "no header there" is asked for its tip, and
-	// asked once more when the tip has reached height meanwhile: the block
-	// arrived between the two askings.
-	for again := false; ; again = true {
-		got, held, err := c.rootAt(ctx, height)
-		if err != nil {
-			return false, err
-		}
-		if held {
-			return got == *root, nil
-		}
-		tip, err := c.CurrentHeight(ctx)
-		if err != nil {
-			return false, fmt.Errorf("header service: no header at height %d, and it did not give its tip: %w", height, err)
-		}
-		if tip < height {
-			return false, fmt.Errorf("%w: it is at height %d, asked for %d", ErrNotReached, tip, height)
-		}
-		if again {
-			// Past height and still no header there: that is a "no".
-			return false, nil
-		}
-	}
-}
-
-// rootAt reads the root the source holds at height. held is false when the
-// source answers that it has no header there (a 404, or its dialect's
-// equivalent), which is not an error.
-func (c *Client) rootAt(ctx context.Context, height uint32) (root chainhash.Hash, held bool, err error) {
 	gen := c.rootGeneration()
 	if c.Kind != Native {
 		h, err := c.fullHeader(ctx, height)
 		if err != nil || h == nil {
-			return chainhash.Hash{}, false, err
+			return false, err
 		}
 		// The work is checked before the root is compared, so a forged header
 		// is an error even when its root is the one the caller hoped for.
 		if err := h.check(height, c.minDifficulty()); err != nil {
-			return chainhash.Hash{}, false, err
+			return false, err
 		}
 		c.keepRootSince(gen, height, h.Root)
-		return h.Root, true, nil
+		return h.Root == *root, nil
 	}
 	var answer struct {
 		Height     uint32 `json:"height"`
@@ -318,27 +280,27 @@ func (c *Client) rootAt(ctx context.Context, height uint32) (root chainhash.Hash
 	}
 	status, err := c.get(ctx, "/v1/root/"+strconv.FormatUint(uint64(height), 10), &answer)
 	if err != nil {
-		return chainhash.Hash{}, false, err
+		return false, err
 	}
 	switch status {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return chainhash.Hash{}, false, nil
+		return false, nil
 	default:
-		return chainhash.Hash{}, false, fmt.Errorf("header service: root for height %d: status %d", height, status)
+		return false, fmt.Errorf("header service: root for height %d: status %d", height, status)
 	}
 	if answer.MerkleRoot == "" {
-		return chainhash.Hash{}, false, fmt.Errorf("header service: no merkleRoot for height %d", height)
+		return false, fmt.Errorf("header service: no merkleRoot for height %d", height)
 	}
 	// The service renders the SDK's display hex, which NewHashFromHex reads
 	// back into the SDK's byte order: a byte-order mistake on either side is
 	// still a plain mismatch, not a silent reversal.
 	got, err := chainhash.NewHashFromHex(answer.MerkleRoot)
 	if err != nil {
-		return chainhash.Hash{}, false, fmt.Errorf("header service: merkleRoot for height %d: %w", height, err)
+		return false, fmt.Errorf("header service: merkleRoot for height %d: %w", height, err)
 	}
 	c.keepRootSince(gen, height, *got)
-	return *got, true, nil
+	return *got == *root, nil
 }
 
 // keptRoot is the root answered for height within rootTTL, if any. Only an
