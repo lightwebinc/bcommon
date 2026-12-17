@@ -36,9 +36,23 @@ An observer who has only the root's public key cannot derive it.
 
 ### Frozen
 
-The protocol, the data, the mapping, the `org` name, the labels and the
-default name. A change moves every derived hall, and a restored wallet would
-no longer find its organization. Vectors: `principal/testdata/principal-v2.json`.
+A change to any of these moves every derived hall, and a restored wallet
+would no longer find its organization. Vectors:
+`principal/testdata/principal-v2.json`.
+
+| Item | Value |
+| --- | --- |
+| Protocol | security level 2, `borg principal hall`; key id the name; counterparty self |
+| HMAC data | `borg principal hall v2` and one line feed (0x0a) |
+| Mapping | each byte in order, 234 to 255 skipped, to `a` + (byte mod 26), until 10 letters |
+| More bytes | each further HMAC is over the previous 32 bytes, same protocol, key id and counterparty; at most 32 rounds |
+| Hall | `org_` and the suffix |
+| Labels | `borg/principal/<name>`, `borg/recovery/<name>`, `borg/member/<org hex>`; default name `default` |
+| Equal state | of two chains with equal members and tokens, the lower origin (bytewise) ranks higher |
+| Grid turn | a device commits at the grid point plus its position among the signers, counted from 0 in signer order |
+
+The pairing code's text (`<hall> <origin hex>`) is a display form and is not
+frozen.
 
 ## First use
 
