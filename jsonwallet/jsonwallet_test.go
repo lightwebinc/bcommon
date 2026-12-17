@@ -346,6 +346,12 @@ func TestArgumentsATypeScriptWalletTakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.sent(t, "getPublicKey", `{"identityKey":true}`)
+	// Only those three go: the other arguments stay.
+	no := false
+	if _, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true, ForSelf: &no}, ""); err != nil {
+		t.Fatal(err)
+	}
+	d.sent(t, "getPublicKey", `{"forSelf":false,"identityKey":true}`)
 	// A derived key keeps them.
 	if _, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: self}, ""); err != nil {
 		t.Fatal(err)
