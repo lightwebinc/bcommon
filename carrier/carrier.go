@@ -79,8 +79,15 @@ var (
 // what a reader accepts and how it reports a refusal; nothing minted holds
 // them.
 type Params struct {
-	// Derivation locks the record output and the funding outputs.
+	// Derivation locks the record output, and the funding outputs unless
+	// Funding is set.
 	Derivation pushdrop.Derivation
+	// Funding, when set, locks the funding outputs and signs their spend
+	// in place of Derivation: a derivation naming a counterparty makes
+	// funding only that counterparty recognizes (postage made out to one
+	// reader, which finds it with ReaderLockingKey). The record output
+	// stays under Derivation, so any reader still checks it.
+	Funding *pushdrop.Derivation
 	// FundingTag is the one field of a funding output.
 	FundingTag []byte
 	// ValidatePayload runs first inside Validate, before the finality checks,
@@ -91,6 +98,15 @@ type Params struct {
 	// ErrIdentity is the sentinel an identity-parse failure wraps; nil means
 	// ErrIdentity.
 	ErrIdentity error
+}
+
+// FundingDerivation is the derivation funding outputs are locked and spent
+// under: Funding when set, else Derivation.
+func (p Params) FundingDerivation() pushdrop.Derivation {
+	if p.Funding != nil {
+		return *p.Funding
+	}
+	return p.Derivation
 }
 
 // Classify reports whether a PushDrop's first field is the application's
@@ -349,10 +365,11 @@ func Mint(ctx context.Context, w wallet.Interface, originator string, p Params, 
 	}
 	tx := transaction.NewTransaction()
 	tx.LockTime = LockTime
-	tx.AddInputFromTx(funding, vout, p.Derivation.Unlocker(ctx, w, originator))
+	fd := p.FundingDerivation()
+	tx.AddInputFromTx(funding, vout, fd.Unlocker(ctx, w, originator))
 	tx.Inputs[0].SequenceNumber = Sequence
 	tx.AddOutput(&transaction.TransactionOutput{Satoshis: funding.Outputs[vout].Satoshis, LockingScript: lock})
-	if err := signCarrier(ctx, w, originator, p.Derivation, tx); err != nil {
+	if err := signCarrier(ctx, w, originator, fd, tx); err != nil {
 		return nil, err
 	}
 	return tx, nil
@@ -371,7 +388,7 @@ func FundingLock(ctx context.Context, w wallet.Interface, originator string, p P
 	if len(p.FundingTag) == 0 {
 		return nil, errors.New("carrier: empty funding tag")
 	}
-	return p.Derivation.Lock(ctx, w, originator, [][]byte{p.FundingTag}, false)
+	return p.FundingDerivation().Lock(ctx, w, originator, [][]byte{p.FundingTag}, false)
 }
 
 // DecodeFunding reports whether s is a funding output under tag and returns
@@ -444,7 +461,7 @@ func SweepAt(ctx context.Context, w wallet.Interface, originator string, p Param
 			if uint64(v) >= uint64(len(tree.Outputs)) {
 				return nil, fmt.Errorf("carrier: sweep output %d out of range", v)
 			}
-			tx.AddInputFromTx(tree, v, p.Derivation.Unlocker(ctx, w, originator))
+			tx.AddInputFromTx(tree, v, p.FundingDerivation().Unlocker(ctx, w, originator))
 			swept += tree.Outputs[v].Satoshis
 		}
 		if fee != nil {
