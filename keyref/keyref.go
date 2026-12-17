@@ -1,4 +1,4 @@
-// Package principal reads what a person typed where a key is wanted: a
+// Package keyref reads what a person typed where a key is wanted: a
 // key, a name (handle@domain), or an alias the person keeps for a contact.
 //
 // Hosts, records and rules deal in keys only. A name is resolved here, once,
@@ -8,7 +8,7 @@
 // the order is the one that tells the least: a key is never resolved, an
 // alias is read from the person's own file, a pinned name is answered from
 // the pin, and only then is the domain asked.
-package principal
+package keyref
 
 import (
 	"bufio"
@@ -55,15 +55,15 @@ const MaxAlias = 64
 
 var (
 	// ErrRef is text that is no key, name or alias.
-	ErrRef = errors.New("principal: not a key, a name or an alias")
+	ErrRef = errors.New("keyref: not a key, a name or an alias")
 	// ErrNoNames is a name where no resolver of names was configured.
-	ErrNoNames = errors.New("principal: a name was given and this command resolves none; give the key")
+	ErrNoNames = errors.New("keyref: a name was given and this command resolves none; give the key")
 	// ErrUnknownAlias is an alias the person's file does not hold.
-	ErrUnknownAlias = errors.New("principal: unknown alias")
+	ErrUnknownAlias = errors.New("keyref: unknown alias")
 	// ErrPinMismatch is a domain's answer that differs from the pinned key.
-	ErrPinMismatch = errors.New("principal: the domain answers a key other than the one pinned for this name")
+	ErrPinMismatch = errors.New("keyref: the domain answers a key other than the one pinned for this name")
 	// ErrRetired is a name whose pin was retired.
-	ErrRetired = errors.New("principal: this name's key was retired")
+	ErrRetired = errors.New("keyref: this name's key was retired")
 )
 
 // Ref is a parsed reference. Exactly one of Key, Acct and Alias is set,
@@ -204,11 +204,11 @@ func Domain(c *http.Client) func(context.Context, resolve.Acct) (*resolve.Handle
 	return func(ctx context.Context, a resolve.Acct) (*resolve.Handle, error) {
 		m, err := resolve.FetchManifest(ctx, c, a.Domain)
 		if err != nil {
-			return nil, fmt.Errorf("principal: manifest for %s: %w", a.Domain, err)
+			return nil, fmt.Errorf("keyref: manifest for %s: %w", a.Domain, err)
 		}
 		h, err := resolve.ResolveHandle(ctx, c, m, a)
 		if err != nil {
-			return nil, fmt.Errorf("principal: resolve %s: %w", a, err)
+			return nil, fmt.Errorf("keyref: resolve %s: %w", a, err)
 		}
 		return h, nil
 	}
@@ -228,7 +228,7 @@ func (r *Resolver) Resolve(ctx context.Context, s string) (*Resolved, error) {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownAlias, ref.Alias)
 		}
 		if target, err = Parse(v); err != nil || target.Kind == Alias {
-			return nil, fmt.Errorf("principal: alias %q stands for %q, which is no key and no name", ref.Alias, v)
+			return nil, fmt.Errorf("keyref: alias %q stands for %q, which is no key and no name", ref.Alias, v)
 		}
 	}
 	if target.Kind == Key {
@@ -244,7 +244,7 @@ func (r *Resolver) Resolve(ctx context.Context, s string) (*Resolved, error) {
 	var pinKey *ec.PublicKey
 	if pinned {
 		if pinKey, err = guard.ParsePubKeyHex(pin.KeyHex); err != nil {
-			return nil, fmt.Errorf("principal: the pin for %s: %w", acct, err)
+			return nil, fmt.Errorf("keyref: the pin for %s: %w", acct, err)
 		}
 		if !r.AlwaysAsk {
 			out.Key, out.Via = pinKey, ViaPin
@@ -262,11 +262,11 @@ func (r *Resolver) Resolve(ctx context.Context, s string) (*Resolved, error) {
 		return nil, err
 	}
 	if h == nil {
-		return nil, fmt.Errorf("principal: resolve %s: no answer", acct)
+		return nil, fmt.Errorf("keyref: resolve %s: no answer", acct)
 	}
 	k, err := guard.ParsePubKey(h.IdentityKey[:])
 	if err != nil {
-		return nil, fmt.Errorf("principal: resolve %s: %w", acct, err)
+		return nil, fmt.Errorf("keyref: resolve %s: %w", acct, err)
 	}
 	if pinKey != nil && !pinKey.IsEqual(k) {
 		return nil, fmt.Errorf("%w: %s", ErrPinMismatch, acct)
@@ -295,25 +295,25 @@ func Aliases(r io.Reader) (map[string]string, error) {
 			continue
 		}
 		if len(f) != 2 {
-			return nil, fmt.Errorf("principal: aliases line %d: want an alias and a key or name", n)
+			return nil, fmt.Errorf("keyref: aliases line %d: want an alias and a key or name", n)
 		}
 		a := strings.ToLower(f[0])
 		if !validAlias(a) {
-			return nil, fmt.Errorf("principal: aliases line %d: %q is not an alias", n, f[0])
+			return nil, fmt.Errorf("keyref: aliases line %d: %q is not an alias", n, f[0])
 		}
 		if v, err := Parse(f[1]); err != nil || v.Kind == Alias {
-			return nil, fmt.Errorf("principal: aliases line %d: %q is no key and no name", n, f[1])
+			return nil, fmt.Errorf("keyref: aliases line %d: %q is no key and no name", n, f[1])
 		}
 		if _, dup := out[a]; dup {
-			return nil, fmt.Errorf("principal: aliases line %d: %q is given twice", n, a)
+			return nil, fmt.Errorf("keyref: aliases line %d: %q is given twice", n, a)
 		}
 		out[a] = f[1]
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("principal: aliases: %w", err)
+		return nil, fmt.Errorf("keyref: aliases: %w", err)
 	}
 	if lr.N <= 0 {
-		return nil, fmt.Errorf("principal: aliases: the file is over %d bytes", MaxAliasBytes)
+		return nil, fmt.Errorf("keyref: aliases: the file is over %d bytes", MaxAliasBytes)
 	}
 	return out, nil
 }

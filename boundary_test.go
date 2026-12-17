@@ -508,7 +508,7 @@ func TestTermsafeImportsOnlyTheStandardLibrary(t *testing.T) {
 // nothing but mint; engineask is one HTTP ask to the engine on the host and
 // reaches nothing; denylist reads one file and reaches guard for what a key
 // is; contextkey is one HMAC from a wallet and the wallet that holds the
-// result; principal reads a reference and reaches the resolver and the pin
+// result; keyref reads a reference and reaches the resolver and the pin
 // file, and no wallet; jsonwallet is the SDK's JSON client under the wire
 // wallet's loopback rule; homelock is two files in a directory and the
 // standard library.
@@ -535,7 +535,7 @@ var layers = map[string]struct {
 	"engineask":  {},
 	"denylist":   {module: []string{"guard"}},
 	"contextkey": {module: []string{"bwallet"}, sdk: true},
-	"principal":  {module: []string{"guard", "knownkeys", "resolve"}, sdk: true},
+	"keyref":     {module: []string{"guard", "knownkeys", "resolve"}, sdk: true},
 	"jsonwallet": {module: []string{"wirewallet"}, tests: []string{"contextkey"}, sdk: true},
 	"homelock":   {},
 }

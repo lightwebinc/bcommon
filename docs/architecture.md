@@ -77,7 +77,7 @@ beside the standard library and, where noted, go-sdk.
 | 2 | `chainview` | `nodeapi` | yes |
 | 2 | `publish` | `nodeapi` | yes |
 | 2 | `heldpay` | `nodeapi` | yes |
-| 2 | `principal` | `guard`, `knownkeys`, `resolve` | yes |
+| 2 | `keyref` | `guard`, `knownkeys`, `resolve` | yes |
 | 3 | `unicast` | `publish` | no |
 | 3 | `authz` | `cbor`, `chaintoken`, `guard`, `pushdrop`, `record` | yes |
 | 3 | `replay` | `chaintoken`, `guard`, `module` | yes |
@@ -119,7 +119,7 @@ Every edge inside the module:
   feepolicy ─▶ mint
   funding  ──▶ chaintoken, guard
   knownkeys ─▶ guard
-  principal ─▶ guard, knownkeys, resolve
+  keyref ─▶ guard, knownkeys, resolve
   contextkey ▶ bwallet
   jsonwallet ▶ wirewallet
   publish  ──▶ nodeapi
@@ -557,7 +557,7 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
 - **`knownkeys`** owns the grammar and store of a pin file: pin, rotate,
   retire, forget. A malformed line is an error, never a skipped pin, and a
   file other users can write is refused.
-- **`principal`** owns the reading of a reference a person typed: a key,
+- **`keyref`** owns the reading of a reference a person typed: a key,
   a name or an alias. `Resolver` answers the key in the order that asks
   the least: a key and an alias for a key ask nobody, a pinned name is
   answered from the pin file, and only then is the name's domain asked. It
