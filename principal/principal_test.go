@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bcommon/contextkey"
@@ -497,12 +499,15 @@ func TestPairing(t *testing.T) {
 	if d.Hall == hall {
 		t.Fatal("another wallet derived the same hall")
 	}
+	if d.Device() != nil {
+		t.Fatal("a member key before the root key was read")
+	}
+	step(t, d)
 	ml, _ := contextkey.BorgMember(a.Root.Public)
 	mk, _ := contextkey.Derive(context.Background(), other, "x", ml)
 	if hexKey(d.Device()) != mk.Hex() {
 		t.Fatal("a paired device's key is not its member key")
 	}
-	step(t, d)
 	if h, got, _ := d.Organization(); got != o || h != hall || len(f.chains) != 1 {
 		t.Fatal("a paired device moved or minted")
 	}
@@ -530,5 +535,156 @@ func TestUnstampedEntryWaits(t *testing.T) {
 	step(t, p)
 	if len(f.commits) != 1 {
 		t.Fatal("not committed at the grid point")
+	}
+}
+
+// A torn tail is cut before the next append, and nothing after it is lost.
+func TestTornTailThenAppend(t *testing.T) {
+	f := newFake(100)
+	w := testWallet(t, rootOne)
+	dir := t.TempDir()
+	p := ensure(t, w, dir, f, nil)
+	step(t, p)
+	if err := p.Record(entry(t, "a.example")); err != nil {
+		t.Fatal(err)
+	}
+	fh, _ := os.OpenFile(filepath.Join(dir, "borg-queue-default.json"), os.O_APPEND|os.O_WRONLY, 0)
+	_, _ = fh.WriteString(`{"entry":{"app":`)
+	_ = fh.Close()
+	q := ensure(t, w, dir, f, nil)
+	for _, u := range []string{"b.example", "c.example"} {
+		if err := q.Record(entry(t, u)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if es, err := q.Queued(); err != nil || len(es) != 3 {
+		t.Fatalf("%d queued, %v", len(es), err)
+	}
+	// A bad line that is not the last is an error, not a silent loss.
+	fh, _ = os.OpenFile(filepath.Join(dir, "borg-queue-default.json"), os.O_APPEND|os.O_WRONLY, 0)
+	_, _ = fh.WriteString("not json\n")
+	_ = fh.Close()
+	if err := q.Record(entry(t, "d.example")); err == nil {
+		t.Fatal("a corrupt queue read as good")
+	}
+}
+
+// A paired Ensure without a chain or a host returns; the root key is read
+// in Step, kept, and a change of it is told and not followed.
+func TestPairedRootInStep(t *testing.T) {
+	f := newFake(100)
+	a := ensure(t, testWallet(t, rootOne), t.TempDir(), f, nil)
+	step(t, a)
+	hall, o, _ := a.Organization()
+	dir := t.TempDir()
+	if err := Pair(dir, "", Code(hall, o)); err != nil {
+		t.Fatal(err)
+	}
+	other := testWallet(t, "4242424242424242424242424242424242424242424242424242424242424242")
+	if _, err := Ensure(context.Background(), Options{Wallet: other, Originator: "x", Home: dir}); err != nil {
+		t.Fatalf("paired Ensure without a chain: %v", err)
+	}
+	var notices []Notice
+	d := ensure(t, other, dir, f, func(n Notice) { notices = append(notices, n) })
+	step(t, d)
+	first := hexKey(d.Device())
+	// A recovery hands the chain to a new root.
+	nk, _ := ec.NewPrivateKey()
+	f.chains[o].root = hexKey(nk.PubKey())
+	d2 := ensure(t, other, dir, f, func(n Notice) { notices = append(notices, n) })
+	step(t, d2)
+	if hexKey(d2.Device()) != first {
+		t.Fatal("the member key followed a changed root")
+	}
+	found := false
+	for _, n := range notices {
+		found = found || n.Kind == "root-changed"
+	}
+	if !found {
+		t.Fatalf("no root-changed notice: %v", notices)
+	}
+}
+
+// Pair keeps a home's device key, and refuses a home that uses another
+// organization.
+func TestPairMerges(t *testing.T) {
+	f := newFake(100)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "borg-principal-default.json"), []byte(`{"hall":"org_aaaaaaaaaa","device":"`+rootOne+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := ensure(t, testWallet(t, rootOne), t.TempDir(), f, nil)
+	step(t, a)
+	hall, o, _ := a.Organization()
+	if err := Pair(dir, "", Code(hall, o)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "borg-principal-default.json"))
+	if !strings.Contains(string(b), rootOne) {
+		t.Fatalf("the device key was erased: %s", b)
+	}
+	var other Origin
+	other[0] = 0x77
+	if err := Pair(dir, "", Code(hall, other)); !errors.Is(err, ErrPaired) {
+		t.Fatalf("paired over another organization: %v", err)
+	}
+}
+
+func TestDedupe(t *testing.T) {
+	e := func(app, unit string, added uint64) Entry { return Entry{App: app, Unit: unit, Added: added} }
+	got := Dedupe([]Entry{e("bweb", "b", 1), e("bdns", "z", 1), e("bweb", "b", 2), e("bdns", "a", 1)})
+	if len(got) != 3 || got[0].Unit != "a" || got[1].Unit != "z" || got[2].App != "bweb" || got[2].Added != 2 {
+		t.Fatalf("%v", got)
+	}
+}
+
+// The same unit recorded twice is committed once, the newer.
+func TestCommitDedupes(t *testing.T) {
+	f := newFake(100)
+	p := ensure(t, testWallet(t, rootOne), t.TempDir(), f, nil)
+	step(t, p)
+	x := entry(t, "a.example")
+	y := x
+	y.Added = 9
+	for _, e := range []Entry{x, y} {
+		if err := p.Record(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.setTip(144)
+	step(t, p)
+	done, _ := p.Committed()
+	if len(f.commits) != 1 || f.commits[0].n != 1 || len(done) != 1 || done[0].Added != 9 {
+		t.Fatalf("commits %v committed %v", f.commits, done)
+	}
+}
+
+// A device the root has not admitted is told once, and its queue is bounded.
+func TestNotASigner(t *testing.T) {
+	f := newFake(100)
+	w := testWallet(t, rootOne)
+	a := ensure(t, w, t.TempDir(), f, nil)
+	step(t, a)
+	hall, o, _ := a.Organization()
+	dir := t.TempDir()
+	if err := Pair(dir, "", Code(hall, o)); err != nil {
+		t.Fatal(err)
+	}
+	var notices []Notice
+	d := ensure(t, testWallet(t, "4242424242424242424242424242424242424242424242424242424242424242"), dir, f, func(n Notice) { notices = append(notices, n) })
+	step(t, d)
+	step(t, d)
+	if len(notices) != 1 || notices[0].Kind != "not-a-signer" {
+		t.Fatalf("notices %v", notices)
+	}
+	big := make([]queued, MaxQueue)
+	for i := range big {
+		big[i] = queued{Entry: entry(t, "a.example"), QueuedAt: 1}
+	}
+	if err := d.h.writeQueue(big); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Record(entry(t, "b.example")); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("%v", err)
 	}
 }

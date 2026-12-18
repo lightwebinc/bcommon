@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -61,10 +62,12 @@ type Principal struct {
 	h      *home
 	device *ec.PrivateKey
 
-	mu       sync.Mutex
-	tip      uint32
-	noticed  map[Origin]bool
-	stepping sync.Mutex
+	mu      sync.Mutex
+	tip     uint32
+	noticed map[Origin]bool
+	// notSigner holds the origins "not-a-signer" was told for.
+	notSigner map[Origin]bool
+	stepping  sync.Mutex
 	// stopped is closed when the background run ends.
 	stopped chan struct{}
 }
@@ -113,7 +116,7 @@ func Ensure(ctx context.Context, o Options) (*Principal, error) {
 		return nil, err
 	}
 	p := &Principal{Name: o.Name, Hall: hall, Root: root, Recovery: rec.Public, o: o,
-		h: &home{dir: o.Home, name: o.Name}, noticed: map[Origin]bool{}}
+		h: &home{dir: o.Home, name: o.Name}, noticed: map[Origin]bool{}, notSigner: map[Origin]bool{}}
 	p.h.mu.Lock()
 	s, err := p.h.load()
 	if err == nil {
@@ -141,8 +144,13 @@ func (p *Principal) initDevice(ctx context.Context, s *state) error {
 	if s.Hall == "" {
 		s.Hall = p.Hall
 	}
+	if err := p.h.repairQueue(); err != nil {
+		return err
+	}
 	if s.Paired {
-		return p.memberDevice(ctx, s)
+		// The member key needs the organization's root key, read through
+		// a host: Step does that, so Ensure waits on nothing.
+		return p.h.save(*s)
 	}
 	k, ok, err := deviceKey(s)
 	if err != nil {
@@ -158,19 +166,37 @@ func (p *Principal) initDevice(ctx context.Context, s *state) error {
 	return p.h.save(*s)
 }
 
-func (p *Principal) memberDevice(ctx context.Context, s *state) error {
-	if p.o.Chain == nil {
-		return ErrNoChain
-	}
-	o, err := ParseOrigin(s.Origin)
-	if err != nil {
-		return err
-	}
+// resolvePaired reads the paired organization's root key, keeps the first
+// one read, and makes the member key from the kept one. A root that
+// changes (a handover or a recovery) is told, never followed: the member
+// key would change with it, and the root admitted the old one.
+func (p *Principal) resolvePaired(ctx context.Context, s *state, o Origin) error {
 	org, err := p.o.Chain.Root(ctx, s.Hall, o)
 	if err != nil {
 		return err
 	}
-	l, err := contextkey.BorgMember(org)
+	now := hexOf(org)
+	if s.Root == "" {
+		s.Root = now
+		if err := p.saveRoot(now); err != nil {
+			return err
+		}
+	} else if now != s.Root && !p.noticed[o] {
+		p.noticed[o] = true
+		p.notify(Notice{Kind: "root-changed", Origin: o})
+	}
+	if p.deviceKey() != nil {
+		return nil
+	}
+	raw, err := hex.DecodeString(s.Root)
+	if err != nil {
+		return err
+	}
+	kept, err := ec.PublicKeyFromBytes(raw)
+	if err != nil {
+		return err
+	}
+	l, err := contextkey.BorgMember(kept)
 	if err != nil {
 		return err
 	}
@@ -178,12 +204,40 @@ func (p *Principal) memberDevice(ctx context.Context, s *state) error {
 	if err != nil {
 		return err
 	}
+	p.mu.Lock()
 	p.device = k.Private
+	p.mu.Unlock()
 	return nil
 }
 
-// Device is the device key's public half: what the root admits.
-func (p *Principal) Device() *ec.PublicKey { return p.device.PubKey() }
+func hexOf(k *ec.PublicKey) string { return hex.EncodeToString(k.Compressed()) }
+
+func (p *Principal) saveRoot(root string) error {
+	p.h.mu.Lock()
+	defer p.h.mu.Unlock()
+	cur, err := p.h.load()
+	if err != nil {
+		return err
+	}
+	cur.Root = root
+	return p.h.save(cur)
+}
+
+func (p *Principal) deviceKey() *ec.PrivateKey {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.device
+}
+
+// Device is the device key's public half: what the root admits. A paired
+// device has none until a Step has read the organization's root key.
+func (p *Principal) Device() *ec.PublicKey {
+	k := p.deviceKey()
+	if k == nil {
+		return nil
+	}
+	return k.PubKey()
+}
 
 // Organization is the organization this device uses, if it has one yet.
 func (p *Principal) Organization() (hall string, origin Origin, ok bool) {
@@ -234,8 +288,29 @@ func Pair(homeDir, name, code string) error {
 	h := &home{dir: homeDir, name: name}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.save(state{Hall: hall, Origin: o.String(), Paired: true})
+	s, err := h.load()
+	if err != nil {
+		return err
+	}
+	if s.Origin != "" && s.Origin != o.String() {
+		return fmt.Errorf("%w: this home already uses %s", ErrPaired, s.Origin)
+	}
+	if s.Origin != o.String() || !s.Paired {
+		s.Root = ""
+	}
+	s.Hall, s.Origin, s.Paired = hall, o.String(), true
+	return h.save(s)
 }
+
+// ErrPaired is Pair on a home that already uses another organization.
+var ErrPaired = errors.New("principal: the home already uses an organization")
+
+// MaxQueue bounds the local queue.
+const MaxQueue = 4096
+
+// ErrQueueFull is Record on a full queue: nothing has been committed for a
+// long time, as when the device is not a signer.
+var ErrQueueFull = errors.New("principal: the index queue is full")
 
 // Record queues a unit for the sealed index and returns. Nothing on a chain
 // is needed: the committer seals and commits the queue on the grid.
@@ -251,6 +326,13 @@ func (p *Principal) Record(e Entry) error {
 	p.mu.Unlock()
 	p.h.mu.Lock()
 	defer p.h.mu.Unlock()
+	qs, err := p.h.readQueue()
+	if err != nil {
+		return err
+	}
+	if len(qs) >= MaxQueue {
+		return ErrQueueFull
+	}
 	return p.h.append(queued{Entry: e, QueuedAt: tip})
 }
 
@@ -323,10 +405,16 @@ func (p *Principal) Step(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !s.Paired {
-		if err := p.settle(ctx, &s); err != nil {
+	if s.Paired {
+		o, err := ParseOrigin(s.Origin)
+		if err != nil {
 			return err
 		}
+		if err := p.resolvePaired(ctx, &s, o); err != nil {
+			return err
+		}
+	} else if err := p.settle(ctx, &s); err != nil {
+		return err
 	}
 	if s.Origin == "" {
 		return nil
@@ -430,8 +518,19 @@ func (p *Principal) commit(ctx context.Context, s *state, tip uint32) error {
 		return err
 	}
 	pos, ok, err := p.o.Chain.Position(ctx, s.Hall, o, p.Device())
-	if err != nil || !ok {
+	if err != nil {
 		return err
+	}
+	if !ok {
+		// Until the root admits this device its queue cannot be committed.
+		p.mu.Lock()
+		told := p.notSigner[o]
+		p.notSigner[o] = true
+		p.mu.Unlock()
+		if !told {
+			p.notify(Notice{Kind: "not-a-signer", Origin: o})
+		}
+		return nil
 	}
 	p.h.mu.Lock()
 	qs, err := p.h.readQueue()
@@ -469,7 +568,8 @@ func (p *Principal) commit(ctx context.Context, s *state, tip uint32) error {
 	for i, q := range due {
 		es[i] = q.Entry
 	}
-	if err := p.o.Chain.Commit(ctx, s.Hall, o, p.device, es); err != nil {
+	es = Dedupe(es)
+	if err := p.o.Chain.Commit(ctx, s.Hall, o, p.deviceKey(), es); err != nil {
 		return err
 	}
 	p.h.mu.Lock()
@@ -478,7 +578,7 @@ func (p *Principal) commit(ctx context.Context, s *state, tip uint32) error {
 	if err != nil {
 		return err
 	}
-	if err := writeJSON(p.h.path("index"), append(done, es...)); err != nil {
+	if err := writeJSON(p.h.path("index"), Dedupe(append(done, es...))); err != nil {
 		return err
 	}
 	// Entries Recorded while Commit ran are kept.
@@ -506,5 +606,29 @@ func (p *Principal) Recommit(ctx context.Context) error {
 	if err != nil || len(es) == 0 {
 		return err
 	}
-	return p.o.Chain.Commit(ctx, hall, o, p.device, es)
+	return p.o.Chain.Commit(ctx, hall, o, p.deviceKey(), Dedupe(es))
+}
+
+// Dedupe keeps one entry per (app, unit), the latest in the slice, sorted
+// by app then unit, bytewise: the order pages are packed in.
+func Dedupe(es []Entry) []Entry {
+	type k struct{ app, unit string }
+	at := map[k]int{}
+	var out []Entry
+	for _, e := range es {
+		key := k{e.App, e.Unit}
+		if i, ok := at[key]; ok {
+			out[i] = e
+			continue
+		}
+		at[key] = len(out)
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].App != out[j].App {
+			return out[i].App < out[j].App
+		}
+		return out[i].Unit < out[j].Unit
+	})
+	return out
 }

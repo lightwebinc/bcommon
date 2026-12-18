@@ -87,9 +87,14 @@ beyond first use.
 
 A device with its own wallet derives a different hall. To join, the person
 carries the code `<hall> <origin hex>` (`Code`) from a device that has the
-organization, and calls `Pair` before `Ensure`. `Ensure` then reads the
-organization's root key through `Chain.Root` and uses its member key.
-The device shows that key (`Device`) for the root to admit. A paired device
+organization, and calls `Pair` before `Ensure`. `Pair` keeps what the
+home already holds, and refuses a home that already uses another
+organization. The first `Step` reads the organization's root key through
+`Chain.Root`, keeps it, and makes the member key from it; `Ensure` waits on
+no host. The device shows that key (`Device`) for the root to admit, and
+until the root does, a `not-a-signer` notice says so once. A root key that
+later changes (a handover or a recovery) raises a `root-changed` notice and
+is not followed: the member key stays the one the old root admitted. A paired device
 never mints or closes anything. The same code, kept with a wallet's backup,
 is how a wallet that received the organization finds it again.
 
@@ -97,8 +102,9 @@ is how a wallet that received the organization finds it again.
 
 `Record` checks an entry against the page record's bounds, appends it to the
 queue in the application home, syncs the file to disk, and returns. The
-queue is JSON lines. A torn last line, from a crash in the middle of an
-append, is dropped, and the entries before it stand.
+queue is JSON lines, at most 4,096 entries (`ErrQueueFull`). A torn last
+line, from a crash in the middle of an append, is left out and cut off
+before the next append; any other line that does not parse is an error.
 
 The committer passes entries to `Chain.Commit`:
 
@@ -107,7 +113,9 @@ The committer passes entries to `Chain.Commit`:
 - only once the tip is at that grid point plus the device's position among
   the signers, counting from 0.
 
-Devices therefore sign in different blocks. An entry queued before any tip
+Devices therefore sign in different blocks. Entries are deduplicated by
+(app, unit), the latest kept, and sorted by app then unit before each
+commit, and in the committed copy. An entry queued before any tip
 was known is stamped with the first tip the committer sees, and waits for
 the next grid point. Committed entries are kept in the home, so `Recommit`
 can commit them again after a resume or a recovery.
@@ -116,7 +124,7 @@ can commit them again after a resume or a recovery.
 
 | File | Holds |
 | --- | --- |
-| `borg-principal-<name>.json` | the hall, the origin, the device key (wallet shared with the root), and whether the device was paired |
+| `borg-principal-<name>.json` | the hall, the origin, the device key (wallet shared with the root), whether the device was paired, and a paired organization's root key as first read |
 | `borg-queue-<name>.json` | the queue, one JSON entry per line |
 | `borg-index-<name>.json` | the entries this device committed |
 

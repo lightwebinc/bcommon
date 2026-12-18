@@ -1,7 +1,7 @@
 package principal
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,6 +40,9 @@ type state struct {
 	// Paired marks an organization carried in by hand: this wallet's own
 	// hall is not the organization's.
 	Paired bool `json:"paired,omitempty"`
+	// Root is the paired organization's root key, hex, as first read: the
+	// member key's label names it, so a change is told, never followed.
+	Root string `json:"root,omitempty"`
 }
 
 // queued is one line of the local queue.
@@ -106,35 +109,55 @@ func writeFile(path string, b []byte) error {
 	return os.Rename(tmp, path)
 }
 
+// readQueue reads the queue. A last line with no line feed is a torn
+// append from a crash and is left out; any other line that does not parse
+// is an error, never a silent loss.
 func (h *home) readQueue() ([]queued, error) {
-	f, err := os.Open(h.path("queue"))
+	b, err := os.ReadFile(h.path("queue"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	if i := bytes.LastIndexByte(b, '\n'); i+1 < len(b) {
+		b = b[:i+1]
+	}
 	var out []queued
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	for n, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		var q queued
 		if err := json.Unmarshal([]byte(line), &q); err != nil {
-			// A torn last line from a crash mid-append: what came before
-			// it stands.
-			break
+			return nil, fmt.Errorf("principal: %s line %d: %w", h.path("queue"), n+1, err)
 		}
 		out = append(out, q)
 	}
-	return out, sc.Err()
+	return out, nil
+}
+
+// repairQueue cuts a torn last line off the file, so the next append
+// starts a line of its own.
+func (h *home) repairQueue() error {
+	b, err := os.ReadFile(h.path("queue"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	i := bytes.LastIndexByte(b, '\n')
+	if i+1 == len(b) {
+		return nil
+	}
+	return os.Truncate(h.path("queue"), int64(i+1))
 }
 
 func (h *home) append(q queued) error {
+	if err := h.repairQueue(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(q)
 	if err != nil {
 		return err
