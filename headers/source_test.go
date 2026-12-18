@@ -293,3 +293,27 @@ func TestModuleSource(t *testing.T) {
 		}
 	}
 }
+
+// bheaderd and other chaintracks v2 servers answer the header and the
+// height bare, not in the {status, value} envelope: both forms are read.
+func TestChaintracksBareAnswers(t *testing.T) {
+	var env struct {
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(sourceFixture(t, "chaintracks-900000"), &env); err != nil || len(env.Value) == 0 {
+		t.Fatalf("fixture: %v", err)
+	}
+	srv := serveAt(t, "/header/height/900000", 200, env.Value)
+	ok, err := client(srv, Chaintracks, Mainnet).IsValidRootForHeight(context.Background(), mustHash(t, root900000), 900000)
+	if err != nil || !ok {
+		t.Fatalf("bare chaintracks header: %v %v", ok, err)
+	}
+	tip := serveAt(t, "/height", 200, []byte(`{"height":900123}`))
+	if h, err := client(tip, Chaintracks, Mainnet).CurrentHeight(context.Background()); err != nil || h != 900123 {
+		t.Fatalf("bare height: %d %v", h, err)
+	}
+	empty := serveAt(t, "/header/height/900000", 200, []byte(`{}`))
+	if _, err := client(empty, Chaintracks, Mainnet).IsValidRootForHeight(context.Background(), mustHash(t, root900000), 900000); err == nil {
+		t.Fatal("an empty answer must be an error")
+	}
+}

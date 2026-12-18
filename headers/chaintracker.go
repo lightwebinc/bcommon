@@ -373,15 +373,21 @@ func (c *Client) CurrentHeight(ctx context.Context) (uint32, error) {
 		}
 		return info.Blocks, nil
 	case Chaintracks:
+		// the {status, value} envelope, or {"height"} bare (bheaderd and
+		// other chaintracks v2 servers)
 		var env struct {
 			Status string `json:"status"`
 			Value  struct {
 				Height uint32 `json:"height"`
 			} `json:"value"`
+			Height *uint32 `json:"height"`
 		}
 		status, err := c.get(ctx, "/height", &env)
 		if err != nil {
 			return 0, err
+		}
+		if status == http.StatusOK && env.Status == "" && env.Height != nil {
+			return *env.Height, nil
 		}
 		if status != http.StatusOK || env.Status != "success" {
 			return 0, fmt.Errorf("header service: tip: status %d %q", status, env.Status)

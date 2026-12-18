@@ -210,18 +210,31 @@ func (c *Client) fullHeader(ctx context.Context, height uint32) (*header, error)
 	case WhatsOnChain:
 		status, err = c.get(ctx, "/block/"+h+"/header", &w)
 	case Chaintracks:
-		var env struct {
-			Status string          `json:"status"`
-			Value  json.RawMessage `json:"value"`
-		}
-		status, err = c.get(ctx, "/header/height/"+h, &env)
+		var raw json.RawMessage
+		status, err = c.get(ctx, "/header/height/"+h, &raw)
 		if err == nil && status == http.StatusOK {
 			// chaintracks answers an unknown height with a 404; a 200 that is
-			// not a success is a broken answer, not "not yet".
-			if env.Status != "success" || len(env.Value) == 0 || string(env.Value) == "null" {
-				return nil, fmt.Errorf("header service: header at height %d: status %q with no header", height, env.Status)
+			// not a success is a broken answer, not "not yet". The answer is
+			// the {status, value} envelope, or the header bare (bheaderd and
+			// other chaintracks v2 servers).
+			var env struct {
+				Status string          `json:"status"`
+				Value  json.RawMessage `json:"value"`
 			}
-			err = json.Unmarshal(env.Value, &w)
+			if err = json.Unmarshal(raw, &env); err != nil {
+				return nil, fmt.Errorf("header service: header at height %d: %w", height, err)
+			}
+			switch {
+			case env.Status == "" && len(env.Value) == 0:
+				err = json.Unmarshal(raw, &w)
+				if err == nil && w.Hash == "" {
+					return nil, fmt.Errorf("header service: header at height %d: an answer with no header", height)
+				}
+			case env.Status != "success" || len(env.Value) == 0 || string(env.Value) == "null":
+				return nil, fmt.Errorf("header service: header at height %d: status %q with no header", height, env.Status)
+			default:
+				err = json.Unmarshal(env.Value, &w)
+			}
 		}
 	case Arcade:
 		status, err = c.get(ctx, "/header/height/"+h, &w)
