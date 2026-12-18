@@ -214,6 +214,7 @@ assigned here).
 | Key id | `chain` | The outputs of funding trees that pay for a chain's first token; never a carrier's. The outpoint a chain's first token spends is the organization's origin |
 | Key id | `custody` | The custody key: a member key derived from the root key, to which every epoch key is wrapped like any member's, so that the root's wallet opens an epoch whoever began it. No host or reader rule reads it |
 | Key id | `fund` | The embedded wallet's funding key (tooling; no record or rule reads it) |
+| Protocol | `[1, "borg verdict receipt"]`, key id `receipt` | The signature on a version 2 verdict receipt (borg `docs/spec.md` section 17.1): the deciding service's wallet signs SHA-256 of the receipt record. Security level 1, counterparty anyone, so a checker derives the key from the receipt's `by` alone. Not version 1's `[1, "authz decision"]` |
 | Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self. Registered now; frozen with the principal work, not with version 2 |
 | Tag | `bo` `0x01` | Token output, first field |
 | Tag | `bo` `0x02` | Funding-tree output |
@@ -225,6 +226,7 @@ assigned here).
 | Record magic | `bop` `0x02` | Policy record: a role definition, a binding, or a binding to another organization's members |
 | Record magic | `bow` `0x02` | Epoch-key wrap record |
 | Record magic | `boi` `0x02` | Sealed index page |
+| Record magic | `bov` `0x02` | Verdict receipt: what one decision of `enforce` rested on, signed by the deciding service |
 | Organization name | `[hall, origin]` | The hall and the outpoint (txid then index, 36 bytes) the organization's first token spends. A key names no organization |
 | Topics | `tm_borg_<name>_<suffix>` | One topic per hall, shared by many organizations; `<suffix>` is 10 lowercase letters, random or derived by a principal's wallet |
 | Lookup service | `ls_borg` | Lookup service for every hall on a host |
@@ -236,11 +238,11 @@ assigned here).
 | Domain string | `borg group receiving v2` | HKDF info of a group epoch's receiving key: the epoch key is the input, `hall \|\| origin \|\| group \|\| epoch` the salt |
 | Permission service label | `borg` | The administration of an organization. A signer holds its `borg/` permissions in the organization record, beside its key, and nowhere else: `borg/admit/grant`, `borg/revoke/grant`, `borg/define/<role>`, `borg/bind/<role>`, `borg/group/<group as 32 hexadecimal digits>`, `borg/index/page`, `borg/drop/signer` (borg `docs/spec.md`). A `borg/` permission in a policy record grants nothing |
 
-The prefix `bo` is registered to borg. `0x67`, `0x69`, `0x6d`, `0x6f`, `0x70`
-and `0x77` are never assigned as tag type bytes under it, because `bo` `0x67`,
-`bo` `0x69`, `bo` `0x6d`, `bo` `0x6f`, `bo` `0x70` and `bo` `0x77` are the
-first three bytes of the record magics `bog`, `boi`, `bom`, `boo`, `bop` and
-`bow`. `0x00` is not assigned, and `0x03` (the group token of version 1) is
+The prefix `bo` is registered to borg. `0x67`, `0x69`, `0x6d`, `0x6f`, `0x70`,
+`0x76` and `0x77` are never assigned as tag type bytes under it, because `bo`
+`0x67`, `bo` `0x69`, `bo` `0x6d`, `bo` `0x6f`, `bo` `0x70`, `bo` `0x76` and
+`bo` `0x77` are the first three bytes of the record magics `bog`, `boi`,
+`bom`, `boo`, `bop`, `bov` and `bow`. `0x00` is not assigned, and `0x03` (the group token of version 1) is
 never assigned again. A record's version is the fourth byte of its magic and
 is never in a tag.
 
