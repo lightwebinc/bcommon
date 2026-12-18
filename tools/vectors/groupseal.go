@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
@@ -173,6 +174,7 @@ func groupSealFamilies() ([]family, error) {
 		{"content key, no aad", dA, ctx, nil, contentKey, even},
 		{"content key, another context", dB, other, aad, contentKey, even},
 		{"one byte", dA, ctx, aad, []byte{0x42}, even},
+		{"largest plaintext, 4096 bytes", dA, ctx, aad, bytes.Repeat([]byte{0x5a}, 4096), even},
 	} {
 		if err := add(c.name, c.d, c.c, c.aad, c.pt, c.eph); err != nil {
 			return nil, err
@@ -181,6 +183,10 @@ func groupSealFamilies() ([]family, error) {
 	v.Seals = seals
 
 	base := seals[0]
+	over, err := gsSeal("", dA, ctx, aad, bytes.Repeat([]byte{0x5a}, 4097), even)
+	if err != nil {
+		return nil, err
+	}
 	env, _ := hex.DecodeString(base.EnvelopeHex)
 	flip := func(i int) string {
 		b := append([]byte{}, env...)
@@ -228,6 +234,7 @@ func groupSealFamilies() ([]family, error) {
 		{"48 bytes, empty plaintext", dA, ctx, aad, base.EnvelopeHex[:96], "not-for-you"},
 		{"ephemeral x not on the curve", dA, ctx, aad, hex.EncodeToString(offCurveEnv), "not-for-you"},
 		{"ephemeral x above the field prime", dA, ctx, aad, hex.EncodeToString(aboveP), "not-for-you"},
+		{"4097-byte plaintext, over the bound", dA, ctx, aad, over.EnvelopeHex, "not-for-you"},
 	} {
 		oc := groupOpenCase{Name: c.name, ReceivingPrivHex: c.d, Context: c.c, AADHex: hex.EncodeToString(c.aad), EnvelopeHex: c.env, Refusal: c.refusal}
 		if c.refusal == "" {
