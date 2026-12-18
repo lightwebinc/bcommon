@@ -120,7 +120,7 @@ func Ensure(ctx context.Context, o Options) (*Principal, error) {
 	p.h.mu.Lock()
 	s, err := p.h.load()
 	if err == nil {
-		err = p.initDevice(ctx, &s)
+		err = p.initDevice(&s)
 	}
 	p.h.mu.Unlock()
 	if err != nil {
@@ -140,7 +140,7 @@ func Ensure(ctx context.Context, o Options) (*Principal, error) {
 // the seed cannot make, so the root's wallet on another device cannot act
 // as this one. A paired device with its own wallet uses its member key,
 // made in Pair.
-func (p *Principal) initDevice(ctx context.Context, s *state) error {
+func (p *Principal) initDevice(s *state) error {
 	if s.Hall == "" {
 		s.Hall = p.Hall
 	}
@@ -448,9 +448,9 @@ func (p *Principal) settle(ctx context.Context, s *state) error {
 			s.Origin, mine = "", nil
 		}
 	}
-	best, any := Best(ans.Candidates)
+	best, open := Best(ans.Candidates)
 	switch {
-	case s.Origin == "" && !any:
+	case s.Origin == "" && !open:
 		o, err := c.Mint(ctx, Mint{Hall: p.Hall, Root: p.Root, Recovery: p.Recovery, Device: p.Device()})
 		if err != nil {
 			return err

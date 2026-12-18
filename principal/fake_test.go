@@ -133,7 +133,7 @@ func (f *fakeChain) Admit(_ context.Context, hall string, o Origin, root *contex
 	return nil
 }
 
-func (f *fakeChain) Close(_ context.Context, hall string, o Origin, root *contextkey.Key) error {
+func (f *fakeChain) Close(_ context.Context, _ string, o Origin, root *contextkey.Key) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := f.chains[o]
