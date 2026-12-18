@@ -70,7 +70,10 @@ func MintOnce(ctx context.Context, w wallet.Interface, originator string, p Para
 	if n <= 1 {
 		return nil, errors.New("carrier: MintOnce needs a payload of two bytes or more (use Mint)")
 	}
-	if err := p.checkFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
+	// Minting checks the key only for a named funding derivation: on the
+	// default path the signing key is the tree's own, and the check would
+	// cost a wallet call per carrier. SweepAt always checks.
+	if err := p.checkMintFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
 		return nil, err
 	}
 	d := p.Derivation

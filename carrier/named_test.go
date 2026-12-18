@@ -140,11 +140,15 @@ func TestFundingChecked(t *testing.T) {
 		}
 		tree := transaction.NewTransaction()
 		tree.AddOutput(&transaction.TransactionOutput{Satoshis: 5000, LockingScript: lock})
-		if _, err := Mint(ctx, w, "test", c.spendP, []byte("abc"), tree, 0); !errors.Is(err, ErrFundingKey) {
-			t.Errorf("%s: Mint %v", name, err)
-		}
-		if _, err := MintOnce(ctx, w, "test", c.spendP, []byte("a"), []byte("b"), []byte("c"), tree, 0); !errors.Is(err, ErrFundingKey) {
-			t.Errorf("%s: MintOnce %v", name, err)
+		// A mint checks only when its own Params name a funding
+		// derivation (no wallet call per carrier on the default path).
+		if c.spendP.Funding != nil {
+			if _, err := Mint(ctx, w, "test", c.spendP, []byte("abc"), tree, 0); !errors.Is(err, ErrFundingKey) {
+				t.Errorf("%s: Mint %v", name, err)
+			}
+			if _, err := MintOnce(ctx, w, "test", c.spendP, []byte("a"), []byte("b"), []byte("c"), tree, 0); !errors.Is(err, ErrFundingKey) {
+				t.Errorf("%s: MintOnce %v", name, err)
+			}
 		}
 		if _, err := SweepAt(ctx, w, "test", c.spendP, tree, []uint32{0}, nil, 0, nil, lock, mint.Fees{SatPerByte: 1, Floor: 20}); !errors.Is(err, ErrFundingKey) {
 			t.Errorf("%s: SweepAt %v", name, err)

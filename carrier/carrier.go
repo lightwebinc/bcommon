@@ -135,6 +135,15 @@ func (p Params) checkFunding(ctx context.Context, w wallet.Interface, originator
 	return nil
 }
 
+// checkMintFunding is checkFunding for a mint: it validates Funding and
+// checks the key only when Funding is set.
+func (p Params) checkMintFunding(ctx context.Context, w wallet.Interface, originator string, lock *script.Script) error {
+	if p.Funding == nil {
+		return nil
+	}
+	return p.checkFunding(ctx, w, originator, lock)
+}
+
 // FundingDerivation is the derivation funding outputs are locked and spent
 // under: Funding when set, else Derivation.
 func (p Params) FundingDerivation() pushdrop.Derivation {
@@ -390,7 +399,10 @@ func Mint(ctx context.Context, w wallet.Interface, originator string, p Params, 
 	if funding == nil || uint64(vout) >= uint64(len(funding.Outputs)) {
 		return nil, errors.New("carrier: funding output out of range")
 	}
-	if err := p.checkFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
+	// Minting checks the key only for a named funding derivation: on the
+	// default path the signing key is the tree's own, and the check would
+	// cost a wallet call per carrier. SweepAt always checks.
+	if err := p.checkMintFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
 		return nil, err
 	}
 	// The payload is copied once, into the locking script (LockOne), and
