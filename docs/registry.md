@@ -270,6 +270,8 @@ rather than by one of them.
 | Tag prefix | `az` | Held by the library for the records it defines itself; no application assigns under it |
 | Protocol | `[2, "bstack context key"]`, key id `1` | The wallet HMAC (counterparty self) a context key is made from (`contextkey`, [context-keys.md](context-keys.md)): one key for each context of a principal, tied to the others by the wallet alone |
 | Domain string | `bstack context key v1` and a line feed | Begins the data of that HMAC; the context's label follows it |
+| Domain string | `bcommon group seal v1` | HKDF info prefix of the group sealing envelope (`groupseal`, tracker R138): a key sealed to a borg group's receiving key. The rest of the info is `len(hall) \|\| hall \|\| origin \|\| group \|\| epoch`, the salt the ephemeral x and the receiving key. No protocol id or key id: the envelope uses no wallet derivation. Frozen when the first application publishes an envelope |
+| Domain string | `bcommon group seal v1 ephemeral` | HKDF info prefix of `groupseal.Seal`'s hedged ephemeral scalar (ikm fresh random bytes and the plaintext, salt the receiving key, info this, a counter byte, the context info and the aad). Local to a sealer: no opener computes it, so it may change without a new envelope version |
 
 A decision receipt is the record of an evaluation, never an authority: it
 proves what a service decided and from what, and holding one grants nothing

@@ -511,7 +511,7 @@ func TestTermsafeImportsOnlyTheStandardLibrary(t *testing.T) {
 // result; keyref reads a reference and reaches the resolver and the pin
 // file, and no wallet; jsonwallet is the SDK's JSON client under the wire
 // wallet's loopback rule; homelock is two files in a directory and the
-// standard library.
+// standard library; groupseal is one ECDH, one HKDF and one GCM.
 var layers = map[string]struct {
 	module []string
 	tests  []string
@@ -519,6 +519,7 @@ var layers = map[string]struct {
 }{
 	"record":     {module: []string{"cbor"}},
 	"keyed":      {tests: []string{"goldentest"}, sdk: true},
+	"groupseal":  {sdk: true},
 	"chaintoken": {module: []string{"guard", "pushdrop"}, tests: []string{"goldentest", "mint"}, sdk: true},
 	"chainview":  {module: []string{"nodeapi"}, sdk: true},
 	"acceptance": {module: []string{"chainview", "nodeapi", "publish"}, tests: []string{"goldentest", "testchain"}, sdk: true},
