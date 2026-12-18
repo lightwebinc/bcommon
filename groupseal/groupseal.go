@@ -23,10 +23,13 @@
 //	envelope = E || AES-256-GCM(key, nonce, plaintext, aad)   48 + len(plaintext)
 //
 // A 32-byte content key seals to exactly 80 bytes, the size of a BRC-2
-// wrap to a person (32-byte IV, 32-byte ciphertext, 16-byte tag), and the
-// bytes look alike: E is a uniformly distributed x-coordinate and the rest
-// is ciphertext. So a group's wrap reads as a person's, names no group,
-// epoch or sender, and needs no sender identity to open.
+// wrap to a person (32-byte IV, 32-byte ciphertext, 16-byte tag), so a
+// group's wrap fits where a person's does. It names no group, epoch or
+// sender, and needs no sender identity to open. It is not indistinguishable
+// from a person's wrap: E is always the x of a curve point, which a random
+// IV is only about half the time, so an observer of many wraps can tell
+// group wraps from person wraps. Hiding that would need an encoding such as
+// Elligator, which this envelope does not use.
 //
 // The context binds the envelope to one epoch of one group of one
 // organization: a member of another group, of another epoch or of another
@@ -34,13 +37,32 @@
 // binds it to whatever the application seals it for (a stream id, a
 // content commitment); it is not carried.
 //
+// The hall is bound as the caller passes it: callers pass borg's canonical
+// hall (borgrec.CheckHall: lowercase ASCII letters and single underscores,
+// a name, an underscore and a ten-letter suffix). This package checks only
+// its length, so that it stays free of borg's grammar.
+//
+// AES-GCM does not commit to its key: a malicious sealer can build one
+// envelope that opens, to different plaintexts, under two receiving keys or
+// two contexts. An application that seals a content key must check the
+// opened key against the content's published commitment (keyed's
+// commitment, BRC-369 section 2.2) before using it, as keyed.CheckOpened
+// does for a person's wrap.
+//
 // Opening needs the receiving private key d, which a member's borg client
 // derives from the epoch key outside its wallet's BRC-100 calls: d is not a
 // wallet key, and the open is one ECDH with it, with no BRC-42 derivation.
 //
-// Every key Seal uses is fresh. The nonce is derived, not drawn, which is
-// safe only because each envelope's key is derived from a fresh ephemeral
-// key: never seal twice under one ephemeral key (SealWith is for vectors).
+// The nonce is derived, not drawn, which is safe only because each
+// envelope's key comes from its own ephemeral key. Seal hedges that key, in
+// the manner of RFC 6979: e is HKDF of 32 fresh random bytes together with
+// the plaintext, the receiving key, the context and the aad, so a weak or
+// repeating random source still gives a different e for a different
+// envelope, and the same e only for the same envelope.
+//
+// The scalar multiplications are go-sdk's, whose timing is that of its
+// curve arithmetic for every caller in this library; nothing here adds a
+// secret-dependent branch.
 package groupseal
 
 import (
@@ -117,32 +139,52 @@ func (c Context) info() ([]byte, error) {
 	return binary.BigEndian.AppendUint32(b, c.Epoch), nil
 }
 
-// Seal seals plaintext to the receiving key r under ctx and aad, with an
-// ephemeral key drawn from rnd (crypto/rand when nil).
+// HedgeInfo is the HKDF info prefix of Seal's ephemeral scalar.
+const HedgeInfo = Domain + " ephemeral"
+
+// Seal seals plaintext to the receiving key r under ctx and aad. Its
+// ephemeral scalar is HKDF-SHA-256 with ikm 32 bytes read from rnd
+// (crypto/rand when nil) followed by the plaintext, salt compressed(r),
+// and info HedgeInfo || counter || context || aad, retried with the next
+// counter in the negligible case that the result is 0 or not below n.
 func Seal(rnd io.Reader, r *ec.PublicKey, ctx Context, aad, plaintext []byte) ([]byte, error) {
 	if rnd == nil {
 		rnd = rand.Reader
 	}
-	n := ec.S256().N
-	buf := make([]byte, 32)
-	for {
-		if _, err := io.ReadFull(rnd, buf); err != nil {
-			return nil, err
-		}
-		k := new(big.Int).SetBytes(buf)
-		if k.Sign() != 0 && k.Cmp(n) < 0 {
-			e, _ := ec.PrivateKeyFromBytes(buf)
-			return SealWith(e, r, ctx, aad, plaintext)
-		}
+	if r == nil || !r.Validate() {
+		return nil, ErrKey
 	}
-}
-
-// SealWith seals with the given ephemeral key. It is for test vectors: an
-// ephemeral key used twice reuses a GCM key and nonce.
-func SealWith(e *ec.PrivateKey, r *ec.PublicKey, ctx Context, aad, plaintext []byte) ([]byte, error) {
+	ci, err := ctx.info()
+	if err != nil {
+		return nil, err
+	}
 	if len(plaintext) == 0 || len(plaintext) > MaxPlain {
 		return nil, ErrPlain
 	}
+	fresh := make([]byte, 32, 32+len(plaintext))
+	if _, err := io.ReadFull(rnd, fresh); err != nil {
+		return nil, err
+	}
+	ikm := append(fresh, plaintext...)
+	n := ec.S256().N
+	for c := 0; c < 256; c++ {
+		info := append(append(append([]byte(HedgeInfo), byte(c)), ci...), aad...)
+		k, err := hkdf.Key(sha256.New, ikm, r.Compressed(), string(info), 32)
+		if err != nil {
+			return nil, err
+		}
+		if v := new(big.Int).SetBytes(k); v.Sign() != 0 && v.Cmp(n) < 0 {
+			e, _ := ec.PrivateKeyFromBytes(k)
+			return sealWith(e, r, ctx, aad, plaintext)
+		}
+	}
+	return nil, ErrKey
+}
+
+// sealWith seals with the given ephemeral key. An ephemeral key used twice
+// reuses a GCM key and nonce, so only Seal and the vector tests call it.
+// Seal has checked the plaintext's length.
+func sealWith(e *ec.PrivateKey, r *ec.PublicKey, ctx Context, aad, plaintext []byte) ([]byte, error) {
 	if e == nil || e.D == nil || e.D.Sign() == 0 || e.D.Cmp(ec.S256().N) >= 0 || r == nil || !r.Validate() {
 		return nil, ErrKey
 	}

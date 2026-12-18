@@ -2,7 +2,10 @@ package groupseal_test
 
 import (
 	"bytes"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -160,38 +163,70 @@ func TestFreshEphemeral(t *testing.T) {
 	}
 }
 
-// zeroThen yields 32 zero bytes, then 32 bytes of n's value, then a usable
-// scalar: Seal must skip zero and anything not below n.
-type zeroThen struct{ n int }
+// constant yields the same byte forever: a broken random source.
+type constant byte
 
-func (z *zeroThen) Read(p []byte) (int, error) {
-	z.n++
-	switch z.n {
-	case 1:
-		for i := range p {
-			p[i] = 0
-		}
-	case 2:
-		copy(p, ec.S256().N.FillBytes(make([]byte, 32)))
-	default:
-		for i := range p {
-			p[i] = 0x5a
-		}
+func (c constant) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(c)
 	}
 	return len(p), nil
 }
 
-func TestSealSkipsUnusableScalars(t *testing.T) {
+// hedged computes Seal's ephemeral scalar for counter 0 from the
+// documented rule, with stdlib HKDF alone.
+func hedged(t *testing.T, fresh []byte, r *ec.PublicKey, ctx groupseal.Context, aad, pt []byte) *ec.PrivateKey {
+	t.Helper()
+	ci := []byte{byte(len(ctx.Hall))}
+	ci = append(ci, ctx.Hall...)
+	ci = append(ci, ctx.Origin[:]...)
+	ci = append(ci, ctx.Group[:]...)
+	ci = binary.BigEndian.AppendUint32(ci, ctx.Epoch)
+	info := append(append([]byte(groupseal.HedgeInfo+"\x00"), []byte(groupseal.Domain)...), ci...)
+	info = append(info, aad...)
+	k, err := hkdf.Key(sha256.New, append(append([]byte{}, fresh...), pt...), r.Compressed(), string(info), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := ec.PrivateKeyFromBytes(k)
+	return e
+}
+
+func TestSealHedgesEphemeral(t *testing.T) {
 	d, _ := ec.NewPrivateKey()
-	r := &zeroThen{}
-	env, err := groupseal.Seal(r, d.PubKey(), testCtx(), nil, []byte("k"))
-	if err != nil || r.n != 3 {
-		t.Fatalf("seal: %v after %d draws", err, r.n)
+	c := testCtx()
+	aad := []byte("stream")
+	env, err := groupseal.Seal(constant(0x5a), d.PubKey(), c, aad, []byte("k"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	want, _ := groupseal.SealWith(priv(t, "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"), d.PubKey(), testCtx(), nil, []byte("k"))
+	want, _ := groupseal.SealWith(hedged(t, bytes.Repeat([]byte{0x5a}, 32), d.PubKey(), c, aad, []byte("k")), d.PubKey(), c, aad, []byte("k"))
 	if !bytes.Equal(env, want) {
-		t.Fatal("seal did not use the first usable scalar")
+		t.Fatal("seal's ephemeral is not the documented hedge")
 	}
+	// A repeating random source still gives a new ephemeral for a new
+	// plaintext, receiving key, context or aad.
+	e2, _ := ec.NewPrivateKey()
+	other := c
+	other.Epoch++
+	for name, got := range map[string][]byte{
+		"plaintext": must(groupseal.Seal(constant(0x5a), d.PubKey(), c, aad, []byte("j"))),
+		"key":       must(groupseal.Seal(constant(0x5a), e2.PubKey(), c, aad, []byte("k"))),
+		"context":   must(groupseal.Seal(constant(0x5a), d.PubKey(), other, aad, []byte("k"))),
+		"aad":       must(groupseal.Seal(constant(0x5a), d.PubKey(), c, nil, []byte("k"))),
+		"fresh":     must(groupseal.Seal(constant(0x5b), d.PubKey(), c, aad, []byte("k"))),
+	} {
+		if bytes.Equal(got[:32], env[:32]) {
+			t.Errorf("%s: same ephemeral", name)
+		}
+	}
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
 }
 
 func TestRefusals(t *testing.T) {
