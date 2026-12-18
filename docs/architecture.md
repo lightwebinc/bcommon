@@ -60,6 +60,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `sanitize` | none | no |
 | 0 | `homelock` | none | no |
 | 0 | `keyed` | none | yes |
+| 0 | `groupseal` | none | yes |
 | 0 | `testchain` | none | yes |
 | 0 | `module` | none | yes |
 | 1 | `jsonwallet` | `wirewallet` | yes |
@@ -136,10 +137,10 @@ The graph is shallow on purpose. `mint` takes every lock script and every
 unlocker as a parameter, so it needs neither `pushdrop` nor `carrier`, and
 `producer` takes the funding lock the same way, so it needs neither either.
 `termsafe`, `sanitize` and `homelock` import only the standard library. `record` reads bytes and
-needs no SDK. `keyed` and `testchain` stand on go-sdk alone: the stand-in
+needs no SDK. `keyed`, `groupseal` and `testchain` stand on go-sdk alone: the stand-in
 chain serves the wire formats the clients read without importing a client,
 so a test of a client is a test against something it shares no code with.
-`TestLayers` holds `record`, `keyed`, `chaintoken`, `chainview`, `acceptance`,
+`TestLayers` holds `record`, `keyed`, `groupseal`, `chaintoken`, `chainview`, `acceptance`,
 `testchain`, `sanitize`, `payee`, `payeecmd`, `unicast`, `heldpay`, `resolve`, `commit`, `chirp`, `feepolicy` and `homelock` to these edges, tests included.
 `hostset` repeats `resolve`'s same-origin redirect rule rather than importing
 it, so that neither package depends on the other. `headers` speaks the

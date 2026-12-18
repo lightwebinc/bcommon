@@ -1,0 +1,313 @@
+{
+  "note": "Envelope = E || AES-256-GCM(key, nonce, plaintext, aad); E = x(e*G), lifted by the opener to either point; key||nonce = HKDF-SHA-256(ikm x(e*R), salt E || compressed(R), info domain || len(hall) || hall || origin || group || epoch BE32), 44 bytes",
+  "domain": "bcommon group seal v1",
+  "seals": [
+    {
+      "name": "content key, ephemeral y even",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "receivingHex": "0265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "plaintextHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c33",
+      "ephemeralHex": "7777777777777777777777777777777777777777777777777777777777777701",
+      "infoHex": "62636f6d6d6f6e2067726f7570207365616c2076310461636d65a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3101112131415161718191a1b1c1d1e1f00000007",
+      "saltHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc20265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "sharedXHex": "45d227c6155374bc187ad392a1deffaa62513b51340fa1be5a63c4ca1f325b97",
+      "okmHex": "e82853b1d1a73dd89e9dc3b8c044ada01b32b0f48d0813f968dbd2c594bc4c81f7aa6fa0048481b01681cb55",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313"
+    },
+    {
+      "name": "content key, ephemeral y odd",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "receivingHex": "0265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "plaintextHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c33",
+      "ephemeralHex": "7777777777777777777777777777777777777777777777777777777777777702",
+      "infoHex": "62636f6d6d6f6e2067726f7570207365616c2076310461636d65a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3101112131415161718191a1b1c1d1e1f00000007",
+      "saltHex": "af2184ebe27f002fd5a458ea4d0acf41d8d442239bea0023ef117ca93963af150265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "sharedXHex": "fd36c8ebf3e7ea903f305fe4a83e4d85b060b45ce57dcb1bd22e5c949cab0cdc",
+      "okmHex": "6210b220830ea6c50452e9e3e2933dba9090e2e600aeea37a0f04dd4b7886dab5ac027dfb26df250b3aba280",
+      "envelopeHex": "af2184ebe27f002fd5a458ea4d0acf41d8d442239bea0023ef117ca93963af156d6be154564f063ecc3d1b4705f6ac2bc740ba6d150f7f66f94ddc9736b83fa254373282bf2ed7d997d675fdb5a1f677"
+    },
+    {
+      "name": "content key, no aad",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "receivingHex": "0265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "",
+      "plaintextHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c33",
+      "ephemeralHex": "7777777777777777777777777777777777777777777777777777777777777701",
+      "infoHex": "62636f6d6d6f6e2067726f7570207365616c2076310461636d65a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3101112131415161718191a1b1c1d1e1f00000007",
+      "saltHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc20265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "sharedXHex": "45d227c6155374bc187ad392a1deffaa62513b51340fa1be5a63c4ca1f325b97",
+      "okmHex": "e82853b1d1a73dd89e9dc3b8c044ada01b32b0f48d0813f968dbd2c594bc4c81f7aa6fa0048481b01681cb55",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa3bb385ce25f7d72f200684b3f24015bd2"
+    },
+    {
+      "name": "content key, another context",
+      "receivingPrivHex": "2222222222222222222222222222222222222222222222222222222222222202",
+      "receivingHex": "038ca54a2ec055a7422ff3b6f5d5ab545c049851d1b702f576b1a7e3b490b668e8",
+      "context": {
+        "hall": "a-much-longer-hall-name",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 4294967294
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "plaintextHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c33",
+      "ephemeralHex": "7777777777777777777777777777777777777777777777777777777777777701",
+      "infoHex": "62636f6d6d6f6e2067726f7570207365616c20763117612d6d7563682d6c6f6e6765722d68616c6c2d6e616d65a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3101112131415161718191a1b1c1d1e1ffffffffe",
+      "saltHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc2038ca54a2ec055a7422ff3b6f5d5ab545c049851d1b702f576b1a7e3b490b668e8",
+      "sharedXHex": "c151e0a1db3d48542a0ad817c105b05fcb2d6cdc56edb2adb6f0229bf7139d59",
+      "okmHex": "6dd4886590d617796590a1a9cc9a9264d14e8e1eeb941b16e65c3807df4503ec2cb5d71f4a56b06b13744261",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc23321b21e7e34142a44d029e1e3ec4a0a3b92ed35a3f2d39bcb9411721ec8e97e801d1738a6876008f406bc19d43357cf"
+    },
+    {
+      "name": "one byte",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "receivingHex": "0265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "plaintextHex": "42",
+      "ephemeralHex": "7777777777777777777777777777777777777777777777777777777777777701",
+      "infoHex": "62636f6d6d6f6e2067726f7570207365616c2076310461636d65a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3101112131415161718191a1b1c1d1e1f00000007",
+      "saltHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc20265666e237a1523e156fddf24b8335f658f90e21330775a679b33b65fbaa38e38",
+      "sharedXHex": "45d227c6155374bc187ad392a1deffaa62513b51340fa1be5a63c4ca1f325b97",
+      "okmHex": "e82853b1d1a73dd89e9dc3b8c044ada01b32b0f48d0813f968dbd2c594bc4c81f7aa6fa0048481b01681cb55",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc21ff385049a1778bf7c88bed813a89d2969"
+    }
+  ],
+  "opens": [
+    {
+      "name": "opens",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "",
+      "plaintextHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c33"
+    },
+    {
+      "name": "ephemeral y odd opens",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "af2184ebe27f002fd5a458ea4d0acf41d8d442239bea0023ef117ca93963af156d6be154564f063ecc3d1b4705f6ac2bc740ba6d150f7f66f94ddc9736b83fa254373282bf2ed7d997d675fdb5a1f677",
+      "refusal": "",
+      "plaintextHex": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c33"
+    },
+    {
+      "name": "another receiving key",
+      "receivingPrivHex": "2222222222222222222222222222222222222222222222222222222222222202",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "another hall",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acmf",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "another origin",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a2",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "another group",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "111112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "another epoch",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 8
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "another aad",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646565",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "ephemeral byte changed",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "834398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "ciphertext byte changed",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443c14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "tag byte changed",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458312",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "79 bytes",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d84583",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "48 bytes, empty plaintext",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "824398a01a2ecd3553aa833574b540fd7cbead68c1c25b0f47cde96f3322ddc201ee6843d27777443d14aa51d366aae1",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "ephemeral x not on the curve",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "000000000000000000000000000000000000000000000000000000000000000001ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    },
+    {
+      "name": "ephemeral x above the field prime",
+      "receivingPrivHex": "1111111111111111111111111111111111111111111111111111111111111101",
+      "context": {
+        "hall": "acme",
+        "originHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3",
+        "groupHex": "101112131415161718191a1b1c1d1e1f",
+        "epoch": 7
+      },
+      "aadHex": "626565666361742073747265616d2030313233343536373839616263646566",
+      "envelopeHex": "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc3001ee6843d27777443d14aa51d366aae1613ff0c9e9a65a76c7d57b7604814fa34736a5e5faf21e427d7afac5d8458313",
+      "refusal": "not-for-you",
+      "plaintextHex": ""
+    }
+  ]
+}
