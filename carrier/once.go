@@ -15,8 +15,6 @@ import (
 	sdkpushdrop "github.com/bsv-blockchain/go-sdk/transaction/template/pushdrop"
 	"github.com/bsv-blockchain/go-sdk/util"
 	"github.com/bsv-blockchain/go-sdk/wallet"
-
-	"github.com/lightwebinc/bcommon/pushdrop"
 )
 
 // Once is a carrier minted without ever holding its payload in one buffer of its own: the payload is
@@ -72,8 +70,16 @@ func MintOnce(ctx context.Context, w wallet.Interface, originator string, p Para
 	if n <= 1 {
 		return nil, errors.New("carrier: MintOnce needs a payload of two bytes or more (use Mint)")
 	}
+	// Minting checks the key only for a named funding derivation: on the
+	// default path the signing key is the tree's own, and the check would
+	// cost a wallet call per carrier. SweepAt always checks.
+	if err := p.checkMintFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
+		return nil, err
+	}
 	d := p.Derivation
-	args := wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: pushdrop.Anyone()}
+	args := wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: d.Party()}
+	fd := p.FundingDerivation()
+	fargs := wallet.EncryptionArgs{ProtocolID: fd.Protocol, KeyID: fd.KeyID, Counterparty: fd.Party()}
 	pub, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: args, ForSelf: util.BoolPtr(true)}, originator)
 	if err != nil {
 		return nil, err
@@ -116,7 +122,7 @@ func MintOnce(ctx context.Context, w wallet.Interface, originator string, p Para
 	// (no output: SourceOutHash and SequenceHash read only the inputs).
 	shape := transaction.NewTransaction()
 	shape.LockTime = LockTime
-	shape.AddInputFromTx(funding, vout, d.Unlocker(ctx, w, originator))
+	shape.AddInputFromTx(funding, vout, fd.Unlocker(ctx, w, originator))
 	shape.Inputs[0].SequenceNumber = Sequence
 	in := shape.Inputs[0]
 	code := *in.SourceTxScript()
@@ -139,7 +145,7 @@ func MintOnce(ctx context.Context, w wallet.Interface, originator string, p Para
 	pre = binary.LittleEndian.AppendUint32(pre, uint32(flag))
 	digest := sha256.Sum256(pre)
 	digest = sha256.Sum256(digest[:])
-	isig, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{EncryptionArgs: args, HashToDirectlySign: digest[:]}, originator)
+	isig, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{EncryptionArgs: fargs, HashToDirectlySign: digest[:]}, originator)
 	if err != nil {
 		return nil, err
 	}

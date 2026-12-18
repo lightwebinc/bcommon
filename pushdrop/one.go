@@ -29,7 +29,7 @@ func (d Derivation) LockOne(ctx context.Context, w wallet.Interface, originator 
 	if len(field) <= 1 {
 		return d.Lock(ctx, w, originator, [][]byte{field}, true)
 	}
-	args := wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: Anyone()}
+	args := wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: d.Party()}
 	pub, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: args, ForSelf: util.BoolPtr(true)}, originator)
 	if err != nil {
 		return nil, err

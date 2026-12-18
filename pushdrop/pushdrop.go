@@ -2,11 +2,18 @@
 // outputs under, and the tagged PushDrop those outputs carry: a leading tag
 // field, the application's own fields, and the wallet's signature over them.
 //
-// Every derivation here is counterparty Anyone with forSelf=true. Measured at
+// A derivation is counterparty Anyone with forSelf=true unless it names a
+// counterparty (Derivation.Counterparty, below). Measured at
 // go-sdk v1.5.2 (the key deriver is unchanged through v1.7.11), that is the only setting under which a reader holding just
 // the identity key can recompute the locking key AND the embedded signature
 // verifies under it, so a reader checks an output without asking its
 // producer anything.
+//
+// A derivation that names a counterparty locks to a key only that
+// counterparty can recompute (BRC-42 between the two identities): the
+// owner's wallet with counterparty Other and forSelf=true, the
+// counterparty's wallet with the owner as counterparty and forSelf=false.
+// No third party can tie such an output to either identity.
 //
 // A Derivation is frozen at an application's first mint: the protocol and key
 // id are hashed into every derived key (BRC-43), so changing either orphans
@@ -23,6 +30,7 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	sdkpushdrop "github.com/bsv-blockchain/go-sdk/transaction/template/pushdrop"
+	"github.com/bsv-blockchain/go-sdk/util"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 )
 
@@ -32,10 +40,23 @@ import (
 type Derivation struct {
 	Protocol wallet.Protocol
 	KeyID    string
+	// Counterparty, when set, is the one identity the key is derived
+	// with in place of Anyone: an output locked under it is recognized by
+	// that identity alone (ReaderLockingKey), not by ExpectedLockingKey.
+	Counterparty *ec.PublicKey
 }
 
 // ErrDerivation is what Validate refuses a derivation with.
 var ErrDerivation = errors.New("pushdrop: invalid derivation")
+
+// ErrNamed is ExpectedLockingKey asked for a derivation that names a
+// counterparty: only that counterparty's private key recomputes the key
+// (ReaderLockingKey).
+var ErrNamed = errors.New("pushdrop: the derivation names a counterparty; only it can recompute the key")
+
+// ErrNotCounterparty is ReaderLockingKey asked of a wallet that is not the
+// derivation's counterparty.
+var ErrNotCounterparty = errors.New("pushdrop: the wallet is not the derivation's counterparty")
 
 // The SDK's bounds, in bytes as it measures them.
 const (
@@ -89,6 +110,9 @@ func (d Derivation) Validate() error {
 	if strings.HasSuffix(name, " protocol") {
 		return fmt.Errorf("%w: protocol name %q ends in \" protocol\"", ErrDerivation, name)
 	}
+	if c := d.Counterparty; c != nil && (c.X == nil || c.Y == nil || !ec.S256().IsOnCurve(c.X, c.Y)) {
+		return fmt.Errorf("%w: the counterparty is not a point on the curve", ErrDerivation)
+	}
 	return nil
 }
 
@@ -97,6 +121,50 @@ func (d Derivation) Validate() error {
 // CreateSignature default it differently) and is never passed.
 func Anyone() wallet.Counterparty {
 	return wallet.Counterparty{Type: wallet.CounterpartyTypeAnyone}
+}
+
+// Party is the counterparty the owner's wallet derives d with: Anyone, or
+// the named counterparty when d names one.
+func (d Derivation) Party() wallet.Counterparty {
+	if d.Counterparty == nil {
+		return Anyone()
+	}
+	return wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: d.Counterparty}
+}
+
+// ReaderLockingKey is the named counterparty's side of a derivation that
+// names one: the key owner's wallet locks to under d, computed by the
+// counterparty's wallet w (counterparty owner, forSelf=false). w must be
+// d.Counterparty's wallet (ErrNotCounterparty): any other wallet derives a
+// key nothing was locked to, which would read as "not ours" rather than as
+// the wrong question. A derivation naming no counterparty is answered by
+// ExpectedLockingKey, so it is refused here.
+func (d Derivation) ReaderLockingKey(ctx context.Context, w wallet.Interface, originator string, owner *ec.PublicKey) (*ec.PublicKey, error) {
+	if w == nil {
+		return nil, errors.New("pushdrop: nil wallet")
+	}
+	if owner == nil {
+		return nil, errors.New("pushdrop: nil owner key")
+	}
+	if d.Counterparty == nil {
+		return nil, errors.New("pushdrop: the derivation names no counterparty (use ExpectedLockingKey)")
+	}
+	id, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	if err != nil {
+		return nil, err
+	}
+	if id.PublicKey == nil || !id.PublicKey.IsEqual(d.Counterparty) {
+		return nil, ErrNotCounterparty
+	}
+	res, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{
+		EncryptionArgs: wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID,
+			Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: owner}},
+		ForSelf: util.BoolPtr(false),
+	}, originator)
+	if err != nil {
+		return nil, err
+	}
+	return res.PublicKey, nil
 }
 
 // ExpectedLockingKey is the reader's side of the derivation: from the anyone
@@ -109,6 +177,9 @@ func Anyone() wallet.Counterparty {
 func (d Derivation) ExpectedLockingKey(identity *ec.PublicKey) (*ec.PublicKey, error) {
 	if identity == nil {
 		return nil, errors.New("pushdrop: nil identity key")
+	}
+	if d.Counterparty != nil {
+		return nil, ErrNamed
 	}
 	if d.Validate() == nil {
 		if k, ok := anyoneChild(identity, d.invoice()); ok {
@@ -138,7 +209,7 @@ func (d Derivation) Lock(ctx context.Context, w wallet.Interface, originator str
 		fresh[i] = append([]byte(nil), f...)
 	}
 	pd := &sdkpushdrop.PushDrop{Wallet: w, Originator: originator}
-	return pd.Lock(ctx, fresh, d.Protocol, d.KeyID, Anyone(), true, sign, sdkpushdrop.LockBefore)
+	return pd.Lock(ctx, fresh, d.Protocol, d.KeyID, d.Party(), true, sign, sdkpushdrop.LockBefore)
 }
 
 // Unlocker returns the template that spends an output Lock locked under d,
@@ -147,5 +218,5 @@ func (d Derivation) Lock(ctx context.Context, w wallet.Interface, originator str
 // an int and its EstimateLength takes nothing), so Template adapts it.
 func (d Derivation) Unlocker(ctx context.Context, w wallet.Interface, originator string) Template {
 	pd := &sdkpushdrop.PushDrop{Wallet: w, Originator: originator}
-	return Template{U: pd.Unlock(ctx, d.Protocol, d.KeyID, Anyone(), wallet.SignOutputsAll, false)}
+	return Template{U: pd.Unlock(ctx, d.Protocol, d.KeyID, d.Party(), wallet.SignOutputsAll, false)}
 }

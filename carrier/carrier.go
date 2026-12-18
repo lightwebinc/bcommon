@@ -34,6 +34,7 @@ import (
 	hash "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/util"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bcommon/guard"
@@ -79,8 +80,15 @@ var (
 // what a reader accepts and how it reports a refusal; nothing minted holds
 // them.
 type Params struct {
-	// Derivation locks the record output and the funding outputs.
+	// Derivation locks the record output, and the funding outputs unless
+	// Funding is set.
 	Derivation pushdrop.Derivation
+	// Funding, when set, locks the funding outputs and signs their spend
+	// in place of Derivation: a derivation naming a counterparty makes
+	// funding only that counterparty recognizes (postage made out to one
+	// reader, which finds it with ReaderLockingKey). The record output
+	// stays under Derivation, so any reader still checks it.
+	Funding *pushdrop.Derivation
 	// FundingTag is the one field of a funding output.
 	FundingTag []byte
 	// ValidatePayload runs first inside Validate, before the finality checks,
@@ -91,6 +99,58 @@ type Params struct {
 	// ErrIdentity is the sentinel an identity-parse failure wraps; nil means
 	// ErrIdentity.
 	ErrIdentity error
+}
+
+// ErrFundingKey is a funding output whose locking key is not the one the
+// wallet derives under the funding derivation: signing it would produce a
+// signature that does not unlock it, or one under the wrong key.
+var ErrFundingKey = errors.New("carrier: the funding output is not locked to the wallet's funding key")
+
+// checkFunding validates Params.Funding (pushdrop.ErrDerivation) and, for
+// each script given, that it is locked to the key w derives under the
+// funding derivation (ErrFundingKey). It runs before anything is signed.
+func (p Params) checkFunding(ctx context.Context, w wallet.Interface, originator string, locks ...*script.Script) error {
+	fd := p.FundingDerivation()
+	if p.Funding != nil {
+		if err := p.Funding.Validate(); err != nil {
+			return fmt.Errorf("carrier: funding derivation: %w", err)
+		}
+	}
+	if len(locks) == 0 {
+		return nil
+	}
+	res, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{
+		EncryptionArgs: wallet.EncryptionArgs{ProtocolID: fd.Protocol, KeyID: fd.KeyID, Counterparty: fd.Party()},
+		ForSelf:        util.BoolPtr(true),
+	}, originator)
+	if err != nil {
+		return err
+	}
+	for i, s := range locks {
+		d := pushdrop.Loose(s)
+		if d == nil || d.LockingPublicKey == nil || !d.LockingPublicKey.IsEqual(res.PublicKey) {
+			return fmt.Errorf("%w (input %d)", ErrFundingKey, i)
+		}
+	}
+	return nil
+}
+
+// checkMintFunding is checkFunding for a mint: it validates Funding and
+// checks the key only when Funding is set.
+func (p Params) checkMintFunding(ctx context.Context, w wallet.Interface, originator string, lock *script.Script) error {
+	if p.Funding == nil {
+		return nil
+	}
+	return p.checkFunding(ctx, w, originator, lock)
+}
+
+// FundingDerivation is the derivation funding outputs are locked and spent
+// under: Funding when set, else Derivation.
+func (p Params) FundingDerivation() pushdrop.Derivation {
+	if p.Funding != nil {
+		return *p.Funding
+	}
+	return p.Derivation
 }
 
 // Classify reports whether a PushDrop's first field is the application's
@@ -339,6 +399,12 @@ func Mint(ctx context.Context, w wallet.Interface, originator string, p Params, 
 	if funding == nil || uint64(vout) >= uint64(len(funding.Outputs)) {
 		return nil, errors.New("carrier: funding output out of range")
 	}
+	// Minting checks the key only for a named funding derivation: on the
+	// default path the signing key is the tree's own, and the check would
+	// cost a wallet call per carrier. SweepAt always checks.
+	if err := p.checkMintFunding(ctx, w, originator, funding.Outputs[vout].LockingScript); err != nil {
+		return nil, err
+	}
 	// The payload is copied once, into the locking script (LockOne), and
 	// the input signed with hashOutputs streamed over that script
 	// (signCarrier): the transaction is byte for byte what Lock and the
@@ -349,10 +415,11 @@ func Mint(ctx context.Context, w wallet.Interface, originator string, p Params, 
 	}
 	tx := transaction.NewTransaction()
 	tx.LockTime = LockTime
-	tx.AddInputFromTx(funding, vout, p.Derivation.Unlocker(ctx, w, originator))
+	fd := p.FundingDerivation()
+	tx.AddInputFromTx(funding, vout, fd.Unlocker(ctx, w, originator))
 	tx.Inputs[0].SequenceNumber = Sequence
 	tx.AddOutput(&transaction.TransactionOutput{Satoshis: funding.Outputs[vout].Satoshis, LockingScript: lock})
-	if err := signCarrier(ctx, w, originator, p.Derivation, tx); err != nil {
+	if err := signCarrier(ctx, w, originator, fd, tx); err != nil {
 		return nil, err
 	}
 	return tx, nil
@@ -371,7 +438,10 @@ func FundingLock(ctx context.Context, w wallet.Interface, originator string, p P
 	if len(p.FundingTag) == 0 {
 		return nil, errors.New("carrier: empty funding tag")
 	}
-	return p.Derivation.Lock(ctx, w, originator, [][]byte{p.FundingTag}, false)
+	if err := p.checkFunding(ctx, w, originator); err != nil {
+		return nil, err
+	}
+	return p.FundingDerivation().Lock(ctx, w, originator, [][]byte{p.FundingTag}, false)
 }
 
 // DecodeFunding reports whether s is a funding output under tag and returns
@@ -429,6 +499,16 @@ func SweepAt(ctx context.Context, w wallet.Interface, originator string, p Param
 	if fee != nil && (uint64(feeVout) >= uint64(len(fee.Outputs)) || feeUnlocker == nil) {
 		return nil, errors.New("carrier: fee input out of range or unsigned")
 	}
+	locks := make([]*script.Script, 0, len(vouts))
+	for _, v := range vouts {
+		if uint64(v) >= uint64(len(tree.Outputs)) {
+			return nil, fmt.Errorf("carrier: sweep output %d out of range", v)
+		}
+		locks = append(locks, tree.Outputs[v].LockingScript)
+	}
+	if err := p.checkFunding(ctx, w, originator, locks...); err != nil {
+		return nil, err
+	}
 	tombstone, err := FundingLock(ctx, w, originator, p)
 	if err != nil {
 		return nil, err
@@ -444,7 +524,7 @@ func SweepAt(ctx context.Context, w wallet.Interface, originator string, p Param
 			if uint64(v) >= uint64(len(tree.Outputs)) {
 				return nil, fmt.Errorf("carrier: sweep output %d out of range", v)
 			}
-			tx.AddInputFromTx(tree, v, p.Derivation.Unlocker(ctx, w, originator))
+			tx.AddInputFromTx(tree, v, p.FundingDerivation().Unlocker(ctx, w, originator))
 			swept += tree.Outputs[v].Satoshis
 		}
 		if fee != nil {

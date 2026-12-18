@@ -64,7 +64,7 @@ func signCarrier(ctx context.Context, w wallet.Interface, originator string, d p
 	digest = sha256.Sum256(digest[:])
 
 	sig, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{
-		EncryptionArgs:     wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: pushdrop.Anyone()},
+		EncryptionArgs:     wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: d.Party()},
 		HashToDirectlySign: digest[:],
 	}, originator)
 	if err != nil {
