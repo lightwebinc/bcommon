@@ -1,0 +1,26 @@
+{
+  "comment": "borg principal vectors, version 2 (bcommon docs/principal.md). Wallets are BRC-100 wallets whose root private key is given; HMACs are BRC-100 createHmac, protocol [2, \"borg principal hall\"], key id the name, counterparty self, data \"borg principal hall v2\\n\"; labels are context keys (docs/context-keys.md).",
+  "suffix": [
+    {"blocks": ["69d938611ab9429621958fbc302bc74b263aff3fd016f7e2710860ab35cc693e"], "suffix": "bjetadouht"},
+    {"blocks": ["eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff00191a3334e9eaeaeaea", "4e4f5051525354eaff0102"], "suffix": "azazazabcd"},
+    {"blocks": ["0019"], "suffix": null}
+  ],
+  "principals": [
+    {"root": "0000000000000000000000000000000000000000000000000000000000000001", "name": "default",
+     "hmac": "69d938611ab9429621958fbc302bc74b263aff3fd016f7e2710860ab35cc693e", "hall": "org_bjetadouht",
+     "principal": "0288d2c1bd4b89fcdabe264f759d7796e8f9a1b978567df2bb635fa1320bb89ca0",
+     "recovery": "02124580690c4c1206493eb4b548284310d374ccd781511d3029d03a1755205620"},
+    {"root": "0000000000000000000000000000000000000000000000000000000000000001", "name": "work",
+     "hmac": "1c185e71c026663fa6006f5abdd27d7400b640917dbd9abc82b48b1c0851b968", "hall": "org_cyqjkmylka",
+     "principal": "0383f594158564b58f44f599d34cdf5b8d4d4f4d83422ed81307c16d56bd795238",
+     "recovery": "0266c2dd7816023c608eb748ef6dab53f6539f4780d5e0ab53e7b32cd78d7fd39b"},
+    {"root": "4242424242424242424242424242424242424242424242424242424242424242", "name": "default",
+     "hmac": "b801f4e02422ec82e9bc8da52a9c71cd4cbb94ec909e3352d45dbb98db0d0e69", "hall": "org_cbqkiazglj",
+     "principal": "0308ce8eb3518dc5917647e20425d31e026422d061177103a73fbaebe59d14ed39",
+     "recovery": "033509c984f3e5ed106b155430f14c0d7582aa0bc8e949a78fe457f368e0a6ec0f"},
+    {"root": "4242424242424242424242424242424242424242424242424242424242424242", "name": "work",
+     "hmac": "b2eeac72365c0b9b89c1bc9feb788009db7436c473849cef1c611853dc42cf75", "hall": "org_wqkcolzhlg",
+     "principal": "03e6f2baf0975cb24e14989b74ffbd12dc3eb35bbf140f959696f50b658cb3023d",
+     "recovery": "023f7ec9f9a45a23733704f16fb33ca69cda276b547207b829d9520402bab01008"}
+  ]
+}
