@@ -31,6 +31,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -52,8 +53,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
-
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/testchain"
 )
 
@@ -238,6 +238,10 @@ func (j *journaled) replay(path string) error {
 	return nil
 }
 
+// maxTx bounds a transaction the journal reads: the chain's broadcaster
+// takes at most 8 MiB.
+const maxTx = 8 << 20
+
 // noteSent records the transaction a sendrawtransaction line sends.
 func (j *journaled) noteSent(line []byte) {
 	var call struct {
@@ -248,8 +252,10 @@ func (j *journaled) noteSent(line []byte) {
 		return
 	}
 	if s, ok := call.Params[0].(string); ok {
-		if tx, err := transaction.NewTransactionFromHex(s); err == nil {
-			j.sent[tx.TxID().String()] = true
+		if b, err := hex.DecodeString(s); err == nil {
+			if tx, err := guard.ParseTransaction(b, maxTx); err == nil {
+				j.sent[tx.TxID().String()] = true
+			}
 		}
 	}
 }
@@ -271,7 +277,11 @@ func (j *journaled) broadcastLine(body []byte, rec *httptest.ResponseRecorder) [
 	if json.Unmarshal(rec.Body.Bytes(), &st) != nil || st.TxStatus == "" || st.TxStatus == "REJECTED" {
 		return nil
 	}
-	tx, err := transaction.NewTransactionFromBytes(body)
+	raw, err := guard.RawTransaction(body, maxTx)
+	if err != nil {
+		return nil
+	}
+	tx, err := guard.ParseTransaction(raw, maxTx)
 	if err != nil {
 		return nil
 	}
