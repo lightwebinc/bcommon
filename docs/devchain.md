@@ -92,6 +92,7 @@ $ devchain fund -wallet http://127.0.0.1:3301
 The wallet then broadcasts to `/arcade/tx`, the chain mines each
 transaction as it takes it, and the wallet's monitor collects the proof
 from `/arcade/tx/{txid}` and marks the action completed at its next proof
-check (a minute). The wallet's broadcasts go to `/arcade`, not `/rpc`, so
-a journal does not hold them: a chain restarted from its journal has the
-funding payments and not what the wallet spent since.
+check (a minute). A chain run with `-journal` also keeps each transaction
+the broadcaster took, as the same transaction sent by RPC, so a chain
+restarted from its journal holds what the wallet spent as well as what
+`fund` paid.
