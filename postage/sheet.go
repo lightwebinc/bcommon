@@ -1,0 +1,176 @@
+package postage
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/lightwebinc/bcommon/carrier"
+	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/verify"
+)
+
+// Sheet is a sheet a door checked once and holds, so a carrier on one of
+// its stamps is checked with no question to the header source (CheckOn).
+// It is safe for concurrent use.
+//
+// A held sheet is not proven again: a door that must follow a reorg drops
+// its sheets when its header source reports one, and asks for them again.
+// Each CheckOn still hashes the sheet to run the carrier's script, so its
+// cost grows with the sheet; Verifier.MaxBytes bounds both.
+type Sheet struct {
+	tx     *transaction.Transaction
+	id     chainhash.Hash
+	height uint32
+	stamps []uint32
+}
+
+// ID is the sheet's txid.
+func (s *Sheet) ID() chainhash.Hash { return s.id }
+
+// Height is the block the sheet was proven in.
+func (s *Sheet) Height() uint32 { return s.height }
+
+// Stamps are the sheet's outputs that are stamps of the profile at or
+// above the door's floor, in output order. Whose they are is known only
+// when a carrier names its minter.
+func (s *Sheet) Stamps() []uint32 { return append([]uint32(nil), s.stamps...) }
+
+func refuseSheet(c verify.Code, format string, args ...any) (*Sheet, verify.Code, string) {
+	return nil, c, fmt.Sprintf(format, args...)
+}
+
+func (v *Verifier) bound() int {
+	if v.MaxBytes > 0 {
+		return v.MaxBytes
+	}
+	return DefaultMaxBytes
+}
+
+func (p Profile) complete() bool {
+	return p.Classify != nil && p.IdentityOf != nil && p.Carrier.ValidatePayload != nil && len(p.Carrier.FundingTag) != 0
+}
+
+// AddSheet checks a sheet once, handed over as Atomic BEEF holding the
+// sheet alone with its own Merkle path: steps 1, 7 (the record's floor), 8
+// and 9 of the order, for the sheet. It holds at least one stamp of the
+// profile at or above the door's floor. The Sheet it returns is what
+// CheckOn checks a carrier against.
+func (v *Verifier) AddSheet(ctx context.Context, proof []byte, p Profile) (*Sheet, verify.Code, string) {
+	if !p.complete() {
+		return refuseSheet(verify.Error, "%v", errIncomplete)
+	}
+	if v.Headers == nil {
+		return refuseSheet(verify.Error, "no header source")
+	}
+	bound := v.bound()
+	if len(proof) > bound {
+		return refuseSheet(verify.RefusedDecode, "the sheet's proof is %d bytes, over %d", len(proof), bound)
+	}
+	if len(proof) < 4 || binary.LittleEndian.Uint32(proof) != atomicVersion {
+		return refuseSheet(verify.RefusedDecode, "the sheet's proof is not Atomic BEEF")
+	}
+	beef, tx, txid, err := guard.ParseBEEFWithin(proof, bound, proofLimits)
+	if err != nil || tx == nil || txid == nil {
+		return refuseSheet(verify.RefusedDecode, "the sheet's proof does not parse: %v", err)
+	}
+	if tx.MerklePath == nil {
+		return refuseSheet(verify.RefusedBump, "the sheet %s carries no Merkle path of its own: it was never mined, or its proof was left out", txid)
+	}
+	if n, b := len(beef.Transactions), len(beef.BUMPs); n != 1 || b != 1 {
+		return refuseSheet(verify.RefusedDecode, "the sheet's proof holds %d transactions and %d Merkle paths, not one and one", n, b)
+	}
+	var stamps []uint32
+	var under bool
+	for i, out := range tx.Outputs {
+		if out == nil {
+			continue
+		}
+		if _, ok := carrier.DecodeFunding(out.LockingScript, p.Carrier.FundingTag); !ok {
+			continue
+		}
+		if out.Satoshis < v.Policy.MinValue {
+			under = true
+			continue
+		}
+		stamps = append(stamps, uint32(i)) //nolint:gosec // bounded by the output count
+	}
+	switch {
+	case len(stamps) == 0 && under:
+		return refuseSheet(verify.RefusedValue, "every stamp on the sheet is worth less than this door's floor of %d sat", v.Policy.MinValue)
+	case len(stamps) == 0:
+		return refuseSheet(verify.RefusedDecode, "the sheet holds no stamp of this profile")
+	}
+	height := tx.MerklePath.BlockHeight
+	if seen := v.Policy.Seen; seen != nil {
+		if floor := seen.Floor(); height < floor {
+			return refuseSheet(verify.RefusedStale, "the sheet was mined at height %d, below %d, from which this door's record of stamps used was cleared", height, floor)
+		}
+	}
+	if code, why := v.prove(ctx, tx, tx, height); code != "" {
+		return refuseSheet(code, "%s", why)
+	}
+	if code, why := v.age(ctx, height); code != "" {
+		return refuseSheet(code, "%s", why)
+	}
+	return &Sheet{tx: tx, id: *txid, height: height, stamps: stamps}, verify.Verified, ""
+}
+
+// ErrNotCarrier is SheetOf handed bytes that are not one transaction of one
+// input.
+var ErrNotCarrier = errors.New("postage: not a carrier of one input")
+
+// SheetOf names the sheet and the output a raw carrier spends, so a door
+// finds the sheet it holds before it calls CheckOn. It judges nothing else.
+func SheetOf(carrierTx []byte, bound int) (chainhash.Hash, uint32, error) {
+	if bound <= 0 {
+		bound = DefaultMaxBytes
+	}
+	tx, err := guard.ParseTransactionWithin(carrierTx, bound, proofLimits)
+	if err != nil {
+		return chainhash.Hash{}, 0, fmt.Errorf("%w: %v", ErrNotCarrier, err)
+	}
+	if len(tx.Inputs) != 1 || tx.Inputs[0] == nil || tx.Inputs[0].SourceTXID == nil {
+		return chainhash.Hash{}, 0, ErrNotCarrier
+	}
+	return *tx.Inputs[0].SourceTXID, tx.Inputs[0].SourceTxOutIndex, nil
+}
+
+// CheckOn verifies a raw carrier on a stamp of a sheet AddSheet checked:
+// the order of Check, with step 8 the carrier's script alone. The header
+// source is asked only for its tip, and only when the policy limits age.
+func (v *Verifier) CheckOn(ctx context.Context, s *Sheet, carrierTx []byte, p Profile) (*Stamp, verify.Code, string) {
+	if !p.complete() {
+		return refuse(verify.Error, "%v", errIncomplete)
+	}
+	if v.Headers == nil {
+		return refuse(verify.Error, "no header source")
+	}
+	if s == nil || s.tx == nil {
+		return refuse(verify.Error, "no sheet")
+	}
+	bound := v.bound()
+	if len(carrierTx) > bound {
+		return refuse(verify.RefusedDecode, "the carrier is %d bytes, over %d", len(carrierTx), bound)
+	}
+	tx, err := guard.ParseTransactionWithin(carrierTx, bound, proofLimits)
+	if err != nil {
+		return refuse(verify.RefusedDecode, "the carrier does not parse: %v", err)
+	}
+	if len(tx.Inputs) != 1 || tx.Inputs[0] == nil {
+		return refuse(verify.RefusedDecode, "the carrier has %d inputs, not one", len(tx.Inputs))
+	}
+	if len(tx.Outputs) != 1 {
+		return refuse(verify.RefusedDecode, "the carrier has %d outputs, not one", len(tx.Outputs))
+	}
+	in := tx.Inputs[0]
+	if in.SourceTXID == nil || *in.SourceTXID != s.id {
+		return refuse(verify.RefusedDecode, "the carrier does not spend sheet %s", s.id)
+	}
+	in.SourceTransaction = s.tx
+	return v.check(ctx, tx, *tx.TxID(), s.tx, p, false)
+}
