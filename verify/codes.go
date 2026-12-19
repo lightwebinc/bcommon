@@ -57,6 +57,21 @@ const (
 	RefusedUnlocking Code = "REFUSED-UNLOCKING"
 	// RefusedRetired is a retired identity; an application's verification algorithm produces it.
 	RefusedRetired Code = "REFUSED-RETIRED"
+	// RefusedValue is a stamp worth less than the door's floor (postage).
+	RefusedValue Code = "REFUSED-VALUE"
+	// RefusedUnbound is a stamp not made out to the door that requires it
+	// (postage), or a bound stream not made out to its reader (beefcat).
+	RefusedUnbound Code = "REFUSED-UNBOUND"
+	// RefusedReplay is a stamp the door accepted before under the same
+	// carrier: one use per stamp.
+	RefusedReplay Code = "REFUSED-REPLAY"
+	// RefusedStale is a stamp whose sheet is older than the door allows, not
+	// deep enough yet, or below the height the door's record of stamps used
+	// was cleared from.
+	RefusedStale Code = "REFUSED-STALE"
+	// RefusedRetracted is a stamp another transaction spent: its minter took
+	// the coin back.
+	RefusedRetracted Code = "REFUSED-RETRACTED"
 	// Error is not a verdict: the reader could not decide, typically because
 	// the header source did not answer. A caller reports it apart from every
 	// REFUSED-* code, so an outage is never read as a forgery.
