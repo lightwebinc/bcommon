@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -122,6 +123,26 @@ func TestBadAuthIsAnHTTPError(t *testing.T) {
 	err := rpc.Call(context.Background(), "getinfo", nil, nil)
 	if !IsHTTP(err, http.StatusUnauthorized) {
 		t.Fatalf("err %v, want http 401", err)
+	}
+}
+
+// Credentials in the URL are used when User and Pass are empty, and an
+// error never repeats the password.
+func TestCredentialsInTheURL(t *testing.T) {
+	srv, _ := rpcServer(t, func(string, []any) (any, *string) { return map[string]any{"blocks": 7}, nil })
+	u, _ := url.Parse(srv.URL)
+	u.User = url.UserPassword("alice", "s3cret")
+	info, err := (&RPC{URL: u.String(), ID: testID}).GetInfo(context.Background())
+	if err != nil || info.Blocks != 7 {
+		t.Fatalf("getinfo with the URL's credentials: %+v %v", info, err)
+	}
+	u.User = url.UserPassword("alice", "hunter22")
+	err = (&RPC{URL: u.String(), ID: testID}).Call(context.Background(), "getinfo", nil, nil)
+	if !IsHTTP(err, http.StatusUnauthorized) {
+		t.Fatalf("err %v, want http 401", err)
+	}
+	if strings.Contains(err.Error(), "hunter22") {
+		t.Fatalf("the error repeats the password: %v", err)
 	}
 }
 
