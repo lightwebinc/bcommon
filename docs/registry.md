@@ -523,9 +523,9 @@ assigned here).
 | Key id | `record` | The record output and its field signature (counterparty anyone, so anyone checks it from the identity) |
 | Key ids | `<32 lowercase hex digits>`: the sheet's key id, 16 random bytes chosen per sheet | A stamp's lock, counterparty the door, so only the door recognizes it |
 | Tag | `ti` `0x02` | A stamp output (the funding-tree output of the family's rule) |
-| Payload | version `0x01`, 119 bytes | Topic (32), identity (33), door (33), sheet key id (16), NotAfter (4, big-endian) |
+| Record magic | `tir` `0x01` | The carrier's payload, version 1: 122 bytes, the magic then topic (32), identity (33), door (33), sheet key id (16), NotAfter (4, big-endian) |
 
-The prefix `ti` is registered to topic interest.
+The prefix `ti` is registered to topic interest. `0x72` is never assigned as a tag type byte under it, because `ti` `0x72` is the start of the record magic `tir`.
 
 ### overlay-engine
 

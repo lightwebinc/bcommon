@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -19,6 +20,7 @@ import (
 	"github.com/lightwebinc/bcommon/goldentest"
 	"github.com/lightwebinc/bcommon/postage"
 	"github.com/lightwebinc/bcommon/pushdrop"
+	"github.com/lightwebinc/bcommon/verify"
 )
 
 // postageVector is testdata/vectors/postage-v1.json, written by
@@ -496,5 +498,54 @@ func TestRefusalsAskNothing(t *testing.T) {
 	}
 	if n < 20 {
 		t.Fatalf("only %d cases refused at steps 1 to 7", n)
+	}
+}
+
+// TestCheckOnConcurrent: many carriers checked at once against one held
+// sheet, each its own stamp, all pass, and the sheet is shared unharmed
+// (run with -race).
+func TestCheckOnConcurrent(t *testing.T) {
+	v := readPostageVector(t)
+	door, tr := vectorDoor(t, v)
+	ctx := context.Background()
+	var sheetHex, carrierHex string
+	for _, c := range v.Sheets {
+		if c.Name == "interest sheet" {
+			sheetHex = c.ProofHex
+		}
+	}
+	for _, c := range v.OnSheets {
+		if c.Name == "interest: pass on a held sheet" {
+			carrierHex = c.CarrierHex
+		}
+	}
+	if sheetHex == "" || carrierHex == "" {
+		t.Fatal("the vector has no interest sheet or carrier on it")
+	}
+	p := postage.InterestProfile()
+	s, code, why := (&postage.Verifier{Headers: tr}).AddSheet(ctx, goldentest.Hex(t, sheetHex), p)
+	if code != verify.Verified {
+		t.Fatalf("AddSheet: %s (%s)", code, why)
+	}
+	ver := &postage.Verifier{Headers: tr, Policy: postage.Policy{MaxAge: 20, MinConf: 2, To: postage.WalletBinder(door, v.Originator)}}
+	raw := goldentest.Hex(t, carrierHex)
+	var wg sync.WaitGroup
+	errs := make(chan string, 64)
+	for range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, code, why := ver.CheckOn(ctx, s, raw, p); code != verify.Verified {
+					errs <- string(code) + ": " + why
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
 	}
 }

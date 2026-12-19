@@ -1,6 +1,7 @@
 package postage
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -18,10 +19,10 @@ import (
 // buys one topic at one door for one period. Its identifiers are in
 // docs/registry.md and are frozen at the first mint.
 const (
-	// InterestVersion is the payload's version byte.
+	// InterestVersion is the version byte of the payload's record magic.
 	InterestVersion = 1
-	// InterestLen is the payload's length.
-	InterestLen = 1 + 32 + 33 + 33 + 16 + 4
+	// InterestLen is the payload's length: the record magic, then the fields.
+	InterestLen = 4 + 32 + 33 + 33 + 16 + 4
 	// InterestRecordKeyID is the record's key id.
 	InterestRecordKeyID = "record"
 )
@@ -32,6 +33,9 @@ var (
 	InterestProtocol = wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "topic interest"}
 	// InterestTag is the stamp's tag.
 	InterestTag = []byte("ti\x02")
+	// interestMagic is the record magic's first three bytes: the tag prefix
+	// and a letter; the version byte follows.
+	interestMagic = []byte("tir")
 )
 
 // ErrInterest is a payload that is not a topic interest payload.
@@ -53,10 +57,11 @@ type Interest struct {
 	NotAfter uint32
 }
 
-// Bytes is the payload: the version, then the fields in order, NotAfter
-// big-endian.
+// Bytes is the payload: the record magic ("tir" and the version byte),
+// then the fields in order, NotAfter big-endian.
 func (i Interest) Bytes() []byte {
 	b := make([]byte, 0, InterestLen)
+	b = append(b, interestMagic...)
 	b = append(b, InterestVersion)
 	b = append(b, i.Topic[:]...)
 	b = append(b, i.Identity[:]...)
@@ -74,10 +79,13 @@ func ParseInterest(b []byte) (Interest, error) {
 	if len(b) != InterestLen {
 		return i, fmt.Errorf("%w: %d bytes, want %d", ErrInterest, len(b), InterestLen)
 	}
-	if b[0] != InterestVersion {
-		return i, fmt.Errorf("%w: version %d", ErrInterest, b[0])
+	if !bytes.Equal(b[:3], interestMagic) {
+		return i, fmt.Errorf("%w: no record magic", ErrInterest)
 	}
-	o := 1
+	if b[3] != InterestVersion {
+		return i, fmt.Errorf("%w: version %d", ErrInterest, b[3])
+	}
+	o := 4
 	o += copy(i.Topic[:], b[o:])
 	o += copy(i.Identity[:], b[o:])
 	o += copy(i.Door[:], b[o:])
@@ -102,8 +110,10 @@ func InterestProfile() Profile {
 	return Profile{
 		Carrier: carrier.Params{
 			Derivation: pushdrop.Derivation{Protocol: InterestProtocol, KeyID: InterestRecordKeyID},
-			// The stamp's key id is the payload's (StampKeyID); this one
-			// only stands in for it.
+			// The stamp's key id is the payload's (StampKeyID) and its
+			// counterparty the door: this derivation only stands in, and a
+			// stamp minted under it is accepted by no door. Mint with
+			// InterestParams, under the same sheet key id the payloads name.
 			Funding:    &pushdrop.Derivation{Protocol: InterestProtocol, KeyID: "sheet"},
 			FundingTag: InterestTag,
 			ValidatePayload: func(b []byte) error {
@@ -112,11 +122,11 @@ func InterestProfile() Profile {
 			},
 		},
 		Classify: func(b []byte) (bool, error) {
-			if len(b) != InterestLen {
+			if len(b) < 4 || !bytes.Equal(b[:3], interestMagic) {
 				return false, nil
 			}
-			if b[0] != InterestVersion {
-				return true, fmt.Errorf("%w: version %d", ErrInterest, b[0])
+			if b[3] != InterestVersion || len(b) != InterestLen {
+				return true, fmt.Errorf("%w: version %d, %d bytes", ErrInterest, b[3], len(b))
 			}
 			return true, nil
 		},
@@ -124,7 +134,7 @@ func InterestProfile() Profile {
 			if len(b) != InterestLen {
 				return nil, ErrInterest
 			}
-			return b[33:66], nil
+			return b[36:69], nil
 		},
 		StampKeyID: func(b []byte) (string, error) {
 			i, err := ParseInterest(b)

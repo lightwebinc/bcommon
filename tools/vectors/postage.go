@@ -737,14 +737,16 @@ func postages() (*postageVector, error) {
 	// record under [2, "topic interest"] key id "record", counterparty
 	// anyone; each stamp under the sheet's key id in hex with the door as
 	// counterparty, tagged "ti" 0x02; the payload the version, the topic,
-	// the identity, the door, the sheet's key id and NotAfter, big-endian.
+	// the identity, the door, the sheet's key id and NotAfter, big-endian,
+	// after the record magic "tir" and the version byte.
 	tiProto := wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "topic interest"}
 	tiTag := []byte("ti\x02")
 	sheetKey := bytes.Repeat([]byte{0xa5}, 16)
 	tiKeyID := hex.EncodeToString(sheetKey)
 	topic := sha256.Sum256([]byte("vector topic"))
 	tiPayload := func(doorKey []byte, keyID []byte, version byte) []byte {
-		b := append([]byte{version}, topic[:]...)
+		b := append([]byte("tir"), version)
+		b = append(b, topic[:]...)
 		b = append(b, minter.PubKey().Compressed()...)
 		b = append(b, doorKey...)
 		b = append(b, keyID...)
@@ -752,7 +754,7 @@ func postages() (*postageVector, error) {
 	}
 	v.Interest = interestSpec{SecurityLevel: int(tiProto.SecurityLevel), Protocol: tiProto.Protocol, RecordKeyID: "record",
 		StampTagHex: hex.EncodeToString(tiTag), SheetKeyIDHex: tiKeyID, TopicHex: hex.EncodeToString(topic[:]),
-		Payload: "version 1 (1 byte), topic (32), identity (33), door (33), sheet key id (16), NotAfter (4, big-endian): 119 bytes"}
+		Payload: "record magic \"tir\" and version 1 (4 bytes), topic (32), identity (33), door (33), sheet key id (16), NotAfter (4, big-endian): 122 bytes"}
 	tiStamp := func(to wallet.Counterparty) (*script.Script, error) {
 		return k.pd.Lock(ctx, [][]byte{bytes.Clone(tiTag)}, tiProto, tiKeyID, to, true, false, pushdrop.LockBefore)
 	}
@@ -930,6 +932,16 @@ func postages() (*postageVector, error) {
 			CarrierHex: tiGood.Hex(), Code: "VERIFIED", Stamp: tiStampWant},
 		{Name: "interest: stamp made out to another door", Profile: "interest", Sheet: "interest sheet", Policy: postagePolicy{To: true},
 			CarrierHex: away1.Hex(), Code: "REFUSED-UNBOUND"},
+		{Name: "interest: payload names another sheet key id", Profile: "interest", Sheet: "interest sheet", Policy: postagePolicy{To: true},
+			CarrierHex: otherKeyID.Hex(), Code: "REFUSED-UNBOUND"},
+		{Name: "interest: door is not a key", Profile: "interest", Sheet: "interest sheet", Policy: postagePolicy{To: true},
+			CarrierHex: badDoor.Hex(), Code: "REFUSED-DECODE"},
+		{Name: "pass at the depth asked", Sheet: "sheet", Policy: postagePolicy{MaxAge: 10, MinConf: 11}, CarrierHex: used.Hex(),
+			Code: "VERIFIED", Stamp: usedStamp},
+		{Name: "held sheet grown too old", Sheet: "sheet", Policy: postagePolicy{MaxAge: 9}, CarrierHex: used.Hex(), Code: "REFUSED-STALE"},
+		{Name: "held sheet below the record's floor", Sheet: "sheet",
+			Policy:     postagePolicy{Seen: &postageSeen{Floor: postageSheetHeight + 1, Entries: []postageSeenEntry{}}},
+			CarrierHex: used.Hex(), Code: "REFUSED-STALE"},
 	}...)
 
 	return v, nil

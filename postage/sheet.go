@@ -17,6 +17,11 @@ import (
 // Sheet is a sheet a door checked once and holds, so a carrier on one of
 // its stamps is checked with no question to the header source (CheckOn).
 // It is safe for concurrent use.
+//
+// A held sheet is not proven again: a door that must follow a reorg drops
+// its sheets when its header source reports one, and asks for them again.
+// Each CheckOn still hashes the sheet to run the carrier's script, so its
+// cost grows with the sheet; Verifier.MaxBytes bounds both.
 type Sheet struct {
 	tx     *transaction.Transaction
 	id     chainhash.Hash
