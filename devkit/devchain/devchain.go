@@ -52,6 +52,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
 	"github.com/lightwebinc/bcommon/testchain"
 )
 
@@ -182,10 +184,14 @@ type journaled struct {
 	logf  func(string, ...any)
 	mu    sync.Mutex
 	f     *os.File
+	// sent holds the transactions the journal sends, so a broadcaster
+	// POST of one already sent is not written twice (its replay would be
+	// refused as known).
+	sent map[string]bool
 }
 
 func newJournaled(chain http.Handler, path string, logf func(string, ...any)) (*journaled, error) {
-	j := &journaled{chain: chain, logf: logf}
+	j := &journaled{chain: chain, logf: logf, sent: map[string]bool{}}
 	if path == "" {
 		return j, nil
 	}
@@ -221,6 +227,7 @@ func (j *journaled) replay(path string) error {
 		if !accepted(rec.Body.Bytes()) {
 			return fmt.Errorf("journal %s line %d: the chain refuses it now: %s", path, n, rec.Body.String())
 		}
+		j.noteSent(sc.Bytes())
 	}
 	if err := sc.Err(); err != nil {
 		return err
@@ -231,6 +238,52 @@ func (j *journaled) replay(path string) error {
 	return nil
 }
 
+// noteSent records the transaction a sendrawtransaction line sends.
+func (j *journaled) noteSent(line []byte) {
+	var call struct {
+		Method string `json:"method"`
+		Params []any  `json:"params"`
+	}
+	if json.Unmarshal(line, &call) != nil || call.Method != "sendrawtransaction" || len(call.Params) == 0 {
+		return
+	}
+	if s, ok := call.Params[0].(string); ok {
+		if tx, err := transaction.NewTransactionFromHex(s); err == nil {
+			j.sent[tx.TxID().String()] = true
+		}
+	}
+}
+
+// broadcastLine is the journal line for a transaction the chain's
+// broadcaster (POST /arcade/tx) accepted: the same transaction sent by
+// RPC, so a replay rebuilds what a wallet spent, not only what was mined
+// or funded by RPC. Empty when the chain refused it or holds it already.
+func (j *journaled) broadcastLine(body []byte, rec *httptest.ResponseRecorder) []byte {
+	if rec.Code != http.StatusOK {
+		return nil
+	}
+	var st struct {
+		TxStatus string `json:"txStatus"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &st) != nil || st.TxStatus == "" || st.TxStatus == "REJECTED" {
+		return nil
+	}
+	tx, err := transaction.NewTransactionFromBytes(body)
+	if err != nil {
+		return nil
+	}
+	id := tx.TxID().String()
+	if j.sent[id] {
+		return nil
+	}
+	line, err := json.Marshal(map[string]any{"jsonrpc": "1.0", "id": "journal", "method": "sendrawtransaction", "params": []any{tx.Hex()}})
+	if err != nil {
+		return nil
+	}
+	j.sent[id] = true
+	return line
+}
+
 func accepted(body []byte) bool {
 	var r struct {
 		Error any `json:"error"`
@@ -239,7 +292,9 @@ func accepted(body []byte) bool {
 }
 
 func (j *journaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if j.f == nil || r.Method != http.MethodPost || r.URL.Path != "/rpc" {
+	rpc := r.URL.Path == "/rpc"
+	broadcast := r.URL.Path == "/arcade/tx"
+	if j.f == nil || r.Method != http.MethodPost || (!rpc && !broadcast) {
 		j.chain.ServeHTTP(w, r)
 		return
 	}
@@ -251,19 +306,27 @@ func (j *journaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var call struct {
 		Method string `json:"method"`
 	}
-	_ = json.Unmarshal(body, &call)
+	if rpc {
+		_ = json.Unmarshal(body, &call)
+	}
 	// One call at a time, so the journal's order is the chain's.
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	rec := httptest.NewRecorder()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	j.chain.ServeHTTP(rec, r)
-	if call.Method != "getinfo" && accepted(rec.Body.Bytes()) {
-		var line bytes.Buffer
+	var line bytes.Buffer
+	switch {
+	case rpc && call.Method != "getinfo" && accepted(rec.Body.Bytes()):
 		if err := json.Compact(&line, body); err != nil {
 			http.Error(w, "journal: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		j.noteSent(line.Bytes())
+	case broadcast:
+		line.Write(j.broadcastLine(body, rec))
+	}
+	if line.Len() > 0 {
 		line.WriteByte('\n')
 		if _, err := j.f.Write(line.Bytes()); err != nil {
 			http.Error(w, "journal: "+err.Error(), http.StatusInternalServerError)
@@ -273,6 +336,14 @@ func (j *journaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "journal: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+	}
+	if broadcast {
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		return
 	}
 	// The reply can echo the request (the chain names a method it does not
 	// know), so it is served as JSON when the chain answered JSON and as
@@ -327,7 +398,7 @@ func WriteCerts(dir, app string, names []string, out io.Writer) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -350,7 +421,7 @@ func WriteCerts(dir, app string, names []string, out io.Writer) error {
 		return err
 	}
 	for i, n := range names {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if err != nil {
 			return err
 		}

@@ -20,11 +20,11 @@ a laptop, never for a network. The routes and the headers are in
 | --- | --- | --- |
 | `-listen` | `:8080` | address to serve on |
 | `-height` | `700` | the height of the tip before anything is mined |
-| `-journal` | none | append every accepted RPC call to this file and replay it at start, so a restarted chain is the same chain |
+| `-journal` | none | append every accepted RPC call, and every transaction the broadcaster (`POST /arcade/tx`) took, to this file and replay it at start, so a restarted chain is the same chain |
 | `-version` | | print the version and exit |
 
 With `Options.Certs` set, `devchain certs` writes a throwaway CA and server
-certificates:
+certificates, P-384 keys:
 
 | Flag | Meaning |
 | --- | --- |
