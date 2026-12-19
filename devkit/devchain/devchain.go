@@ -1,7 +1,8 @@
 // Package devchain is an application's local stand-in chain command:
 // bcommon's testchain served over HTTP, a node's JSON-RPC at /rpc
 // (generatetoaddress, sendrawtransaction, getinfo), its asset API under
-// /api/v1/ and a header source at /v1/root/<height> and /v1/tip. It checks
+// /api/v1/, a broadcaster under /arcade/, and headers at /v1/root/<height>
+// and /v1/tip and as a chaintracks v2 service (testchain has the list). It checks
 // what it is sent the way a node would (inputs exist and are unspent,
 // coinbase is mature, scripts verify, nothing non-final is mined) but it has
 // no proof of work and no peers: its proofs mean nothing outside it, and
@@ -11,6 +12,8 @@
 // With -journal every accepted RPC call is appended to a file and replayed
 // at start, so a restarted chain is the same chain: the same blocks, and
 // the hosts' and the homes' state still matches it.
+//
+// `devchain fund` pays a BRC-100 wallet coin of a running chain (Fund).
 //
 // An application's cmd/devchain is one call:
 //
@@ -66,15 +69,22 @@ type Options struct {
 
 func (o Options) usage() string {
 	u := "usage: devchain [-listen ADDR] [-height N] [-journal FILE]\n"
+	u += "       devchain fund [-chain URL] [-sats N] -wallet URL\n"
 	if o.Certs {
 		u += "       devchain certs -dir DIR -names NAME,...\n"
 	}
 	u += fmt.Sprintf(`
 A local stand-in chain for trying %s: a node's RPC at /rpc, its asset
-API under /api/v1/, and a header source at /v1/root/<height> and /v1/tip.
-Every transaction is mined at once, and generatetoaddress mines coinbase
-(coinbase: only on a regtest chain you run, for development and tests).
-No proof of work, no peers: for a laptop, never for a network.
+API under /api/v1/, a broadcaster under /arcade/, and headers at
+/v1/root/<height> and /v1/tip and as a chaintracks v2 service under
+/chaintracks/v2/ and /arcade/chaintracks/v2/ (with a bcommon that has
+it), so a wallet-toolbox wallet on network tstn runs on it with only its
+Arcade URL set to <chain>/arcade. Every transaction is mined at once, and
+generatetoaddress mines coinbase (coinbase: only on a regtest chain you
+run, for development and tests). No proof of work, no peers: for a
+laptop, never for a network.
+
+fund pays a BRC-100 wallet coin of a running chain (devchain fund -h).
 `, o.App)
 	if o.Certs {
 		u += `
@@ -91,6 +101,9 @@ network.
 // error, 2 for a usage error. It serves until SIGINT or SIGTERM.
 func Main(o Options, args []string, stdout, stderr io.Writer) int {
 	logger := log.New(stderr, "", log.LstdFlags)
+	if len(args) > 0 && args[0] == "fund" {
+		return fundMain(args[1:], stdout, stderr)
+	}
 	if o.Certs && len(args) > 0 && args[0] == "certs" {
 		fs := flag.NewFlagSet("certs", flag.ContinueOnError)
 		fs.SetOutput(stderr)
