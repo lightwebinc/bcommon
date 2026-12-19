@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // The file: an 8-byte logMagic, then records of LogRecordLen bytes.
@@ -70,7 +71,19 @@ type Log struct {
 	floor  uint32
 	dirty  bool
 	unlock func()
+	// mu makes the Log safe for a door's goroutines: a Verifier's checks
+	// and the door's Sync and Prune.
+	mu sync.Mutex
+	// failed is the first error that left the file's state in doubt: a
+	// failed fsync (a retry may report success over pages the kernel
+	// dropped), or a rename not made durable. Every write after it fails,
+	// so a stamp is never taken on a record that may be lost.
+	failed error
 }
+
+// ErrLogFailed is a Log whose file failed to sync: it takes no more
+// records. Reopen it, which reads back what reached the disk.
+var ErrLogFailed = errors.New("postage: the record of stamps used failed to sync")
 
 // OpenLog opens the file at path, creating it when it is not there, and takes
 // its lock (path with ".lock" appended). A record cut short at the end of
@@ -198,8 +211,9 @@ func (l *Log) reset(keep map[Outpoint]logEntry, floor uint32) error {
 		l.f = nil
 	}
 	rerr := os.Rename(tmp.Name(), l.path)
+	var derr error
 	if rerr == nil {
-		syncLogDir(filepath.Dir(l.path))
+		derr = syncLogDir(filepath.Dir(l.path))
 	}
 	f, err := os.OpenFile(l.path, os.O_RDWR, 0o600)
 	if err != nil {
@@ -217,15 +231,11 @@ func (l *Log) reset(keep map[Outpoint]logEntry, floor uint32) error {
 		keep = map[Outpoint]logEntry{}
 	}
 	l.m, l.floor = keep, floor
-	return nil
-}
-
-// syncLogDir makes a rename in dir durable where the platform can.
-func syncLogDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	if derr != nil {
+		l.failed = fmt.Errorf("%w: the replaced file's directory: %v", ErrLogFailed, derr)
+		return l.failed
 	}
+	return nil
 }
 
 func logRecord(o Outpoint, e logEntry) []byte {
@@ -237,18 +247,32 @@ func logRecord(o Outpoint, e logEntry) []byte {
 }
 
 // Len is how many outputs are recorded.
-func (l *Log) Len() int { return len(l.m) }
+func (l *Log) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.m)
+}
 
 // Lookup reports the carrier recorded on an output, if any.
 func (l *Log) Lookup(o Outpoint) (carrier [32]byte, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	e, ok := l.m[o]
 	return e.carrier, ok
 }
 
 // Add records a carrier accepted on an output mined at height. The record
 // is durable only after Sync. An output already recorded keeps its first
-// carrier.
+// carrier. The outpoint of all zeros is the floor's record and is refused.
 func (l *Log) Add(o Outpoint, carrier [32]byte, height uint32) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.failed != nil {
+		return l.failed
+	}
+	if o == (Outpoint{}) {
+		return errors.New("postage: the zero outpoint names no stamp")
+	}
 	if _, ok := l.m[o]; ok {
 		return nil
 	}
@@ -263,14 +287,28 @@ func (l *Log) Add(o Outpoint, carrier [32]byte, height uint32) error {
 
 // Sync makes every record added so far durable.
 func (l *Log) Sync() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sync()
+}
+
+func (l *Log) sync() error {
+	if l.failed != nil {
+		return l.failed
+	}
 	if !l.dirty {
 		return nil
 	}
+	if l.f == nil {
+		return ErrLogFailed
+	}
 	if err := l.w.Flush(); err != nil {
-		return err
+		l.failed = fmt.Errorf("%w: %v", ErrLogFailed, err)
+		return l.failed
 	}
 	if err := l.f.Sync(); err != nil {
-		return err
+		l.failed = fmt.Errorf("%w: %v", ErrLogFailed, err)
+		return l.failed
 	}
 	l.dirty = false
 	return nil
@@ -279,7 +317,11 @@ func (l *Log) Sync() error {
 // Floor is the height below which the log no longer holds records: the
 // highest height it was ever pruned to. An output mined below it may have
 // been seen and forgotten, so a reader does not take one.
-func (l *Log) Floor() uint32 { return l.floor }
+func (l *Log) Floor() uint32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.floor
+}
 
 // Prune drops the records of outputs mined below height, raises the floor
 // to height, and returns how many records it dropped. The floor is kept in
@@ -287,7 +329,9 @@ func (l *Log) Floor() uint32 { return l.floor }
 // a header source reports a lower tip, forgets nothing and admits nothing
 // that was forgotten. The file is rewritten whole and replaced.
 func (l *Log) Prune(height uint32) (int, error) {
-	if err := l.Sync(); err != nil {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.sync(); err != nil {
 		return 0, err
 	}
 	if height <= l.floor {
@@ -304,12 +348,17 @@ func (l *Log) Prune(height uint32) (int, error) {
 
 // Close syncs and releases the file and its lock.
 func (l *Log) Close() error {
-	err := l.Sync()
-	if cerr := l.f.Close(); err == nil {
-		err = cerr
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	err := l.sync()
+	if l.f != nil {
+		if cerr := l.f.Close(); err == nil {
+			err = cerr
+		}
 	}
 	if l.unlock != nil {
 		l.unlock()
+		l.unlock = nil
 	}
 	return err
 }

@@ -25,3 +25,13 @@ func lockLog(path string) (func(), error) {
 	f.Close()
 	return func() { _ = os.Remove(path) }, nil
 }
+
+// syncLogDir makes a rename in dir durable where the platform can; where
+// a directory cannot be synced the rename stands as the platform leaves it.
+func syncLogDir(dir string) error {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}

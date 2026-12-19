@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func lop(n byte, vout uint32) Outpoint { return NewOutpoint([32]byte{n}, vout) }
+func lop(n byte, vout uint32) Outpoint { return NewOutpoint([32]byte{n, 0xee}, vout) }
 
 func mustOpenLog(t *testing.T, path string) *Log {
 	t.Helper()
@@ -174,5 +174,55 @@ func TestNotALog(t *testing.T) {
 	// The lock was released.
 	if _, err := OpenLog(path); !errors.Is(err, ErrLogFormat) {
 		t.Fatalf("a second open: %v", err)
+	}
+}
+
+// TestLogFailClosed: the zero outpoint is refused, and a Log whose sync
+// failed takes no more records.
+func TestLogFailClosed(t *testing.T) {
+	l := mustOpenLog(t, filepath.Join(t.TempDir(), "seen"))
+	if err := l.Add(Outpoint{}, [32]byte{1}, 9); err == nil {
+		t.Fatal("the zero outpoint was taken")
+	}
+	if err := l.Add(lop(1, 0), [32]byte{1}, 9); err != nil {
+		t.Fatal(err)
+	}
+	_ = l.f.Close() // the next sync fails
+	if err := l.Sync(); !errors.Is(err, ErrLogFailed) {
+		t.Fatalf("sync: %v, want ErrLogFailed", err)
+	}
+	if err := l.Add(lop(2, 0), [32]byte{2}, 9); !errors.Is(err, ErrLogFailed) {
+		t.Fatalf("add after a failed sync: %v, want ErrLogFailed", err)
+	}
+	if err := l.Sync(); !errors.Is(err, ErrLogFailed) {
+		t.Fatal("a retried sync reported success")
+	}
+	l.f = nil
+	_ = l.Close()
+}
+
+// TestLogConcurrent: checks, syncs and prunes from several goroutines
+// (run with -race).
+func TestLogConcurrent(t *testing.T) {
+	l := mustOpenLog(t, filepath.Join(t.TempDir(), "seen"))
+	defer func() { _ = l.Close() }()
+	done := make(chan struct{})
+	for g := byte(0); g < 8; g++ {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for i := byte(0); i < 50; i++ {
+				o := NewOutpoint([32]byte{g, i, 1}, 0)
+				_ = l.Add(o, [32]byte{i}, 700+uint32(i))
+				l.Lookup(o)
+				_ = l.Sync()
+				_ = l.Floor()
+				if i%10 == 0 {
+					_, _ = l.Prune(700 + uint32(i)/2)
+				}
+			}
+		}()
+	}
+	for range 8 {
+		<-done
 	}
 }
