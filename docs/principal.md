@@ -57,8 +57,10 @@ frozen.
 ## First use
 
 `Ensure` derives the keys and the hall, reads or makes the device key, and
-returns. The background run (`Options.Interval`, or the caller's `Step`)
-then does the following:
+returns. `DeviceKey` is the device key's private half, for a tool that
+signs as the device (borg's index verbs hold it for a rebuild): a secret,
+never logged, and nil whenever `Device` is. The background run
+(`Options.Interval`, or the caller's `Step`) then does the following:
 
 1. A device with an organization stored in its home uses it.
 2. Otherwise it asks hosts for the chains under its root key in its hall.
@@ -91,7 +93,8 @@ organization, and calls `Pair` before `Ensure`. `Pair` keeps what the
 home already holds, and refuses a home that already uses another
 organization. The first `Step` reads the organization's root key through
 `Chain.Root`, keeps it, and makes the member key from it; `Ensure` waits on
-no host. The device shows that key (`Device`) for the root to admit, and
+no host, and a later `Ensure` makes the member key from the kept root
+through the wallet alone. The device shows that key (`Device`) for the root to admit, and
 until the root does, a `not-a-signer` notice says so once. A root key that
 later changes (a handover or a recovery) raises a `root-changed` notice and
 is not followed: the member key stays the one the old root admitted. A paired device
