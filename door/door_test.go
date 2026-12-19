@@ -59,15 +59,19 @@ type rig struct {
 	syncErr error
 }
 
-func newRig(t *testing.T, maxSheets int) *rig {
+func newRig(t *testing.T, maxSheets int, opts ...func(*door.Config)) *rig {
 	r := &rig{t: t, ctx: context.Background(), minter: goldentest.FixedKey(), doorKey: key(0x43),
 		tracker: &goldentest.Tracker{Roots: map[uint32]string{}, Tip: 300}, clock: time.Unix(1_800_000_000, 0)}
 	r.mw = walletOf(t, r.minter)
 	v := &postage.Verifier{Headers: r.tracker, Policy: postage.Policy{MinValue: 100, To: postage.WalletBinder(walletOf(t, r.doorKey), orig),
 		Seen: memSeen{}}}
-	d, err := door.New(door.Config{Verifier: v, Door: r.doorKey.PubKey(), Period: time.Hour, Renew: 5 * time.Minute,
+	cfg := door.Config{Verifier: v, Door: r.doorKey.PubKey(), Period: time.Hour, Renew: 5 * time.Minute,
 		MaxSheets: maxSheets, Now: func() time.Time { return r.clock },
-		Sync: func() error { r.synced++; return r.syncErr }})
+		Sync: func() error { r.synced++; return r.syncErr }}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	d, err := door.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +143,8 @@ func TestTerms(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got.Door[:], r.doorKey.PubKey().Compressed()) || got.Period != 3600 || got.Floor != 100 ||
-		got.Flags&door.FlagMadeOut == 0 || got.Accepts&door.ModePostage == 0 {
+		got.Flags&door.FlagMadeOut == 0 || got.Accepts&(door.ModePostage|door.ModeSigned) != door.ModePostage|door.ModeSigned ||
+		got.Requires != 0 || got.MaxObject != door.DefaultMaxObject {
 		t.Fatalf("terms %+v", got)
 	}
 	if len(r.d.Terms("")) != door.TermsLen {
@@ -166,7 +171,7 @@ func TestObject(t *testing.T) {
 		{"not a sheet", k, door.ObjectSheet, []byte("junk"), door.StatusProofRefused},
 		{"sheet", k, door.ObjectSheet, proof, door.StatusOK},
 		{"the same sheet again", k, door.ObjectSheet, proof, door.StatusOK},
-		{"the same sheet from another key", key(0x50).PubKey().Compressed(), door.ObjectSheet, proof, door.StatusProofRefused},
+		{"the same sheet from another key", key(0x50).PubKey().Compressed(), door.ObjectSheet, proof, door.StatusOK},
 	} {
 		if got := r.d.Object("p", c.key, c.kind, c.obj); got != c.want {
 			t.Errorf("%s: %#x, want %#x", c.name, got, c.want)
@@ -225,9 +230,13 @@ func TestAdmit(t *testing.T) {
 			t.Errorf("%s: %#x, want %#x", c.name, got, c.want)
 		}
 	}
-	// A stamp spent on a carrier that named another topic is gone.
-	if got := r.d.Admit("p", kb, A, r.stamp(sheet, kid, 1, 0xa, dk, k, 0)); got != door.StatusProofRefused {
-		t.Fatalf("a used stamp again: %#x", got)
+	// A carrier refused for what it names does not spend its stamp.
+	if got := r.d.Admit("p", kb, B, r.stamp(sheet, kid, 1, 0xb, dk, k, 0)); got != door.StatusOK {
+		t.Fatalf("a stamp refused for another topic, then used for its own: %#x", got)
+	}
+	topicC := topicOf(0xc)
+	if got := r.d.Admit("p", kb, topicC, r.stamp(sheet, kid, 1, 0xc, dk, k, 0)); got != door.StatusProofRefused {
+		t.Fatalf("a used stamp for another topic: %#x", got)
 	}
 
 	// The period: held, then renew, then gone.
@@ -251,12 +260,72 @@ func TestSyncFailureGrantsNothing(t *testing.T) {
 	sheet, proof, kid := r.sheet(1, 1, 290)
 	kb := r.minter.PubKey().Compressed()
 	r.d.Object("p", kb, door.ObjectSheet, proof)
+	c := r.stamp(sheet, kid, 0, 1, r.doorKey.PubKey(), r.minter.PubKey(), 0)
 	r.syncErr = errors.New("disk")
-	if got := r.d.Admit("p", kb, topicOf(1), r.stamp(sheet, kid, 0, 1, r.doorKey.PubKey(), r.minter.PubKey(), 0)); got != door.StatusProofUnknown {
+	if got := r.d.Admit("p", kb, topicOf(1), c); got != door.StatusProofUnknown {
 		t.Fatalf("%#x, want %#x", got, door.StatusProofUnknown)
 	}
 	if r.d.Live("p") != 0 {
 		t.Fatal("a stamp that could not be recorded holds a topic")
+	}
+	if got := r.d.Admit("p", kb, topicOf(1), c); got != door.StatusProofUnknown {
+		t.Fatalf("a retry while the disk still fails: %#x", got)
+	}
+	// Another principal cannot take the pending stamp.
+	if got := r.d.Admit("q", kb, topicOf(1), c); got != door.StatusProofRefused {
+		t.Fatalf("the pending stamp for another principal: %#x", got)
+	}
+	r.syncErr = nil
+	if got := r.d.Admit("p", kb, topicOf(1), c); got != door.StatusOK || r.d.Live("p") != 1 {
+		t.Fatalf("the retry once the disk is back: %#x, live %d", got, r.d.Live("p"))
+	}
+}
+
+// TestSheetHandedOverByAnother: a sheet another key handed over first
+// still serves its own minter.
+func TestSheetHandedOverByAnother(t *testing.T) {
+	r := newRig(t, 0)
+	sheet, proof, kid := r.sheet(1, 1, 290)
+	if got := r.d.Object("x", key(0x50).PubKey().Compressed(), door.ObjectSheet, proof); got != door.StatusOK {
+		t.Fatalf("Object: %#x", got)
+	}
+	kb := r.minter.PubKey().Compressed()
+	if got := r.d.Admit("p", kb, topicOf(1), r.stamp(sheet, kid, 0, 1, r.doorKey.PubKey(), r.minter.PubKey(), 0)); got != door.StatusOK {
+		t.Fatalf("%#x", got)
+	}
+}
+
+// TestStampSeenUnderAnotherKey: a carrier someone else replays under their
+// own key is refused without spending its stamp.
+func TestStampSeenUnderAnotherKey(t *testing.T) {
+	r := newRig(t, 0)
+	sheet, proof, kid := r.sheet(1, 1, 290)
+	kb := r.minter.PubKey().Compressed()
+	r.d.Object("p", kb, door.ObjectSheet, proof)
+	c := r.stamp(sheet, kid, 0, 1, r.doorKey.PubKey(), r.minter.PubKey(), 0)
+	if got := r.d.Admit("x", key(0x50).PubKey().Compressed(), topicOf(1), c); got != door.StatusProofRefused {
+		t.Fatalf("replayed: %#x", got)
+	}
+	if got := r.d.Admit("p", kb, topicOf(1), c); got != door.StatusOK {
+		t.Fatalf("its sender, after: %#x", got)
+	}
+}
+
+func TestSheetTotal(t *testing.T) {
+	r := newRig(t, 0, func(c *door.Config) { c.MaxSheetsTotal = 1 })
+	s1, p1, k1 := r.sheet(1, 1, 290)
+	_, p2, _ := r.sheet(2, 1, 291)
+	kb := r.minter.PubKey().Compressed()
+	r.d.Object("p", kb, door.ObjectSheet, p1)
+	if got := r.d.Admit("p", kb, topicOf(1), r.stamp(s1, k1, 0, 1, r.doorKey.PubKey(), r.minter.PubKey(), 0)); got != door.StatusOK {
+		t.Fatalf("Admit: %#x", got)
+	}
+	if got := r.d.Object("q", key(0x50).PubKey().Compressed(), door.ObjectSheet, p2); got != door.StatusProofUnknown {
+		t.Fatalf("full of sheets grants rest on: %#x", got)
+	}
+	r.clock = r.clock.Add(2 * time.Hour)
+	if got := r.d.Object("q", key(0x50).PubKey().Compressed(), door.ObjectSheet, p2); got != door.StatusOK {
+		t.Fatalf("after the grant ended: %#x", got)
 	}
 }
 
@@ -288,6 +357,10 @@ func TestSheetLimitAndExpire(t *testing.T) {
 func TestNew(t *testing.T) {
 	if _, err := door.New(door.Config{Verifier: &postage.Verifier{}, Door: key(1).PubKey()}); err == nil {
 		t.Fatal("a door whose stamps need not be made out to it")
+	}
+	to := postage.WalletBinder(walletOf(t, key(1)), orig)
+	if _, err := door.New(door.Config{Verifier: &postage.Verifier{Policy: postage.Policy{To: to}}, Door: key(1).PubKey()}); err == nil {
+		t.Fatal("a door with no record of stamps used")
 	}
 }
 

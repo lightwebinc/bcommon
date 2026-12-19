@@ -9,7 +9,7 @@ import (
 // Modes a hop accepts or requires (Terms.Accepts, Terms.Requires).
 const (
 	ModeOpen     byte = 1 << 0 // no credential
-	ModeSigned   byte = 1 << 1 // a signed message from a listed key
+	ModeSigned   byte = 1 << 1 // a signed message (BRC-223 signed mode)
 	ModePostage  byte = 1 << 2 // a stamp per topic beyond the free bound
 	ModeChannel  byte = 1 << 3 // a funded channel (reserved)
 	FlagMadeOut  byte = 1 << 0 // stamps must be made out to the door
