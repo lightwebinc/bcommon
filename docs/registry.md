@@ -201,8 +201,10 @@ certificates), policy records, group records and sealed index pages, each on
 an unmined carrier issued by the root key or by a signer the root names.
 Version 2 of the contract (borg `docs/spec.md`); version 1 records are not
 admitted by any host.
-**Provisional** until its first publish (not yet committed on chain;
-assigned here).
+**Frozen** as of borg v0.14.0, the first release of version 2, which
+applications publish against (beefcat v0.8.0's group wraps are sealed to a
+borg group's receiving key). A change is a new identifier or a new record
+version (borg `docs/frozen.md`).
 
 | Kind | Value | Use |
 |---|---|---|
@@ -212,10 +214,10 @@ assigned here).
 | Key id | `recover` | The recovery anchor output of a root token, and a recovery token's field signature: only the recovery key spends it |
 | Key id | `carrier` | Every carrier's record output and field signature, and the outputs of the one kind of funding tree that funds carriers, under the carrier's issuer |
 | Key id | `chain` | The outputs of funding trees that pay for a chain's first token; never a carrier's. The outpoint a chain's first token spends is the organization's origin |
-| Key id | `custody` | The custody key: a member key derived from the root key, to which every epoch key is wrapped like any member's, so that the root's wallet opens an epoch whoever began it. No host or reader rule reads it |
+| Key id | `custody` | The custody key: a member key derived from the root key, which the tooling keeps in every group, so every epoch key is wrapped to it like any member's. A BRC-100 wallet decrypts only as its identity key, so the root's wallet opens such a wrap only where the root issued it; one another key issued opens only with the root's private key itself. The tooling begins its epochs with the root (borg `docs/spec.md` 11.5). Hosts report a group that lacks the current root's custody key or holds an earlier root's; no reader rule reads it |
 | Key id | `fund` | The embedded wallet's funding key (tooling; no record or rule reads it) |
 | Protocol | `[1, "borg verdict receipt"]`, key id `receipt` | The signature on a version 2 verdict receipt (borg `docs/spec.md` section 17.1): the deciding service's wallet signs SHA-256 of the receipt record. Security level 1, counterparty anyone, so a checker derives the key from the receipt's `by` alone. Not version 1's `[1, "authz decision"]` |
-| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self, data `borg principal hall v2` and a line feed (bcommon `principal`, [principal.md](principal.md)). Frozen with B5 |
+| Protocol | `[2, "borg principal hall"]` | The HMAC a wallet derives a principal's hall suffix from, key id the principal's name, counterparty self, data `borg principal hall v2` and a line feed (bcommon `principal`, [principal.md](principal.md)). Frozen there, with its vectors |
 | Tag | `bo` `0x01` | Token output, first field |
 | Tag | `bo` `0x02` | Funding-tree output |
 | Tag | `bo` `0x04` | Anchor output |
