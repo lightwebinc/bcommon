@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -182,7 +183,12 @@ func (r *RPC) Call(ctx context.Context, method string, params []any, out any) er
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.URL, bytes.NewReader(body))
 		if err != nil {
-			return err
+			// The URL may carry a password: say why it was refused, not the URL.
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				return fmt.Errorf("%s: the RPC URL does not parse: %w", method, ue.Err)
+			}
+			return fmt.Errorf("%s: the RPC request: %w", method, err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if r.User != "" || r.Pass != "" {

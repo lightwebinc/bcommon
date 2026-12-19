@@ -144,6 +144,11 @@ func TestCredentialsInTheURL(t *testing.T) {
 	if strings.Contains(err.Error(), "hunter22") {
 		t.Fatalf("the error repeats the password: %v", err)
 	}
+	// Nor does a URL that does not parse.
+	err = (&RPC{URL: "http://alice:hunter22@host:badport/", ID: testID}).Call(context.Background(), "getinfo", nil, nil)
+	if err == nil || strings.Contains(err.Error(), "hunter22") {
+		t.Fatalf("a bad URL: %v", err)
+	}
 }
 
 func Test429IsRetriedOnce(t *testing.T) {
