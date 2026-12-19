@@ -9,9 +9,12 @@ See the [bcommon README](../README.md#devkit-development-and-test-tooling).
 
 An application's local stand-in chain (`cmd/devchain` calls
 `devchain.Main`): a node's JSON-RPC at `/rpc`, its asset API under
-`/api/v1/`, and a header source at `/v1/root/<height>` and `/v1/tip`. No
-proof of work and no peers: nothing it mines is money. For a laptop, never
-for a network.
+`/api/v1/`, a broadcaster under `/arcade/`, a header source at
+`/v1/root/<height>` and `/v1/tip`, and a chaintracks v2 service under
+`/chaintracks/v2/` and `/arcade/chaintracks/v2/` (from the bcommon release
+that has it). No proof of work and no peers: nothing it mines is money. For
+a laptop, never for a network. The routes and the headers are in
+[docs/devchain.md](../docs/devchain.md).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -28,8 +31,20 @@ certificates:
 | `-dir` | the directory to write `ca.pem`, `<name>.pem` and `<name>-key.pem` into (required) |
 | `-names` | the server names, comma separated (required) |
 
-Exit status: 0, 1 when the chain cannot start or stops with an error, 2 for
-a usage error.
+`devchain fund` pays a BRC-100 wallet coin of a running chain: a block
+reward mined to a key made for the one payment, matured, and paid to the
+wallet's identity key by BRC-29, handed to the wallet mined, with its
+proof, by `internalizeAction`. Each run mines 101 blocks, all through
+`/rpc`, so a journal replays it.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-chain` | `http://127.0.0.1:8080` | the running devchain |
+| `-sats` | `100000000` | what the wallet is paid |
+| `-wallet` | none | the wallet (required): `http://127.0.0.1:3301` for the wire, `json+http://127.0.0.1:3321` for a desktop wallet; loopback only |
+
+Exit status: 0, 1 when the chain cannot start or stops with an error (for
+`fund`: when the wallet was not paid), 2 for a usage error.
 
 ## vectors
 

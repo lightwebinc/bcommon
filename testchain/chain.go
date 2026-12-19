@@ -2,15 +2,20 @@
 // tests and local trials run against: a chain that mines what it is sent,
 // served as a node's JSON-RPC (generatetoaddress, sendrawtransaction,
 // getinfo) and asset API, as an ARC-compatible broadcaster under /arcade,
-// as a fabric ingress (Ingress), and as a header source in the overlay
-// bridge's native shape (/v1/root/<height>, /v1/tip). It is also a chain
-// tracker. It checks what it is sent as a node would in the ways that
-// matter here: inputs exist and are unspent, coinbase is mature, scripts
-// verify, and nothing non-final is mined.
+// as a fabric ingress (Ingress), as a header source in the overlay
+// bridge's native shape (/v1/root/<height>, /v1/tip), and as a chaintracks
+// v2 service under /chaintracks/v2 and /arcade/chaintracks/v2 (Arcade's
+// place for it). It is also a chain tracker. It checks what it is sent as
+// a node would in the ways that matter here: inputs exist and are unspent,
+// coinbase is mature, scripts verify, and nothing non-final is mined.
 //
 // Each transaction is mined in a block of its own, beside a fixed sibling,
 // so every proof is one level deep and every header is a root the chain
-// computed. There is no proof of work and no real block.
+// computed. Every height has an 80-byte header whose hash is the block's
+// hash on every route: the headers above the start height chain, each
+// naming the one before, and those at or below it are empty stand-ins that
+// name none. A header's work is regtest's (bits 207fffff), so its hash
+// meets its own target and nothing more. There is no real block.
 //
 // It is a test helper that lives outside a _test file so that several
 // modules can share it. Nothing here is for real use, and nothing that
@@ -25,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"sort"
@@ -33,6 +39,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/bsv-blockchain/go-sdk/block"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/script/interpreter"
@@ -56,7 +63,10 @@ type Chain struct {
 	mu             sync.Mutex
 	ingressRefused atomic.Int64
 	height         uint32
+	start          uint32
 	roots          map[uint32]chainhash.Hash
+	headers        map[uint32]*block.Header
+	heights        map[chainhash.Hash]uint32 // a header's hash to its height
 	txs            map[string]*transaction.Transaction
 	mined          map[string]uint32
 	cbAt           map[string]uint32 // coinbase txid to height
@@ -91,24 +101,75 @@ type Chain struct {
 
 // New is a chain whose tip is at height start.
 func New(start uint32) *Chain {
-	return &Chain{height: start, roots: map[uint32]chainhash.Hash{},
+	return &Chain{height: start, start: start, roots: map[uint32]chainhash.Hash{},
+		headers: map[uint32]*block.Header{}, heights: map[chainhash.Hash]uint32{},
 		txs: map[string]*transaction.Transaction{}, mined: map[string]uint32{}, cbAt: map[string]uint32{},
 		utxo: map[transaction.Outpoint]*transaction.TransactionOutput{}, spent: map[transaction.Outpoint]string{}, rejected: map[string]string{}}
 }
 
-func blockHash(h uint32) string { return fmt.Sprintf("%064x", uint64(0xb10c)<<32|uint64(h)) }
+// Bits is the compact target every header claims: regtest's, the least
+// work a header can carry.
+const Bits = 0x207fffff
+
+// GenesisTime is the time in the header at height 0; each height after it
+// is ten minutes later, so a chain's headers are the same every run.
+const GenesisTime = 1231006505
+
+var target = func() *big.Int {
+	t := big.NewInt(Bits & 0x007fffff)
+	return t.Lsh(t, 8*(Bits>>24-3))
+}()
+
+// headerLocked is the header at height h (at or below the tip), made the
+// first time it is asked for. Above the start height a header names the
+// one before and carries the root of the block mined there; at or below
+// it, an empty block's header names none and its root is zero, which no
+// proof computes. The nonce is the first whose hash meets the target.
+func (c *Chain) headerLocked(h uint32) *block.Header {
+	if hd, ok := c.headers[h]; ok {
+		return hd
+	}
+	hd := &block.Header{Version: 1, Timestamp: GenesisTime + 600*h, Bits: Bits}
+	if h > c.start {
+		hd.PrevHash = c.headerLocked(h - 1).Hash()
+		hd.MerkleRoot = c.roots[h]
+	}
+	for ; ; hd.Nonce++ {
+		hash := hd.Hash()
+		if hashNumber(hash).Cmp(target) <= 0 {
+			c.heights[hash] = h
+			break
+		}
+	}
+	c.headers[h] = hd
+	return hd
+}
+
+// hashNumber is a hash read as the number a target bounds.
+func hashNumber(h chainhash.Hash) *big.Int {
+	var r [32]byte
+	for i := range h {
+		r[31-i] = h[i]
+	}
+	return new(big.Int).SetBytes(r[:])
+}
+
+// blockHashLocked is the hash of the block at height h, in display hex.
+func (c *Chain) blockHashLocked(h uint32) string {
+	hash := c.headerLocked(h).Hash()
+	return hash.String()
+}
 
 // blockAt is the height of a block hash at or below the tip: every height
-// has a block, those below the start height empty ones.
+// has a block, those at or below the start height empty ones. A hash is
+// known once its header has been made, which it is before it is answered.
 func (c *Chain) blockAt(hash string) (uint32, bool) {
-	var tag, h uint64
-	if len(hash) != 64 || !strings.HasPrefix(hash, strings.Repeat("0", 52)) {
+	ch, err := chainhash.NewHashFromHex(hash)
+	if err != nil || len(hash) != 64 {
 		return 0, false
 	}
-	if _, err := fmt.Sscanf(hash[52:], "%04x%08x", &tag, &h); err != nil || tag != 0xb10c || h > uint64(c.height) {
-		return 0, false
-	}
-	return uint32(h), true
+	h, ok := c.heights[*ch]
+	return h, ok && h <= c.height
 }
 
 // Height is the tip.
@@ -138,6 +199,7 @@ func (c *Chain) mineLocked(txid string) {
 	}
 	c.roots[c.height] = *root
 	c.mined[txid] = c.height
+	c.headerLocked(c.height)
 }
 
 // Mine mines every accepted transaction still waiting, each in its own
@@ -250,7 +312,7 @@ func (c *Chain) Generate(n int, addr string) ([]string, error) {
 		c.mineLocked(id)
 		c.cbAt[id] = c.height
 		c.utxo[transaction.Outpoint{Txid: *cb.TxID(), Index: 0}] = cb.Outputs[0]
-		hashes = append(hashes, blockHash(c.height))
+		hashes = append(hashes, c.blockHashLocked(c.height))
 	}
 	return hashes, nil
 }
@@ -348,8 +410,10 @@ func (c *Chain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && p == "/rpc":
 		c.rpc(w, r)
 	case p == "/v1/tip":
-		h := c.Height()
-		writeJSON(w, map[string]any{"height": h, "hash": blockHash(h)})
+		c.mu.Lock()
+		h, hash := c.height, c.blockHashLocked(c.height)
+		c.mu.Unlock()
+		writeJSON(w, map[string]any{"height": h, "hash": hash})
 	case strings.HasPrefix(p, "/v1/root/"):
 		h, err := strconv.ParseUint(strings.TrimPrefix(p, "/v1/root/"), 10, 32)
 		c.mu.Lock()
@@ -362,6 +426,10 @@ func (c *Chain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"height": h, "merkleRoot": root.String()})
 	case strings.HasPrefix(p, "/api/v1/"):
 		c.asset(w, r, strings.TrimPrefix(p, "/api/v1/"))
+	case strings.HasPrefix(p, "/chaintracks/v2/"):
+		c.chaintracks(w, r, strings.TrimPrefix(p, "/chaintracks/v2"))
+	case strings.HasPrefix(p, "/arcade/chaintracks/v2/"):
+		c.chaintracks(w, r, strings.TrimPrefix(p, "/arcade/chaintracks/v2"))
 	case strings.HasPrefix(p, "/arcade/"):
 		c.arcade(w, r, strings.TrimPrefix(p, "/arcade"))
 	default:
@@ -425,7 +493,7 @@ func (c *Chain) asset(w http.ResponseWriter, r *http.Request, p string) {
 	defer c.mu.Unlock()
 	switch {
 	case p == "bestblockheader/json":
-		writeJSON(w, map[string]any{"hash": blockHash(c.height), "height": c.height, "merkleroot": c.roots[c.height].String()})
+		writeJSON(w, map[string]any{"hash": c.blockHashLocked(c.height), "height": c.height, "merkleroot": c.roots[c.height].String()})
 	case strings.HasPrefix(p, "txmeta/"):
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "txmeta/"), "/json")
 		h, ok := c.mined[id]
@@ -433,7 +501,7 @@ func (c *Chain) asset(w http.ResponseWriter, r *http.Request, p string) {
 			http.NotFound(w, r)
 			return
 		}
-		writeJSON(w, map[string]any{"blockHashes": []string{blockHash(h)}, "blockHeights": []uint32{h}, "subtreeIdxs": []int{0}, "mainChainIndex": 0})
+		writeJSON(w, map[string]any{"blockHashes": []string{c.blockHashLocked(h)}, "blockHeights": []uint32{h}, "subtreeIdxs": []int{0}, "mainChainIndex": 0})
 	case strings.HasPrefix(p, "merkle_proof/"):
 		id := strings.TrimPrefix(p, "merkle_proof/")
 		h, ok := c.mined[id]
@@ -495,7 +563,7 @@ func (c *Chain) asset(w http.ResponseWriter, r *http.Request, p string) {
 	case p == "blocks":
 		off, _ := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 32)
 		h := c.height - uint32(off)
-		writeJSON(w, map[string]any{"data": []map[string]any{{"height": h, "hash": blockHash(h)}}})
+		writeJSON(w, map[string]any{"data": []map[string]any{{"height": h, "hash": c.blockHashLocked(h)}}})
 	case strings.HasPrefix(p, "header/"):
 		hash := strings.TrimSuffix(strings.TrimPrefix(p, "header/"), "/json")
 		h, ok := c.blockAt(hash)
@@ -624,9 +692,74 @@ func (c *Chain) arcade(w http.ResponseWriter, r *http.Request, p string) {
 func (c *Chain) arcadeStatus(id string) map[string]any {
 	st := map[string]any{"txid": id, "txStatus": "SEEN_ON_NETWORK"}
 	if mp, h, ok := c.Proof(id); ok {
-		st["txStatus"], st["blockHeight"], st["merklePath"] = "MINED", h, mp.Hex()
+		c.mu.Lock()
+		hash := c.blockHashLocked(h)
+		c.mu.Unlock()
+		st["txStatus"], st["blockHeight"], st["blockHash"], st["merklePath"] = "MINED", h, hash, mp.Hex()
 	}
 	return st
+}
+
+// chaintracks is a chaintracks v2 service, as a wallet-toolbox wallet's
+// chaintracks client (go-chaintracks client.Client) and bcommon's headers
+// client read it, in bheaderd's shapes: GET /tip and GET /header/height/{h}
+// and /header/hash/{hash} answer a header object, GET /height {"height"}.
+// An unknown height or hash is 404, a malformed one 400.
+func (c *Chain) chaintracks(w http.ResponseWriter, r *http.Request, p string) {
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case p == "/height":
+		writeJSON(w, map[string]any{"height": c.height})
+	case p == "/tip":
+		w.Header().Set("X-Block-Height", strconv.FormatUint(uint64(c.height), 10))
+		writeJSON(w, c.headerObject(c.height))
+	case strings.HasPrefix(p, "/header/height/"):
+		h, err := strconv.ParseUint(strings.TrimPrefix(p, "/header/height/"), 10, 32)
+		switch {
+		case err != nil:
+			writeStatus(w, http.StatusBadRequest, map[string]any{"error": "Invalid height parameter"})
+		case h > uint64(c.height):
+			writeStatus(w, http.StatusNotFound, map[string]any{"error": "Header not found"})
+		default:
+			writeJSON(w, c.headerObject(uint32(h)))
+		}
+	case strings.HasPrefix(p, "/header/hash/"):
+		arg := strings.TrimPrefix(p, "/header/hash/")
+		if _, err := chainhash.NewHashFromHex(arg); err != nil || len(arg) != 64 {
+			writeStatus(w, http.StatusBadRequest, map[string]any{"error": "Invalid hash parameter"})
+			return
+		}
+		h, ok := c.blockAt(arg)
+		if !ok {
+			writeStatus(w, http.StatusNotFound, map[string]any{"error": "Header not found"})
+			return
+		}
+		writeJSON(w, c.headerObject(h))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// headerObject is the header at height h as chaintracks answers it: the
+// six fields, the height and the hash, hashes in display hex.
+func (c *Chain) headerObject(h uint32) map[string]any {
+	hd := c.headerLocked(h)
+	hash := hd.Hash()
+	return map[string]any{
+		"version": hd.Version, "previousHash": hd.PrevHash.String(), "merkleRoot": hd.MerkleRoot.String(),
+		"time": hd.Timestamp, "bits": hd.Bits, "nonce": hd.Nonce, "height": h, "hash": hash.String(),
+	}
+}
+
+func writeStatus(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 // SpendElsewhere marks output vout of txid spent by the transaction by, as

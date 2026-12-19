@@ -78,7 +78,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `termsafe` | Text someone else wrote, filtered before it reaches a terminal, and the same rules checked before a producer publishes text |
 | `sanitize` | The renderer filter: four ordered character rules over a pinned Unicode 15.1 emoji table, which a terminal and a web renderer apply alike before they show text someone else wrote |
 | `goldentest` | Test helpers: a fixed key, hex and transaction parsing that fail the test, and a stub chain tracker |
-| `testchain` | A local stand-in chain for tests: it mines what it is sent and serves a node's RPC and asset API, a broadcaster, an ingress and a header source |
+| `testchain` | A local stand-in chain for tests: it mines what it is sent and serves a node's RPC and asset API, a broadcaster, an ingress, a header source and a chaintracks v2 service ([docs/devchain.md](docs/devchain.md)) |
 
 The TypeScript package under [ts/](ts/), `@lightwebinc/bcommon`, holds the
 twins an overlay topic manager or lookup service needs, tested against the
@@ -101,7 +101,8 @@ repository, tagged `devkit/vX.Y.Z`. It is not the library: an application
 imports it only from its tests and its development commands, and it may own
 what a command owns (flags, signals, the process's streams). It holds
 `devchain` (an application's local stand-in chain command over `testchain`,
-with a journal and, as an option, throwaway certificates), `vectors` (the
+with a journal, `devchain fund` to pay a BRC-100 wallet its coin and, as an
+option, throwaway certificates), `vectors` (the
 golden-vector writer and checker an application's `cmd/vectors` runs) and
 `paidhost` (a stand-in for a host's priced terms route over BRC-104 and
 BRC-105, parameterized by the application's lookup service).

@@ -386,6 +386,12 @@ answers true for; `Refuse` refuses a transaction with the reason it
 returns; `Busy` answers 503 to the RPC and the broadcaster. `Maturity` (100)
 and `CoinbaseValue` are fixed. It is for tests and local trials only.
 
+Every height has a real 80-byte header (`Bits`, `GenesisTime`), whose hash
+is the block's hash on every route, and the chain answers as a chaintracks
+v2 service under `/chaintracks/v2` and `/arcade/chaintracks/v2`, so a
+wallet-toolbox wallet on network `tstn` runs on it. The routes, the
+headers and `devchain fund` are in [devchain.md](devchain.md).
+
 `Send` takes a transaction the chain already holds again, with nothing done
 and no error. A node's `sendrawtransaction` may instead refuse one it
 already has, and `RefuseKnown` (off by default; `SetRefuseKnown` while the
