@@ -526,7 +526,7 @@ func (c *Chain) asset(w http.ResponseWriter, r *http.Request, p string) {
 	defer c.mu.Unlock()
 	switch {
 	case p == "bestblockheader/json":
-		writeJSON(w, map[string]any{"hash": c.blockHashLocked(c.height), "height": c.height, "merkleroot": c.roots[c.height].String()})
+		writeJSON(w, c.assetHeader(c.height))
 	case strings.HasPrefix(p, "txmeta/"):
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "txmeta/"), "/json")
 		h, ok := c.mined[id]
@@ -612,9 +612,21 @@ func (c *Chain) asset(w http.ResponseWriter, r *http.Request, p string) {
 			http.NotFound(w, r)
 			return
 		}
-		writeJSON(w, map[string]any{"hash": hash, "height": h, "merkleroot": c.roots[h].String()})
+		writeJSON(w, c.assetHeader(h))
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+// assetHeader is the header at height h as a Teranode asset API answers it:
+// the six fields, so a reader that hashes them (nodeapi.Header.Check) gets
+// the hash beside them, the height, and hashes in display hex.
+func (c *Chain) assetHeader(h uint32) map[string]any {
+	hd := c.headerLocked(h)
+	hash := hd.Hash()
+	return map[string]any{
+		"hash": hash.String(), "height": h, "version": hd.Version, "previousblockhash": hd.PrevHash.String(),
+		"merkleroot": hd.MerkleRoot.String(), "time": hd.Timestamp, "bits": fmt.Sprintf("%08x", hd.Bits), "nonce": hd.Nonce,
 	}
 }
 

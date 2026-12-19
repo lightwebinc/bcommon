@@ -331,6 +331,36 @@ func TestServedThroughTheClients(t *testing.T) {
 	until(t, "the ingress to refuse a raw transaction", func() bool { return c.IngressRefused() == 1 })
 }
 
+// The asset API's headers carry the six fields, so a reader that hashes
+// them (nodeapi.Header.Check, nodespend.AssetTip) takes the hash they come
+// with: the tip after a block, and a block named by its hash.
+func TestAssetHeadersCheck(t *testing.T) {
+	r := newRig(t)
+	c := r.chain
+	ctx := context.Background()
+	srv := httptest.NewServer(c)
+	defer srv.Close()
+	asset := &nodeapi.Asset{Base: srv.URL}
+	tx := r.coin()
+	if err := (&publish.RPCSettler{RPC: &nodeapi.RPC{URL: srv.URL + "/rpc", ID: "t"}}).Submit(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	best, err := asset.BestHeader(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := best.Check(); err != nil || best.Height != c.Height() {
+		t.Fatalf("the best header: %+v, %v", best, err)
+	}
+	byHash, err := asset.Header(ctx, best.Prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := byHash.Check(); err != nil || byHash.Height != c.Height()-1 || byHash.Hash != best.Prev {
+		t.Fatalf("the parent by hash: %+v, %v", byHash, err)
+	}
+}
+
 // With RefuseKnown a transaction the chain holds is refused when it is sent
 // again, mined, waiting or displaced, by Send and through the RPC; the
 // broadcaster still answers its status. Without it nothing changes.
