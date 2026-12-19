@@ -48,6 +48,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `wirewallet` | A BRC-100 wallet over the wallet wire, loopback only, and a handler that serves one |
 | `jsonwallet` | A BRC-100 wallet over the JSON form of its HTTP interface, as a desktop wallet application serves it, loopback only; and `Open`, which takes either kind of wallet from one URL setting |
 | `contextkey` | A key for one context (a zone, a site, a membership) from any BRC-100 wallet by one HMAC, so that a principal's units cannot be tied to each other or to its identity key; the protocol and label grammar are in [docs/context-keys.md](docs/context-keys.md) |
+| `interestsig` | BRC-77 signatures to anyone over topic interest datagrams (BRC-223 wire version 1): the announcer's signer, the hop's check with public keys alone, and the key lists a hop accepts |
 | `publish` | The settlement leg (EF to an ingress, hex to a node RPC, arcade by default, ARC) and the BEEF object leg to an overlay host, which never share a socket, plus a transition journal |
 | `producer` | A producer's orchestration: fee inputs and change from a coin pool, settlement, the funding-tree lifecycle, the one kept copy of each unproven transaction, and proof collection that republishes what has mined |
 | `chainview` | Whether a transaction can still mine: a settlement leg's error read as a definitive refusal or as transient, and the input another transaction spent |

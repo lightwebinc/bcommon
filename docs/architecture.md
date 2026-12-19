@@ -63,6 +63,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `groupseal` | none | yes |
 | 0 | `testchain` | none | yes |
 | 0 | `module` | none | yes |
+| 0 | `interestsig` | none | yes |
 | 1 | `jsonwallet` | `wirewallet` | yes |
 | 1 | `store` | `cbor`, `commit` | no |
 | 1 | `record` | `cbor` | no |
