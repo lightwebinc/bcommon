@@ -257,7 +257,10 @@ func (j *journaled) noteSent(line []byte) {
 // broadcastLine is the journal line for a transaction the chain's
 // broadcaster (POST /arcade/tx) accepted: the same transaction sent by
 // RPC, so a replay rebuilds what a wallet spent, not only what was mined
-// or funded by RPC. Empty when the chain refused it or holds it already.
+// or funded by RPC. Empty when the chain refused it or the journal sends it
+// already. The caller marks it sent once the line is written. A chain an
+// embedder filled by Send before Journaled, with RefuseKnown set, would
+// refuse such a line on replay: devchain does neither.
 func (j *journaled) broadcastLine(body []byte, rec *httptest.ResponseRecorder) []byte {
 	if rec.Code != http.StatusOK {
 		return nil
@@ -280,7 +283,6 @@ func (j *journaled) broadcastLine(body []byte, rec *httptest.ResponseRecorder) [
 	if err != nil {
 		return nil
 	}
-	j.sent[id] = true
 	return line
 }
 
@@ -322,7 +324,6 @@ func (j *journaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "journal: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		j.noteSent(line.Bytes())
 	case broadcast:
 		line.Write(j.broadcastLine(body, rec))
 	}
@@ -336,6 +337,9 @@ func (j *journaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "journal: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// Sent only once written: a write that failed leaves the
+		// transaction to be journaled when it is posted again.
+		j.noteSent(line.Bytes())
 	}
 	if broadcast {
 		for k, v := range rec.Header() {
