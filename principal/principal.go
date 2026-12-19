@@ -120,7 +120,7 @@ func Ensure(ctx context.Context, o Options) (*Principal, error) {
 	p.h.mu.Lock()
 	s, err := p.h.load()
 	if err == nil {
-		err = p.initDevice(&s)
+		err = p.initDevice(ctx, &s)
 	}
 	p.h.mu.Unlock()
 	if err != nil {
@@ -139,8 +139,10 @@ func Ensure(ctx context.Context, o Options) (*Principal, error) {
 // stored, generates one: a device that shares the root's wallet holds a key
 // the seed cannot make, so the root's wallet on another device cannot act
 // as this one. A paired device with its own wallet uses its member key,
-// made in Pair.
-func (p *Principal) initDevice(s *state) error {
+// derived from the organization's root key once a Step has read and kept
+// it; a later Ensure derives it again from the kept root, through the
+// wallet only.
+func (p *Principal) initDevice(ctx context.Context, s *state) error {
 	if s.Hall == "" {
 		s.Hall = p.Hall
 	}
@@ -149,7 +151,15 @@ func (p *Principal) initDevice(s *state) error {
 	}
 	if s.Paired {
 		// The member key needs the organization's root key, read through
-		// a host: Step does that, so Ensure waits on nothing.
+		// a host: Step does that, so Ensure waits on no host. A root kept
+		// by an earlier Step is read from the home.
+		if s.Root != "" {
+			k, err := p.memberKey(ctx, s.Root)
+			if err != nil {
+				return err
+			}
+			p.device = k
+		}
 		return p.h.save(*s)
 	}
 	k, ok, err := deviceKey(s)
@@ -188,26 +198,35 @@ func (p *Principal) resolvePaired(ctx context.Context, s *state, o Origin) error
 	if p.deviceKey() != nil {
 		return nil
 	}
-	raw, err := hex.DecodeString(s.Root)
-	if err != nil {
-		return err
-	}
-	kept, err := ec.PublicKeyFromBytes(raw)
-	if err != nil {
-		return err
-	}
-	l, err := contextkey.BorgMember(kept)
-	if err != nil {
-		return err
-	}
-	k, err := contextkey.Derive(ctx, p.o.Wallet, p.o.Originator, l)
+	k, err := p.memberKey(ctx, s.Root)
 	if err != nil {
 		return err
 	}
 	p.mu.Lock()
-	p.device = k.Private
+	p.device = k
 	p.mu.Unlock()
 	return nil
+}
+
+// memberKey is this wallet's member key under the kept root key (hex).
+func (p *Principal) memberKey(ctx context.Context, root string) (*ec.PrivateKey, error) {
+	raw, err := hex.DecodeString(root)
+	if err != nil {
+		return nil, err
+	}
+	kept, err := ec.PublicKeyFromBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+	l, err := contextkey.BorgMember(kept)
+	if err != nil {
+		return nil, err
+	}
+	k, err := contextkey.Derive(ctx, p.o.Wallet, p.o.Originator, l)
+	if err != nil {
+		return nil, err
+	}
+	return k.Private, nil
 }
 
 func hexOf(k *ec.PublicKey) string { return hex.EncodeToString(k.Compressed()) }
@@ -229,8 +248,15 @@ func (p *Principal) deviceKey() *ec.PrivateKey {
 	return p.device
 }
 
+// DeviceKey is the device key this principal signs the index with: the key
+// kept in the application home for a device on the root's wallet, or a
+// paired device's member key. It is a secret: the caller holds it as such
+// and never logs or prints it. nil when Device is nil.
+func (p *Principal) DeviceKey() *ec.PrivateKey { return p.deviceKey() }
+
 // Device is the device key's public half: what the root admits. A paired
-// device has none until a Step has read the organization's root key.
+// device has none until a Step has read the organization's root key; an
+// Ensure after that derives it from the root key the home kept.
 func (p *Principal) Device() *ec.PublicKey {
 	k := p.deviceKey()
 	if k == nil {

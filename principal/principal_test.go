@@ -688,3 +688,51 @@ func TestNotASigner(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// DeviceKey is the private half of Device: the stored key on the root's
+// wallet, and a paired device's member key, which an Ensure after the first
+// Step derives from the kept root with no chain, even when the home also
+// holds a device key from before it was paired.
+func TestDeviceKey(t *testing.T) {
+	f := newFake(100)
+	w := testWallet(t, rootOne)
+	adir := t.TempDir()
+	a := ensure(t, w, adir, f, nil)
+	if a.DeviceKey() == nil || hexKey(a.DeviceKey().PubKey()) != hexKey(a.Device()) {
+		t.Fatal("DeviceKey is not Device's private half")
+	}
+	step(t, a)
+	a2, err := Ensure(context.Background(), Options{Wallet: w, Originator: "x", Home: adir})
+	if err != nil || !a2.DeviceKey().PubKey().IsEqual(a.Device()) {
+		t.Fatalf("the stored device key read back as another: %v", err)
+	}
+
+	hall, o, _ := a.Organization()
+	dir := t.TempDir()
+	// a device key kept from before the home was paired
+	if err := os.WriteFile(filepath.Join(dir, "borg-principal-default.json"), []byte(`{"hall":"org_aaaaaaaaaa","device":"`+rootOne+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pair(dir, "", Code(hall, o)); err != nil {
+		t.Fatal(err)
+	}
+	other := testWallet(t, "4242424242424242424242424242424242424242424242424242424242424242")
+	d := ensure(t, other, dir, f, nil)
+	if d.DeviceKey() != nil || d.Device() != nil {
+		t.Fatal("a member key before the root key was read")
+	}
+	step(t, d)
+	ml, _ := contextkey.BorgMember(a.Root.Public)
+	mk, _ := contextkey.Derive(context.Background(), other, "x", ml)
+	if d.DeviceKey() == nil || hexKey(d.DeviceKey().PubKey()) != mk.Hex() {
+		t.Fatal("a paired device's DeviceKey is not its member key")
+	}
+	// no chain: the member key comes from the kept root
+	d2, err := Ensure(context.Background(), Options{Wallet: other, Originator: "x", Home: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2.DeviceKey() == nil || hexKey(d2.DeviceKey().PubKey()) != mk.Hex() || hexKey(d2.Device()) != mk.Hex() {
+		t.Fatal("Ensure did not derive the member key from the kept root")
+	}
+}
