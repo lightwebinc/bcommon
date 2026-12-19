@@ -51,7 +51,9 @@ type Profile struct {
 // sheet's id as the chain hashes it, then the output index, big-endian.
 type Outpoint = [36]byte
 
-// Seen is a door's record of the stamps it accepted.
+// Seen is a door's record of the stamps it accepted. A Verifier calls it
+// under its own lock, so one Seen belongs to one Verifier; a Seen shared by
+// several must exclude them itself.
 type Seen interface {
 	// Lookup reports the carrier recorded on a stamp, if any.
 	Lookup(o Outpoint) (carrier [32]byte, ok bool)
@@ -296,6 +298,8 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	}
 	fd := p.Carrier.FundingDerivation()
 	madeOut := v.Policy.To != nil
+	// A door that requires stamps made out to it can derive only that key:
+	// any other stamp, the minter's open one included, is REFUSED-UNBOUND.
 	if madeOut {
 		want, err := v.Policy.To(ctx, fd, identity)
 		if err != nil {
@@ -325,7 +329,14 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	if stampOut.Satoshis < v.Policy.MinValue {
 		return refuse(verify.RefusedValue, "the stamp is worth %d sat, under this door's floor of %d", stampOut.Satoshis, v.Policy.MinValue)
 	}
-	if code, why := v.used(op, *txid, height, where); code != "" {
+	// A carrier already recorded is refused here. Another carrier on a
+	// recorded stamp is judged only after step 8: until its signature over
+	// the stamp is checked it may be anyone's forgery, and REFUSED-FORK
+	// says the minter signed two.
+	v.mu.Lock()
+	code, why := v.used(op, *txid, height, where, false)
+	v.mu.Unlock()
+	if code != "" {
 		return refuse(code, "%s", why)
 	}
 
@@ -342,6 +353,9 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	switch k, err := verify.Check(ctx, tx, v.Headers); k {
 	case verify.Passed:
 	case verify.ProofRefused, verify.AncestryMissing:
+		// A header source that has not reached the sheet's block yet says
+		// "no" as well: a door that runs one behind the chain refuses a
+		// fresh sheet until it catches up, and the minter sends it again.
 		return refuse(verify.RefusedBump, "the sheet %s is not in a block your header source holds at height %d: %v", sheetID, height, err)
 	case verify.ScriptRefused:
 		return refuse(verify.RefusedSig, "the carrier's input does not satisfy the stamp: %v", err)
@@ -391,7 +405,7 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 
 	if v.Policy.Seen != nil {
 		v.mu.Lock()
-		code, why := v.used(op, *txid, height, where)
+		code, why := v.used(op, *txid, height, where, true)
 		if code == "" {
 			if err := v.Policy.Seen.Add(op, *txid, height); err != nil {
 				code, why = verify.Error, fmt.Sprintf("the record of stamps used could not take %s: %v", where, err)
@@ -415,9 +429,11 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	return s, verify.Verified, ""
 }
 
-// used is step 7's record check: the sheet below the record's floor, or
-// the stamp already in it.
-func (v *Verifier) used(op Outpoint, txid chainhash.Hash, height uint32, where string) (verify.Code, string) {
+// used is the record check, under v.mu: the sheet below the record's
+// floor, or the stamp already in it. Before step 8 (proven false) only the
+// same carrier is refused; another carrier is refused once proven, when
+// its minter's signature on it is checked.
+func (v *Verifier) used(op Outpoint, txid chainhash.Hash, height uint32, where string, proven bool) (verify.Code, string) {
 	seen := v.Policy.Seen
 	if seen == nil {
 		return "", ""
@@ -431,6 +447,8 @@ func (v *Verifier) used(op Outpoint, txid chainhash.Hash, height uint32, where s
 		return "", ""
 	case by == [32]byte(txid):
 		return verify.RefusedReplay, fmt.Sprintf("stamp %s was used here before, by this same carrier", where)
+	case !proven:
+		return "", ""
 	default:
 		return verify.RefusedFork, fmt.Sprintf("stamp %s was used here before, by another carrier %s: its minter signed two carriers on one stamp", where, chainhash.Hash(by))
 	}

@@ -457,6 +457,13 @@ func postages() (*postageVector, error) {
 			return nil
 		}},
 
+		{"two faults: mineable, and the payload breaks the rules", "open", 2, postagePolicy{}, "REFUSED-MINEABLE", false, "open", func(c *carrierSpec) error {
+			c.sequence = 1
+			r, err := k.record(postageRecordKeyID, postagePayload(0x02, minter.PubKey().Compressed(), "two faults"))
+			c.record = r
+			return err
+		}},
+
 		// 3. One canonical signature.
 		{"a second push after the signature", "open", 3, postagePolicy{}, "REFUSED-UNLOCKING", false, "open", func(c *carrierSpec) error {
 			c.after = func(tx *transaction.Transaction) error {
@@ -470,6 +477,13 @@ func postages() (*postageVector, error) {
 		{"high S", "open", 3, postagePolicy{}, "REFUSED-UNLOCKING", false, "open", func(c *carrierSpec) error {
 			c.after = highS
 			return nil
+		}},
+
+		{"two faults: high S, and the record under another key id", "open", 3, postagePolicy{}, "REFUSED-UNLOCKING", false, "open", func(c *carrierSpec) error {
+			c.after = highS
+			r, err := k.record(postageOtherKeyID, postagePayload(postageVersion, minter.PubKey().Compressed(), "two faults"))
+			c.record = r
+			return err
 		}},
 
 		// 4. The payload's rules.
@@ -562,12 +576,43 @@ func postages() (*postageVector, error) {
 		return &postageSeen{Floor: 0, Entries: []postageSeenEntry{{SheetTxid: sheetID, Vout: k.vouts["open"], Carrier: carrier}}}
 	}
 	add("used here before by this carrier", "open", 7, postagePolicy{Seen: seenOn(used.TxID().String())}, "REFUSED-REPLAY", false, usedProof, nil)
-	add("used here before by another carrier", "open", 7, postagePolicy{Seen: seenOn(stranger.String())}, "REFUSED-FORK", false, usedProof, nil)
+	add("used here before by another carrier", "open", 8, postagePolicy{Seen: seenOn(stranger.String())}, "REFUSED-FORK", false, usedProof, nil)
 	add("spent by another transaction", "open", 10, postagePolicy{Spends: &postageSpend{Spender: stranger.String()}}, "REFUSED-RETRACTED", false, usedProof, nil)
 	add("spent by this carrier", "open", 0, postagePolicy{Spends: &postageSpend{Spender: used.TxID().String()}}, "VERIFIED", false, usedProof,
 		&postageStamp{MinterHex: hex.EncodeToString(minter.PubKey().Compressed()), SheetTxid: sheetID, Vout: k.vouts["open"],
 			Value: postageStampSats, Height: postageSheetHeight, PayloadHex: hex.EncodeToString(pushdrop.Decode(base.record).Fields[0]),
 			Carrier: used.TxID().String()})
+
+	// The used carrier with one bit of R flipped: still one canonical
+	// signature, no longer the minter's. On a stamp recorded under the
+	// genuine carrier it is a forgery, refused at the script, never taken
+	// for the minter signing two.
+	forged, err := transaction.NewTransactionFromBytes(used.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	forged.Inputs[0].SourceTransaction = k.sheet
+	us := append(script.Script{}, *forged.Inputs[0].UnlockingScript...)
+	us[1+4+int(us[1+3])/2] ^= 0x01
+	forged.Inputs[0].UnlockingScript = &us
+	fp, err := atomic(forged)
+	if err != nil {
+		return nil, err
+	}
+	add("forged carrier on a used stamp", "open", 8, postagePolicy{Seen: seenOn(used.TxID().String())}, "REFUSED-SIG", false, fp, nil)
+
+	// A carrier that spends an output the sheet does not have.
+	missing, err := transaction.NewTransactionFromBytes(used.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	missing.Inputs[0].SourceTransaction = k.sheet
+	missing.Inputs[0].SourceTxOutIndex = 99
+	if p, err := atomic(missing); err != nil {
+		return nil, err
+	} else {
+		add("spends an output the sheet does not have", "open", 1, postagePolicy{}, "REFUSED-DECODE", false, p, nil)
+	}
 
 	raw, _ := hex.DecodeString(usedProof)
 	add("truncated", "open", 1, postagePolicy{}, "REFUSED-DECODE", false, hex.EncodeToString(raw[:len(raw)-10]), nil)

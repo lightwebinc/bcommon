@@ -20,7 +20,10 @@
 //     signature over the payload verifies under it
 //  6. the stamp has the profile's tag, and its key is the same identity's
 //     (made out to this door, when the door's policy says so)
-//  7. the door's policy: face value, not used here before
+//  7. the door's policy: face value, not used here before by this
+//     carrier (another carrier on a used stamp is refused after step 8,
+//     once its signature is checked: REFUSED-FORK then means the minter
+//     signed two)
 //  8. the carrier's input satisfies the stamp's script, and the sheet's
 //     Merkle path leads to a root the header source holds at that height
 //  9. the door's policy: the sheet's age and confirmations

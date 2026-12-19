@@ -223,3 +223,64 @@ func TestVectors(t *testing.T) {
 		}
 	}
 }
+
+// countingTracker counts the questions a door asks its header source.
+type countingTracker struct {
+	*goldentest.Tracker
+	asked int
+}
+
+func (c *countingTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
+	c.asked++
+	return c.Tracker.IsValidRootForHeight(ctx, root, height)
+}
+
+// TestRefusalsAskNothing: a proof refused at steps 1 to 7 costs the door
+// arithmetic only, never a question to its header source.
+func TestRefusalsAskNothing(t *testing.T) {
+	v := readPostageVector(t)
+	ctx := context.Background()
+	door, err := ec.PrivateKeyFromHex(v.DoorKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dw, err := wallet.NewCompletedProtoWallet(door)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	for _, c := range v.Cases {
+		if c.Step < 1 || c.Step > 7 {
+			continue
+		}
+		n++
+		tr := &countingTracker{Tracker: &goldentest.Tracker{Roots: map[uint32]string{}, Tip: v.Tip}}
+		for _, b := range v.Blocks {
+			tr.Roots[b.Height] = b.RootHex
+		}
+		ver := &postage.Verifier{Headers: tr, Policy: postage.Policy{MinValue: c.Policy.MinValue}}
+		if c.Policy.To {
+			ver.Policy.To = postage.WalletBinder(dw, v.Originator)
+		}
+		if s := c.Policy.Seen; s != nil {
+			seen := &memSeen{floor: s.Floor, m: map[postage.Outpoint][32]byte{}}
+			for _, e := range s.Entries {
+				h, err := chainhash.NewHashFromHex(e.Carrier)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seen.m[outpoint(t, e.SheetTxid, e.Vout)] = *h
+			}
+			ver.Policy.Seen = seen
+		}
+		if _, code, _ := ver.Check(ctx, goldentest.Hex(t, c.ProofHex), vectorProfile(t, v, c.AtLeast)); string(code) != c.Code {
+			t.Fatalf("%s: code %s, want %s", c.Name, code, c.Code)
+		}
+		if tr.asked != 0 {
+			t.Errorf("%s: refused at step %d after %d question(s) to the header source", c.Name, c.Step, tr.asked)
+		}
+	}
+	if n < 20 {
+		t.Fatalf("only %d cases refused at steps 1 to 7", n)
+	}
+}
