@@ -64,6 +64,7 @@ type Chain struct {
 	ingressRefused atomic.Int64
 	height         uint32
 	start          uint32
+	allMade        bool // every header at or below the tip made once (blockAt)
 	roots          map[uint32]chainhash.Hash
 	headers        map[uint32]*block.Header
 	heights        map[chainhash.Hash]uint32 // a header's hash to its height
@@ -129,9 +130,32 @@ func (c *Chain) headerLocked(h uint32) *block.Header {
 	if hd, ok := c.headers[h]; ok {
 		return hd
 	}
+	if h > c.height {
+		// Every caller asks for a height at or below the tip; a header
+		// above it would chain through billions of heights.
+		panic(fmt.Sprintf("testchain: header %d above the tip %d", h, c.height))
+	}
+	// Made from the lowest height still missing up, not by recursion: a
+	// chain is as deep as it is high.
+	low := h
+	for low > c.start {
+		if _, ok := c.headers[low-1]; ok {
+			break
+		}
+		low--
+	}
+	for i := low; i <= h; i++ {
+		c.makeHeaderLocked(i)
+	}
+	return c.headers[h]
+}
+
+// makeHeaderLocked makes the header at height h, whose parent (above the
+// start height) is made already.
+func (c *Chain) makeHeaderLocked(h uint32) {
 	hd := &block.Header{Version: 1, Timestamp: GenesisTime + 600*h, Bits: Bits}
 	if h > c.start {
-		hd.PrevHash = c.headerLocked(h - 1).Hash()
+		hd.PrevHash = c.headers[h-1].Hash()
 		hd.MerkleRoot = c.roots[h]
 	}
 	for ; ; hd.Nonce++ {
@@ -142,7 +166,6 @@ func (c *Chain) headerLocked(h uint32) *block.Header {
 		}
 	}
 	c.headers[h] = hd
-	return hd
 }
 
 // hashNumber is a hash read as the number a target bounds.
@@ -169,6 +192,16 @@ func (c *Chain) blockAt(hash string) (uint32, bool) {
 		return 0, false
 	}
 	h, ok := c.heights[*ch]
+	if !ok && !c.allMade {
+		// A hash a client kept from before a restart: every header is made
+		// once, so a hash the chain has answered is known again.
+		c.headerLocked(c.height)
+		for i := uint32(0); i <= c.start && i <= c.height; i++ {
+			c.headerLocked(i)
+		}
+		c.allMade = true
+		h, ok = c.heights[*ch]
+	}
 	return h, ok && h <= c.height
 }
 
@@ -561,7 +594,15 @@ func (c *Chain) asset(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		writeJSON(w, map[string]any{"hash": hash, "height": h, "coinbase_tx": cb})
 	case p == "blocks":
-		off, _ := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 32)
+		off, err := strconv.ParseUint(r.URL.Query().Get("offset"), 10, 32)
+		if q := r.URL.Query().Get("offset"); q != "" && err != nil {
+			http.Error(w, "bad offset", http.StatusBadRequest)
+			return
+		}
+		if off > uint64(c.height) {
+			http.NotFound(w, r)
+			return
+		}
 		h := c.height - uint32(off)
 		writeJSON(w, map[string]any{"data": []map[string]any{{"height": h, "hash": c.blockHashLocked(h)}}})
 	case strings.HasPrefix(p, "header/"):

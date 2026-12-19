@@ -164,3 +164,34 @@ func TestHeadersAreTheSameEveryRun(t *testing.T) {
 		}
 	}
 }
+
+// An offset past the tip is not found, and a malformed one is refused:
+// neither reaches a height below zero (which once recursed through four
+// billion headers and ended the process).
+func TestBlocksOffsetPastTheTip(t *testing.T) {
+	r := newRig(t)
+	srv := httptest.NewServer(r.chain)
+	defer srv.Close()
+	for q, want := range map[string]int{"0": 200, "100000": 404, "4294967295": 404, "x": 400} {
+		if code := getJSON(t, srv.URL+"/api/v1/blocks?offset="+q, &map[string]any{}); code != want {
+			t.Fatalf("offset %s: %d, want %d", q, code, want)
+		}
+	}
+}
+
+// A hash a client kept is known to a chain started afresh, before any
+// route has asked for its height: an empty block below the start height
+// included.
+func TestKeptHashKnownAfterRestart(t *testing.T) {
+	a, b := newRig(t), newRig(t)
+	sa := httptest.NewServer(a.chain)
+	var ha ctHeader
+	getJSON(t, sa.URL+"/chaintracks/v2/header/height/1", &ha)
+	sa.Close()
+	sb := httptest.NewServer(b.chain)
+	defer sb.Close()
+	var hb ctHeader
+	if code := getJSON(t, sb.URL+"/chaintracks/v2/header/hash/"+ha.Hash.String(), &hb); code != 200 || hb.Height != 1 {
+		t.Fatalf("%d, height %d", code, hb.Height)
+	}
+}
