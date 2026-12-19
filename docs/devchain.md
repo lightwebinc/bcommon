@@ -28,6 +28,13 @@ work, as `headers` does, takes it. The time is `GenesisTime` plus ten
 minutes a height, so the same chain has the same headers every run and a
 replayed journal answers the hashes a wallet already holds.
 
+The asset API's `header/{hash}/json` and `bestblockheader/json` answer a
+header's six fields (`version`, `previousblockhash`, `merkleroot`, `time`,
+`bits`, `nonce`) beside its `hash` and `height`, as a Teranode node does,
+so a reader that hashes them before it trusts the hash (`nodeapi`'s
+`Header.Check`, which a spend source's best block goes through) reads the
+devchain as it reads a node.
+
 ## The chaintracks v2 service
 
 The routes a wallet-toolbox wallet's chaintracks client (go-chaintracks
