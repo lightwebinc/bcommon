@@ -65,7 +65,7 @@ func FuzzVerify(f *testing.F) {
 	good, _ := Signer(k)([]byte("x"))
 	f.Add([]byte("x"), good)
 	f.Add([]byte{}, []byte{})
-	f.Fuzz(func(t *testing.T, msg, sig []byte) {
+	f.Fuzz(func(_ *testing.T, msg, sig []byte) {
 		_, _ = Verify(msg, sig) // must not panic
 	})
 }
