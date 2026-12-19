@@ -63,6 +63,16 @@
 // The scalar multiplications are go-sdk's, whose timing is that of its
 // curve arithmetic for every caller in this library; nothing here adds a
 // secret-dependent branch.
+//
+// Version 1 of the envelope is frozen: beefcat v0.8.0 is the first
+// application to publish envelopes (its group wraps), and they are read
+// for as long as anyone holds them. The layout above, the domain string
+// "bcommon group seal v1", the context info, the salt and the KDF stay
+// as they are, held to testdata/vectors/groupseal-v1.json. A change to
+// any of them is a new envelope version under a new domain string, never
+// an edit. Only
+// the hedge of the ephemeral scalar is local to a sealer: no opener
+// computes it, so it may change within version 1.
 package groupseal
 
 import (
