@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	sdkhash "github.com/bsv-blockchain/go-sdk/primitives/hash"
+	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -40,6 +41,10 @@ type Profile struct {
 	// IdentityOf returns the identity key bytes the payload names. It only
 	// reads them; step 5 judges them.
 	IdentityOf func(payload []byte) ([]byte, error)
+	// StampKeyID, when set, is the stamp's key id the payload names, in
+	// place of the stamp derivation's own: for a profile whose minter draws
+	// a fresh key for each sheet. It runs after the payload's rules passed.
+	StampKeyID func(payload []byte) (string, error)
 	// AtLeast is true only for a profile frozen with the older rule for
 	// "cannot be mined": lock time at least 4102444800 and an input that is
 	// not final. Every other profile requires exactly that lock time and
@@ -189,7 +194,7 @@ func refuse(c verify.Code, format string, args ...any) (*Stamp, verify.Code, str
 // the spend view, the door's wallet or its record could not answer, or
 // the profile is incomplete.
 func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, verify.Code, string) {
-	if p.Classify == nil || p.IdentityOf == nil || p.Carrier.ValidatePayload == nil || len(p.Carrier.FundingTag) == 0 {
+	if !p.complete() {
 		return refuse(verify.Error, "%v", errIncomplete)
 	}
 	if v.Headers == nil {
@@ -197,10 +202,7 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	}
 
 	// 1. Bounds and shape.
-	bound := v.MaxBytes
-	if bound <= 0 {
-		bound = DefaultMaxBytes
-	}
+	bound := v.bound()
 	if len(proof) > bound {
 		return refuse(verify.RefusedDecode, "the proof is %d bytes, over %d", len(proof), bound)
 	}
@@ -236,6 +238,15 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 			return refuse(verify.RefusedDecode, "the proof names a transaction it does not hold")
 		}
 	}
+	return v.check(ctx, tx, *txid, sheet, p, true)
+}
+
+// check runs the rest of the order on a carrier whose one input has its
+// sheet attached. prove is false for a sheet AddSheet proved: step 8 then
+// runs the carrier's script alone, with no question to the header source.
+func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid chainhash.Hash, sheet *transaction.Transaction,
+	p Profile, prove bool) (*Stamp, verify.Code, string) {
+	in := tx.Inputs[0]
 	vout := in.SourceTxOutIndex
 	if uint64(vout) >= uint64(len(sheet.Outputs)) || sheet.Outputs[vout] == nil {
 		return refuse(verify.RefusedDecode, "the carrier spends output %d, which the sheet does not have", vout)
@@ -297,6 +308,13 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 		return refuse(verify.RefusedDecode, "the carrier does not spend a stamp of this profile")
 	}
 	fd := p.Carrier.FundingDerivation()
+	if p.StampKeyID != nil {
+		id, err := p.StampKeyID(car.Payload)
+		if err != nil {
+			return refuse(verify.RefusedDecode, "the payload names no stamp key id: %v", err)
+		}
+		fd.KeyID = id
+	}
 	madeOut := v.Policy.To != nil
 	// A door that requires stamps made out to it can derive only that key:
 	// any other stamp, the minter's open one included, is REFUSED-UNBOUND.
@@ -334,62 +352,25 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	// the stamp is checked it may be anyone's forgery, and REFUSED-FORK
 	// says the minter signed two.
 	v.mu.Lock()
-	code, why := v.used(op, *txid, height, where, false)
+	code, why := v.used(op, txid, height, where, false)
 	v.mu.Unlock()
 	if code != "" {
 		return refuse(code, "%s", why)
 	}
 
-	// 8. SPV: the one question to the header source.
-	if len(sheet.Bytes()) == 64 {
-		// A 64-byte transaction reads as an inner node of a Merkle tree.
-		// No sheet that holds a stamp is that short; the rule stands for
-		// the day a profile's stamp is.
-		return refuse(verify.RefusedBump, "the sheet is 64 bytes, the length of a forged inner node")
-	}
-	if _, err := sheet.MerklePath.ComputeRoot(sheetID); err != nil {
-		return refuse(verify.RefusedBump, "the Merkle path does not lead from the sheet %s: %v", sheetID, err)
-	}
-	switch k, err := verify.Check(ctx, tx, v.Headers); k {
-	case verify.Passed:
-	case verify.ProofRefused, verify.AncestryMissing:
-		// A header source that has not reached the sheet's block yet says
-		// "no" as well: a door that runs one behind the chain refuses a
-		// fresh sheet until it catches up, and the minter sends it again.
-		return refuse(verify.RefusedBump, "the sheet %s is not in a block your header source holds at height %d: %v", sheetID, height, err)
-	case verify.ScriptRefused:
+	// 8. SPV: the one question to the header source; for a sheet held, the
+	// carrier's script alone.
+	if prove {
+		if code, why := v.prove(ctx, tx, sheet, height); code != "" {
+			return refuse(code, "%s", why)
+		}
+	} else if ok, err := spv.VerifyScripts(ctx, tx); err != nil || !ok {
 		return refuse(verify.RefusedSig, "the carrier's input does not satisfy the stamp: %v", err)
-	default:
-		return refuse(verify.Error, "the header source could not answer: %v", err)
 	}
 
 	// 9. Age and confirmations.
-	if v.Policy.MaxAge > 0 || v.Policy.MinConf > 1 {
-		lo, hi, err := tipRange(ctx, v.Headers)
-		if err != nil {
-			return refuse(verify.Error, "the header source could not give its tip: %v", err)
-		}
-		ageAt := func(t uint32) uint32 {
-			if t > height {
-				return t - height
-			}
-			return 0
-		}
-		// Sources whose tips put the sheet on both sides of a limit give
-		// no verdict: a lagging one must not refuse, a lying one must not
-		// admit.
-		if c := v.Policy.MinConf; c > 1 && uint64(ageAt(lo))+1 < uint64(c) {
-			if uint64(ageAt(hi))+1 >= uint64(c) {
-				return refuse(verify.Error, "the header sources' tips differ, %d to %d, and disagree on whether the sheet has %d confirmations", lo, hi, c)
-			}
-			return refuse(verify.RefusedStale, "the sheet has %d confirmation(s) at tip %d, under the %d this door requires", ageAt(hi)+1, hi, c)
-		}
-		if m := v.Policy.MaxAge; m > 0 && ageAt(hi) > m {
-			if ageAt(lo) <= m {
-				return refuse(verify.Error, "the header sources' tips differ, %d to %d, and disagree on whether the sheet is within %d blocks", lo, hi, m)
-			}
-			return refuse(verify.RefusedStale, "the sheet lies %d blocks below tip %d, over the %d this door allows", ageAt(lo), lo, m)
-		}
+	if code, why := v.age(ctx, height); code != "" {
+		return refuse(code, "%s", why)
 	}
 
 	// 10. Unspent.
@@ -405,9 +386,9 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 
 	if v.Policy.Seen != nil {
 		v.mu.Lock()
-		code, why := v.used(op, *txid, height, where, true)
+		code, why := v.used(op, txid, height, where, true)
 		if code == "" {
-			if err := v.Policy.Seen.Add(op, *txid, height); err != nil {
+			if err := v.Policy.Seen.Add(op, txid, height); err != nil {
 				code, why = verify.Error, fmt.Sprintf("the record of stamps used could not take %s: %v", where, err)
 			}
 		}
@@ -423,7 +404,7 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 		Height:   height,
 		Payload:  bytes.Clone(car.Payload),
 		MadeOut:  madeOut,
-		Carrier:  *txid,
+		Carrier:  txid,
 	}
 	copy(s.Minter[:], identity.Compressed())
 	return s, verify.Verified, ""
@@ -460,4 +441,65 @@ func tipRange(ctx context.Context, t chaintracker.ChainTracker) (uint32, uint32,
 	}
 	h, err := t.CurrentHeight(ctx)
 	return h, h, err
+}
+
+// prove is step 8: the sheet's Merkle path checked by arithmetic, then the
+// one question to the header source, through subject (the carrier, whose
+// script is run too, or the sheet itself).
+func (v *Verifier) prove(ctx context.Context, subject, sheet *transaction.Transaction, height uint32) (verify.Code, string) {
+	sheetID := sheet.TxID()
+	if len(sheet.Bytes()) == 64 {
+		// A 64-byte transaction reads as an inner node of a Merkle tree.
+		// No sheet that holds a stamp is that short; the rule stands for
+		// the day a profile's stamp is.
+		return verify.RefusedBump, "the sheet is 64 bytes, the length of a forged inner node"
+	}
+	if _, err := sheet.MerklePath.ComputeRoot(sheetID); err != nil {
+		return verify.RefusedBump, fmt.Sprintf("the Merkle path does not lead from the sheet %s: %v", sheetID, err)
+	}
+	switch k, err := verify.Check(ctx, subject, v.Headers); k {
+	case verify.Passed:
+		return "", ""
+	case verify.ProofRefused, verify.AncestryMissing:
+		// A header source that has not reached the sheet's block yet says
+		// "no" as well: a door that runs one behind the chain refuses a
+		// fresh sheet until it catches up, and the minter sends it again.
+		return verify.RefusedBump, fmt.Sprintf("the sheet %s is not in a block your header source holds at height %d: %v", sheetID, height, err)
+	case verify.ScriptRefused:
+		return verify.RefusedSig, fmt.Sprintf("the carrier's input does not satisfy the stamp: %v", err)
+	default:
+		return verify.Error, fmt.Sprintf("the header source could not answer: %v", err)
+	}
+}
+
+// age is step 9 for a sheet mined at height.
+func (v *Verifier) age(ctx context.Context, height uint32) (verify.Code, string) {
+	if v.Policy.MaxAge == 0 && v.Policy.MinConf <= 1 {
+		return "", ""
+	}
+	lo, hi, err := tipRange(ctx, v.Headers)
+	if err != nil {
+		return verify.Error, fmt.Sprintf("the header source could not give its tip: %v", err)
+	}
+	ageAt := func(t uint32) uint32 {
+		if t > height {
+			return t - height
+		}
+		return 0
+	}
+	// Sources whose tips put the sheet on both sides of a limit give no
+	// verdict: a lagging one must not refuse, a lying one must not admit.
+	if c := v.Policy.MinConf; c > 1 && uint64(ageAt(lo))+1 < uint64(c) {
+		if uint64(ageAt(hi))+1 >= uint64(c) {
+			return verify.Error, fmt.Sprintf("the header sources' tips differ, %d to %d, and disagree on whether the sheet has %d confirmations", lo, hi, c)
+		}
+		return verify.RefusedStale, fmt.Sprintf("the sheet has %d confirmation(s) at tip %d, under the %d this door requires", ageAt(hi)+1, hi, c)
+	}
+	if m := v.Policy.MaxAge; m > 0 && ageAt(hi) > m {
+		if ageAt(lo) <= m {
+			return verify.Error, fmt.Sprintf("the header sources' tips differ, %d to %d, and disagree on whether the sheet is within %d blocks", lo, hi, m)
+		}
+		return verify.RefusedStale, fmt.Sprintf("the sheet lies %d blocks below tip %d, over the %d this door allows", ageAt(lo), lo, m)
+	}
+	return "", ""
 }

@@ -509,6 +509,24 @@ registered so that nothing else takes its names. **Frozen** (beefcat
 
 beefcat names no topic of its own: a sender and a receiver agree on one.
 
+### topic interest
+
+Internet Postage in its standing use: one stamp buys one topic at one door
+(an interest relay or a delivery edge) for one period (BRC-223 wire version
+1, the proof extension). The profile is `postage.InterestProfile` in this
+library. **Provisional** until its first mint (not yet committed on chain;
+assigned here).
+
+| Kind | Value | Use |
+|---|---|---|
+| Protocol | `[2, "topic interest"]` | The record and the stamp |
+| Key id | `record` | The record output and its field signature (counterparty anyone, so anyone checks it from the identity) |
+| Key ids | `<32 lowercase hex digits>`: the sheet's key id, 16 random bytes chosen per sheet | A stamp's lock, counterparty the door, so only the door recognizes it |
+| Tag | `ti` `0x02` | A stamp output (the funding-tree output of the family's rule) |
+| Payload | version `0x01`, 119 bytes | Topic (32), identity (33), door (33), sheet key id (16), NotAfter (4, big-endian) |
+
+The prefix `ti` is registered to topic interest.
+
 ### overlay-engine
 
 Not an application. Its `anytx` module answers `ls_anytx` (by outpoint, from

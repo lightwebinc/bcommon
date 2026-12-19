@@ -64,6 +64,7 @@ type postageVector struct {
 		} `json:"policy"`
 		ProofHex string `json:"proofHex"`
 		Code     string `json:"code"`
+		Profile  string `json:"profile"`
 		Stamp    *struct {
 			MinterHex  string `json:"minterHex"`
 			SheetTxid  string `json:"sheetTxid"`
@@ -75,6 +76,219 @@ type postageVector struct {
 			Carrier    string `json:"carrier"`
 		} `json:"stamp"`
 	} `json:"cases"`
+	Sheets []struct {
+		Name     string       `json:"name"`
+		Profile  string       `json:"profile"`
+		Policy   vectorPolicy `json:"policy"`
+		ProofHex string       `json:"proofHex"`
+		Code     string       `json:"code"`
+		Stamps   []uint32     `json:"stamps"`
+	} `json:"sheets"`
+	OnSheets []struct {
+		Name       string       `json:"name"`
+		Profile    string       `json:"profile"`
+		Sheet      string       `json:"sheet"`
+		Policy     vectorPolicy `json:"policy"`
+		CarrierHex string       `json:"carrierHex"`
+		Code       string       `json:"code"`
+		Stamp      *vectorStamp `json:"stamp"`
+	} `json:"onSheets"`
+	Interest struct {
+		SecurityLevel int    `json:"securityLevel"`
+		Protocol      string `json:"protocol"`
+		RecordKeyID   string `json:"recordKeyId"`
+		StampTagHex   string `json:"stampTagHex"`
+		SheetKeyIDHex string `json:"sheetKeyIdHex"`
+		TopicHex      string `json:"topicHex"`
+	} `json:"interest"`
+}
+
+type vectorPolicy struct {
+	MinValue uint64 `json:"minValue"`
+	MaxAge   uint32 `json:"maxAge"`
+	MinConf  uint32 `json:"minConf"`
+	To       bool   `json:"to"`
+	Seen     *struct {
+		Floor   uint32 `json:"floor"`
+		Entries []struct {
+			SheetTxid string `json:"sheetTxid"`
+			Vout      uint32 `json:"vout"`
+			Carrier   string `json:"carrier"`
+		} `json:"entries"`
+	} `json:"seen"`
+	Spends *struct {
+		Spender string `json:"spender"`
+	} `json:"spends"`
+}
+
+type vectorStamp struct {
+	MinterHex  string `json:"minterHex"`
+	SheetTxid  string `json:"sheetTxid"`
+	Vout       uint32 `json:"vout"`
+	Value      uint64 `json:"value"`
+	Height     uint32 `json:"height"`
+	PayloadHex string `json:"payloadHex"`
+	MadeOut    bool   `json:"madeOut"`
+	Carrier    string `json:"carrier"`
+}
+
+// policyOf is a vector policy as a door's, with its record of stamps used.
+func policyOf(t *testing.T, pol vectorPolicy, door wallet.Interface, originator string) (postage.Policy, *memSeen) {
+	t.Helper()
+	p := postage.Policy{MinValue: pol.MinValue, MaxAge: pol.MaxAge, MinConf: pol.MinConf}
+	if pol.To {
+		p.To = postage.WalletBinder(door, originator)
+	}
+	var seen *memSeen
+	if s := pol.Seen; s != nil {
+		seen = &memSeen{floor: s.Floor, m: map[postage.Outpoint][32]byte{}}
+		for _, e := range s.Entries {
+			h, err := chainhash.NewHashFromHex(e.Carrier)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen.m[outpoint(t, e.SheetTxid, e.Vout)] = *h
+		}
+		p.Seen = seen
+	}
+	if s := pol.Spends; s != nil {
+		p.Spends = oneSpend(s.Spender)
+	}
+	return p, seen
+}
+
+func checkStamp(t *testing.T, got *postage.Stamp, w *vectorStamp, seen *memSeen) {
+	t.Helper()
+	if got == nil || hex.EncodeToString(got.Minter[:]) != w.MinterHex || got.Outpoint.Txid.String() != w.SheetTxid ||
+		got.Outpoint.Index != w.Vout || got.Value != w.Value || got.Height != w.Height || got.MadeOut != w.MadeOut ||
+		!bytes.Equal(got.Payload, goldentest.Hex(t, w.PayloadHex)) || got.Carrier.String() != w.Carrier {
+		t.Fatalf("stamp %+v, want %+v", got, w)
+	}
+	if seen != nil {
+		if by, ok := seen.m[outpoint(t, w.SheetTxid, w.Vout)]; !ok || chainhash.Hash(by).String() != w.Carrier {
+			t.Fatal("a stamp that passed was not recorded as used")
+		}
+	}
+}
+
+// profileOf is the vector's profile, or the topic interest profile of this
+// package, which the generator built its cases from the description alone.
+func profileOf(t *testing.T, v *postageVector, name string, atLeast bool) postage.Profile {
+	t.Helper()
+	if name == "interest" {
+		return postage.InterestProfile()
+	}
+	return vectorProfile(t, v, atLeast)
+}
+
+func vectorDoor(t *testing.T, v *postageVector) (wallet.Interface, *goldentest.Tracker) {
+	t.Helper()
+	doorKey, err := ec.PrivateKeyFromHex(v.DoorKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	door, err := wallet.NewCompletedProtoWallet(doorKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &goldentest.Tracker{Roots: map[uint32]string{}, Tip: v.Tip}
+	for _, b := range v.Blocks {
+		tr.Roots[b.Height] = b.RootHex
+	}
+	return door, tr
+}
+
+// TestInterestProfile holds the package's topic interest identifiers to
+// the ones the generator built with.
+func TestInterestProfile(t *testing.T) {
+	v := readPostageVector(t)
+	i := v.Interest
+	if postage.InterestProtocol.Protocol != i.Protocol || int(postage.InterestProtocol.SecurityLevel) != i.SecurityLevel ||
+		postage.InterestRecordKeyID != i.RecordKeyID || hex.EncodeToString(postage.InterestTag) != i.StampTagHex {
+		t.Fatalf("the package's topic interest identifiers differ from the vector's: %+v", i)
+	}
+	if len(v.Sheets) == 0 || len(v.OnSheets) == 0 {
+		t.Fatal("the vector holds no sheet cases")
+	}
+}
+
+func TestSheetVectors(t *testing.T) {
+	v := readPostageVector(t)
+	door, tr := vectorDoor(t, v)
+	for _, c := range v.Sheets {
+		t.Run(c.Name, func(t *testing.T) {
+			pol, _ := policyOf(t, c.Policy, door, v.Originator)
+			ver := &postage.Verifier{Headers: tr, Policy: pol}
+			s, code, why := ver.AddSheet(context.Background(), goldentest.Hex(t, c.ProofHex), profileOf(t, v, c.Profile, false))
+			if string(code) != c.Code {
+				t.Fatalf("code %s (%s), want %s", code, why, c.Code)
+			}
+			if c.Code != "VERIFIED" {
+				if s != nil {
+					t.Fatal("a refused sheet was returned")
+				}
+				return
+			}
+			if got := s.Stamps(); len(got) != len(c.Stamps) || !bytes.Equal(u32s(got), u32s(c.Stamps)) {
+				t.Fatalf("stamps %v, want %v", got, c.Stamps)
+			}
+		})
+	}
+}
+
+func u32s(v []uint32) []byte {
+	b := make([]byte, 0, 4*len(v))
+	for _, x := range v {
+		b = binary.BigEndian.AppendUint32(b, x)
+	}
+	return b
+}
+
+func TestOnSheetVectors(t *testing.T) {
+	v := readPostageVector(t)
+	door, tr := vectorDoor(t, v)
+	ctx := context.Background()
+	held := map[string]*postage.Sheet{}
+	for _, c := range v.Sheets {
+		if c.Code != "VERIFIED" || c.Policy.MinValue != 0 {
+			continue
+		}
+		s, code, why := (&postage.Verifier{Headers: tr}).AddSheet(ctx, goldentest.Hex(t, c.ProofHex), profileOf(t, v, c.Profile, false))
+		if code != "VERIFIED" {
+			t.Fatalf("%s: %s (%s)", c.Name, code, why)
+		}
+		held[c.Name] = s
+	}
+	for _, c := range v.OnSheets {
+		t.Run(c.Name, func(t *testing.T) {
+			s := held[c.Sheet]
+			if s == nil {
+				t.Fatalf("no held sheet %q", c.Sheet)
+			}
+			raw := goldentest.Hex(t, c.CarrierHex)
+			if id, _, err := postage.SheetOf(raw, 0); err != nil {
+				t.Fatal(err)
+			} else if c.Code != "REFUSED-DECODE" && id != s.ID() {
+				t.Fatalf("SheetOf names %s, the case's sheet is %s", id, s.ID())
+			}
+			pol, seen := policyOf(t, c.Policy, door, v.Originator)
+			asked := &countingTracker{Tracker: tr}
+			got, code, why := (&postage.Verifier{Headers: asked, Policy: pol}).CheckOn(ctx, s, raw, profileOf(t, v, c.Profile, false))
+			if string(code) != c.Code {
+				t.Fatalf("code %s (%s), want %s", code, why, c.Code)
+			}
+			if asked.asked != 0 {
+				t.Fatalf("CheckOn asked the header source %d question(s)", asked.asked)
+			}
+			if c.Stamp == nil {
+				if got != nil {
+					t.Fatal("a refused carrier returned a stamp")
+				}
+				return
+			}
+			checkStamp(t, got, c.Stamp, seen)
+		})
+	}
 }
 
 var errVersion = errors.New("sample: payload version is not 1")
@@ -194,7 +408,7 @@ func TestVectors(t *testing.T) {
 			if s := c.Policy.Spends; s != nil {
 				ver.Policy.Spends = oneSpend(s.Spender)
 			}
-			got, code, why := ver.Check(ctx, goldentest.Hex(t, c.ProofHex), vectorProfile(t, v, c.AtLeast))
+			got, code, why := ver.Check(ctx, goldentest.Hex(t, c.ProofHex), profileOf(t, v, c.Profile, c.AtLeast))
 			if string(code) != c.Code {
 				t.Fatalf("step %d: code %s (%s), want %s", c.Step, code, why, c.Code)
 			}
@@ -273,7 +487,7 @@ func TestRefusalsAskNothing(t *testing.T) {
 			}
 			ver.Policy.Seen = seen
 		}
-		if _, code, _ := ver.Check(ctx, goldentest.Hex(t, c.ProofHex), vectorProfile(t, v, c.AtLeast)); string(code) != c.Code {
+		if _, code, _ := ver.Check(ctx, goldentest.Hex(t, c.ProofHex), profileOf(t, v, c.Profile, c.AtLeast)); string(code) != c.Code {
 			t.Fatalf("%s: code %s, want %s", c.Name, code, c.Code)
 		}
 		if tr.asked != 0 {
