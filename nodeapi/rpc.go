@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -132,7 +133,9 @@ func clientOr(c *http.Client, d time.Duration) *http.Client {
 
 // RPC is a Teranode JSON-RPC client.
 type RPC struct {
-	// URL is the RPC endpoint, e.g. http://node.example.com:21292/.
+	// URL is the RPC endpoint, e.g. http://node.example.com:21292/. It may
+	// carry the credentials (http://user:pass@node.example.com:21292/),
+	// which are used when User and Pass are both empty.
 	URL  string
 	User string
 	Pass string
@@ -180,10 +183,18 @@ func (r *RPC) Call(ctx context.Context, method string, params []any, out any) er
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.URL, bytes.NewReader(body))
 		if err != nil {
-			return err
+			// The URL may carry a password: say why it was refused, not the URL.
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				return fmt.Errorf("%s: the RPC URL does not parse: %w", method, ue.Err)
+			}
+			return fmt.Errorf("%s: the RPC request: %w", method, err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.SetBasicAuth(r.User, r.Pass)
+		if r.User != "" || r.Pass != "" {
+			// Otherwise the client sends the URL's own credentials, if any.
+			req.SetBasicAuth(r.User, r.Pass)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return err
@@ -200,7 +211,7 @@ func (r *RPC) Call(ctx context.Context, method string, params []any, out any) er
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			return &HTTPError{Method: method, Path: r.URL, Status: resp.StatusCode, Body: trim(raw)}
+			return &HTTPError{Method: method, Path: req.URL.Redacted(), Status: resp.StatusCode, Body: trim(raw)}
 		}
 		// The size verdict comes last, so a padded 429 still retries and a
 		// padded error page still reports its status. Asset.get holds the
