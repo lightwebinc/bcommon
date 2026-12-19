@@ -1,0 +1,453 @@
+// Package door is a hop's side of topic interest postage (BRC-223 wire
+// version 1): the sheets senders handed over, the stamps each topic was
+// bought with, and the hop's terms. It answers the questions of
+// shard-common's interest.Authorizer (Object, Admit, Terms) in BRC-223's
+// own status values, so a relay or an edge adapts it with a cast; message
+// signatures are interestsig's, not the door's.
+//
+// One stamp buys one topic at one door for one period. A topic inside the
+// free bound needs none (the receiver never asks). A sender hands the door
+// a sheet once (Object); then, for each topic, a carrier on an unused stamp
+// of it, naming the topic, the door and the sender's own key (Admit). The
+// door checks the carrier against the sheet it holds, with no question to
+// its header source, and the topic is held until the period ends, however
+// often it is refreshed. A withdrawal frees the topic, not the stamp.
+package door
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+
+	"github.com/lightwebinc/bcommon/postage"
+	"github.com/lightwebinc/bcommon/verify"
+)
+
+// Status is a BRC-223 status: the same values as shard-common's
+// interest.Status.
+type Status byte
+
+// The statuses a door answers.
+const (
+	StatusOK            Status = 0x00
+	StatusUnsupported   Status = 0x05
+	StatusProofRequired Status = 0x07 // refused: this topic needs a stamp
+	StatusProofUnknown  Status = 0x08 // refused for now: the sheet is not held, or the door could not decide
+	StatusProofRefused  Status = 0x09 // refused: the stamp does not admit the topic
+	StatusProofEnding   Status = 0x83 // held; the stamp's period ends soon, present a fresh one
+)
+
+// Proof and object kinds the door takes.
+const (
+	// ProofCarrier is the proof extension's kind 1: a raw carrier.
+	ProofCarrier byte = 1
+	// ObjectSheet is the PROOF message's kind 1: a sheet as Atomic BEEF
+	// with its own Merkle path.
+	ObjectSheet byte = 1
+)
+
+// Defaults.
+const (
+	DefaultPeriod         = time.Hour
+	DefaultMaxSheets      = 16
+	DefaultMaxSheetsTotal = 4096
+	// DefaultMaxObject is the largest proof object the terms offer: the
+	// receiver's own bound on a PROOF object.
+	DefaultMaxObject = 64 << 10
+)
+
+// Config is a door's.
+type Config struct {
+	// Verifier checks sheets and carriers. Its Policy.To must be set: a
+	// topic interest stamp is made out to the door. Its Policy.Seen must be
+	// set: it is what makes a stamp single use. For a door that must not
+	// let a stamp be used twice across a restart, it is a postage.Log,
+	// synced by Sync. Admit is called with the receiver's lock held, so its
+	// header source should answer the tip from memory.
+	Verifier *postage.Verifier
+	// Door is the door's identity key, D.
+	Door *ec.PublicKey
+	// Period is how long one stamp holds a topic; 0 is DefaultPeriod.
+	Period time.Duration
+	// Renew is how long before the period ends the door answers
+	// StatusProofEnding; 0 is a tenth of the period.
+	Renew time.Duration
+	// MaxSheets is how many sheets the door holds from one sender's key;
+	// 0 is DefaultMaxSheets.
+	MaxSheets int
+	// MaxSheetsTotal is how many sheets the door holds in all; 0 is
+	// DefaultMaxSheetsTotal.
+	MaxSheetsTotal int
+	// Terms is what the door offers. Door, Period, Floor, MaxAge and
+	// MaxObject are filled from the rest of the config when zero; the
+	// made-out flag and the signed and postage modes are always set.
+	Terms Terms
+	// Sync, when set, makes the record of stamps used durable before a
+	// stamp is granted (postage.Log.Sync).
+	Sync func() error
+	// Now is the clock; nil is time.Now.
+	Now func() time.Time
+}
+
+type heldSheet struct {
+	s     *postage.Sheet
+	key   string // who handed it over first: whose count it is in
+	added time.Time
+}
+
+type grantKey struct {
+	principal string
+	topic     [32]byte
+}
+
+type grant struct {
+	key     string
+	carrier [32]byte
+	sheet   chainhash.Hash
+	until   time.Time
+}
+
+// pending is a stamp that passed but could not be made durable: a retry
+// with the same carrier syncs again and grants, since the stamp is already
+// recorded as used.
+type pending struct {
+	gk grantKey
+	g  grant
+}
+
+// Door holds a hop's sheets and grants. It is safe for concurrent use.
+//
+// Grants are held in memory only: after a restart a sender presents a
+// fresh stamp for each topic it buys, since the record of stamps used
+// survives (a postage.Log) and the grants do not.
+type Door struct {
+	cfg     Config
+	profile postage.Profile
+	door    [33]byte
+	terms   []byte
+
+	mu      sync.Mutex
+	sheets  map[chainhash.Hash]*heldSheet
+	perKey  map[string]int
+	grants  map[grantKey]grant
+	pending map[[32]byte]pending
+}
+
+// New is a door under cfg.
+func New(cfg Config) (*Door, error) {
+	if cfg.Verifier == nil || cfg.Verifier.Policy.To == nil {
+		return nil, errors.New("door: a verifier whose stamps are made out to the door is required")
+	}
+	if cfg.Verifier.Policy.Seen == nil {
+		return nil, errors.New("door: a verifier with a record of stamps used (Policy.Seen) is required")
+	}
+	if cfg.Door == nil {
+		return nil, errors.New("door: the door's key is required")
+	}
+	if cfg.Period <= 0 {
+		cfg.Period = DefaultPeriod
+	}
+	if cfg.Renew <= 0 || cfg.Renew >= cfg.Period {
+		cfg.Renew = cfg.Period / 10
+	}
+	if cfg.MaxSheets <= 0 {
+		cfg.MaxSheets = DefaultMaxSheets
+	}
+	if cfg.MaxSheetsTotal <= 0 {
+		cfg.MaxSheetsTotal = DefaultMaxSheetsTotal
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
+		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{}}
+	copy(d.door[:], cfg.Door.Compressed())
+	t := cfg.Terms
+	if t.Door == ([33]byte{}) {
+		t.Door = d.door
+	}
+	if t.Period == 0 {
+		t.Period = uint32(cfg.Period / time.Second) //nolint:gosec // a period in seconds
+	}
+	if t.Floor == 0 {
+		t.Floor = cfg.Verifier.Policy.MinValue
+	}
+	if t.MaxAge == 0 {
+		t.MaxAge = cfg.Verifier.Policy.MaxAge
+	}
+	if t.MaxObject == 0 {
+		t.MaxObject = DefaultMaxObject
+	}
+	t.Flags |= FlagMadeOut
+	// A stamp buys a topic for the key that signed the message, so the
+	// door takes signed messages; it does not require them, because a
+	// topic inside the free bound needs neither.
+	t.Accepts |= ModeSigned | ModePostage
+	d.terms = t.Bytes()
+	return d, nil
+}
+
+// Terms is the terms value the door offers every sender.
+func (d *Door) Terms(string) []byte { return d.terms }
+
+// Object takes a proof object a sender handed over. A sheet is checked
+// once (postage.Verifier.AddSheet) and held for whoever presents its
+// stamps: it is counted against the key that handed it over first, up to
+// MaxSheets a key, and the oldest of that key's is let go for a new one.
+// When the door holds MaxSheetsTotal, the oldest sheet no grant rests on
+// is let go; when every one holds a grant, the sheet is refused for now.
+// An unsigned sender (key nil) hands over nothing.
+func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
+	if kind != ObjectSheet {
+		return StatusUnsupported
+	}
+	if len(key) == 0 {
+		return StatusProofRefused
+	}
+	s, code, _ := d.cfg.Verifier.AddSheet(context.Background(), object, d.profile)
+	switch {
+	case code == verify.Error:
+		return StatusProofUnknown
+	case code != verify.Verified:
+		return StatusProofRefused
+	}
+	k := string(key)
+	now := d.cfg.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.sheets[s.ID()]; ok {
+		return StatusOK
+	}
+	if d.perKey[k] >= d.cfg.MaxSheets {
+		d.dropOldest(func(h *heldSheet) bool { return h.key == k }, nil)
+	}
+	if len(d.sheets) >= d.cfg.MaxSheetsTotal {
+		used := d.usedSheets(now)
+		if !d.dropOldest(func(*heldSheet) bool { return true }, used) {
+			return StatusProofUnknown
+		}
+	}
+	d.sheets[s.ID()] = &heldSheet{s: s, key: k, added: now}
+	d.perKey[k]++
+	return StatusOK
+}
+
+// dropOldest lets go of the oldest sheet that match takes and no grant in
+// used rests on. The caller holds d.mu.
+func (d *Door) dropOldest(match func(*heldSheet) bool, used map[chainhash.Hash]bool) bool {
+	var oldest chainhash.Hash
+	var at time.Time
+	for id, h := range d.sheets {
+		if match(h) && !used[id] && (at.IsZero() || h.added.Before(at)) {
+			oldest, at = id, h.added
+		}
+	}
+	if at.IsZero() {
+		return false
+	}
+	d.drop(oldest)
+	return true
+}
+
+func (d *Door) drop(id chainhash.Hash) {
+	h := d.sheets[id]
+	delete(d.sheets, id)
+	d.perKey[h.key]--
+	if d.perKey[h.key] <= 0 {
+		delete(d.perKey, h.key)
+	}
+}
+
+// usedSheets drops the grants that have ended and names the sheets the
+// rest rest on. The caller holds d.mu.
+func (d *Door) usedSheets(now time.Time) map[chainhash.Hash]bool {
+	used := map[chainhash.Hash]bool{}
+	for gk, g := range d.grants {
+		if !now.Before(g.until) {
+			delete(d.grants, gk)
+			continue
+		}
+		used[g.sheet] = true
+	}
+	return used
+}
+
+// Admit decides a topic the receiver's bound counts against the quota.
+// proof is the record's proof extension value (its kind, then the
+// carrier), or nil on a refresh. The carrier must name this topic, this
+// door and the key that signed the message, on a stamp of a sheet the
+// door holds; an unsigned sender buys nothing. A carrier that names
+// anything else is refused before its stamp is checked, so the stamp is
+// not spent.
+//
+// The receiver calls Admit with its lock held. A carrier costs one script
+// check (postage.Verifier.CheckOn) and, when Sync is set, one sync of the
+// record of stamps used; a refresh costs a map lookup.
+func (d *Door) Admit(principal string, key []byte, topic [32]byte, proof []byte) Status {
+	now := d.cfg.Now()
+	gk := grantKey{principal: principal, topic: topic}
+	d.mu.Lock()
+	g, held := d.grants[gk]
+	if held && !now.Before(g.until) {
+		delete(d.grants, gk)
+		held = false
+	}
+	d.mu.Unlock()
+
+	if len(proof) == 0 {
+		if held && g.key == string(key) {
+			return d.standing(g, now)
+		}
+		return StatusProofRequired
+	}
+	if proof[0] != ProofCarrier {
+		return StatusUnsupported
+	}
+	if len(key) != 33 {
+		return StatusProofRefused
+	}
+	raw := proof[1:]
+	txid := sha256d(raw)
+	if held && g.carrier == txid && g.key == string(key) {
+		// The same carrier again, as a refresh resends it.
+		return d.standing(g, now)
+	}
+	if st, ok := d.retry(gk, txid, string(key), now); ok {
+		return st
+	}
+
+	// What the carrier claims, before its stamp is spent.
+	pk, err := postage.PeekCarrier(raw, d.cfg.Verifier.MaxBytes, d.profile)
+	if err != nil {
+		return StatusProofRefused
+	}
+	in, err := postage.ParseInterest(pk.Payload)
+	if err != nil || in.Topic != topic || in.Door != d.door || !bytes.Equal(in.Identity[:], key) {
+		return StatusProofRefused
+	}
+	until := now.Add(d.cfg.Period)
+	if in.NotAfter != 0 {
+		end := time.Unix(int64(in.NotAfter), 0)
+		if !now.Before(end) {
+			return StatusProofRefused
+		}
+		if end.Before(until) {
+			until = end
+		}
+	}
+	d.mu.Lock()
+	h := d.sheets[pk.Sheet]
+	d.mu.Unlock()
+	if h == nil {
+		return StatusProofUnknown
+	}
+
+	st, code, _ := d.cfg.Verifier.CheckOn(context.Background(), h.s, raw, d.profile)
+	switch {
+	case code == verify.Error:
+		return StatusProofUnknown
+	case code != verify.Verified:
+		return StatusProofRefused
+	}
+	if !bytes.Equal(st.Payload, pk.Payload) {
+		// CheckOn read the same bytes; this is a guard, not a path.
+		return StatusProofRefused
+	}
+	ng := grant{key: string(key), carrier: txid, sheet: st.Outpoint.Txid, until: until}
+	if d.cfg.Sync != nil {
+		if err := d.cfg.Sync(); err != nil {
+			// The stamp is recorded as used but not yet durable: hold it so
+			// the sender's retry with this carrier completes.
+			d.mu.Lock()
+			d.pending[txid] = pending{gk: gk, g: ng}
+			d.mu.Unlock()
+			return StatusProofUnknown
+		}
+	}
+	d.mu.Lock()
+	d.grants[gk] = ng
+	d.mu.Unlock()
+	return d.standing(ng, now)
+}
+
+// retry completes a carrier whose stamp passed but whose sync failed.
+func (d *Door) retry(gk grantKey, txid [32]byte, key string, now time.Time) (Status, bool) {
+	d.mu.Lock()
+	p, ok := d.pending[txid]
+	d.mu.Unlock()
+	if !ok || p.gk != gk || p.g.key != key {
+		return 0, false
+	}
+	if !now.Before(p.g.until) {
+		d.mu.Lock()
+		delete(d.pending, txid)
+		d.mu.Unlock()
+		return StatusProofRefused, true
+	}
+	if d.cfg.Sync != nil {
+		if err := d.cfg.Sync(); err != nil {
+			return StatusProofUnknown, true
+		}
+	}
+	d.mu.Lock()
+	delete(d.pending, txid)
+	d.grants[gk] = p.g
+	d.mu.Unlock()
+	return d.standing(p.g, now), true
+}
+
+func (d *Door) standing(g grant, now time.Time) Status {
+	if g.until.Sub(now) <= d.cfg.Renew {
+		return StatusProofEnding
+	}
+	return StatusOK
+}
+
+// Live is how many topics stamps hold for the principal now: what the
+// receiver's quota adds to the slots granted by hand. A topic the sender
+// withdrew still counts until its period ends, as the stamp was bought for
+// the period; every topic past the quota still needs its own grant.
+func (d *Door) Live(principal string) int {
+	now := d.cfg.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for gk, g := range d.grants {
+		if gk.principal == principal && now.Before(g.until) {
+			n++
+		}
+	}
+	return n
+}
+
+// Expire drops the grants whose period has ended, the pending stamps whose
+// period has ended, and the sheets no grant rests on that were handed over
+// longer ago than keep. A hop calls it now and then; Admit and Object drop
+// what they meet ended in any case.
+func (d *Door) Expire(keep time.Duration) {
+	now := d.cfg.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	used := d.usedSheets(now)
+	for id, p := range d.pending {
+		if !now.Before(p.g.until) {
+			delete(d.pending, id)
+		}
+	}
+	for id, h := range d.sheets {
+		if !used[id] && now.Sub(h.added) > keep {
+			d.drop(id)
+		}
+	}
+}
+
+func sha256d(b []byte) [32]byte {
+	first := sha256.Sum256(b)
+	return sha256.Sum256(first[:])
+}

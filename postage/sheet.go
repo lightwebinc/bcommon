@@ -140,6 +140,35 @@ func SheetOf(carrierTx []byte, bound int) (chainhash.Hash, uint32, error) {
 	return *tx.Inputs[0].SourceTXID, tx.Inputs[0].SourceTxOutIndex, nil
 }
 
+// Peek is what a raw carrier claims before anything is checked: the sheet
+// and the output it spends, and its record's payload. A door reads it to
+// refuse a carrier that names something else before CheckOn spends the
+// stamp; nothing in it is proven until CheckOn passes.
+type Peek struct {
+	Sheet   chainhash.Hash
+	Vout    uint32
+	Payload []byte
+}
+
+// PeekCarrier reads a raw carrier of profile p without judging it.
+func PeekCarrier(carrierTx []byte, bound int, p Profile) (Peek, error) {
+	if bound <= 0 {
+		bound = DefaultMaxBytes
+	}
+	tx, err := guard.ParseTransactionWithin(carrierTx, bound, proofLimits)
+	if err != nil {
+		return Peek{}, fmt.Errorf("%w: %v", ErrNotCarrier, err)
+	}
+	if len(tx.Inputs) != 1 || tx.Inputs[0] == nil || tx.Inputs[0].SourceTXID == nil {
+		return Peek{}, ErrNotCarrier
+	}
+	car, err := carrier.Decode(tx, p.Classify)
+	if err != nil {
+		return Peek{}, fmt.Errorf("%w: %v", ErrNotCarrier, err)
+	}
+	return Peek{Sheet: *tx.Inputs[0].SourceTXID, Vout: tx.Inputs[0].SourceTxOutIndex, Payload: car.Payload}, nil
+}
+
 // CheckOn verifies a raw carrier on a stamp of a sheet AddSheet checked:
 // the order of Check, with step 8 the carrier's script alone. The header
 // source is asked only for its tip, and only when the policy limits age.
