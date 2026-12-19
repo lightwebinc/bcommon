@@ -52,6 +52,7 @@ func TestVerifyRefusesOtherShapes(t *testing.T) {
 		"wrong version": append([]byte{0, 0, 0, 0}, good[4:]...),
 		"bad key":       append(append(bytes.Clone(good[:4]), bytes.Repeat([]byte{5}, 33)...), good[37:]...),
 		"bad DER":       append(bytes.Clone(good[:headLen]), bytes.Repeat([]byte{0xFF}, 10)...),
+		"trailing byte": append(bytes.Clone(good), 0),
 	}
 	for name, sig := range cases {
 		if _, err := Verify(msg, sig); err == nil {
@@ -95,5 +96,21 @@ func BenchmarkVerify(b *testing.B) {
 		if _, err := Verify(msg, sig); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestKeySetVerifyChecksTheListFirst(t *testing.T) {
+	k := key(t, 7)
+	msg := []byte("m")
+	sig, _ := Signer(k)(msg)
+	listed := KeySet{string(k.PubKey().Compressed()): {}}
+	if pub, err := listed.Verify(msg, sig); err != nil || !bytes.Equal(pub, k.PubKey().Compressed()) {
+		t.Fatalf("listed: %v", err)
+	}
+	if _, err := (KeySet{}).Verify(msg, sig); !errors.Is(err, ErrNotListed) {
+		t.Fatalf("unlisted: %v", err)
+	}
+	if _, err := listed.Verify([]byte("other"), sig); !errors.Is(err, ErrSignature) {
+		t.Fatalf("tampered: %v", err)
 	}
 }

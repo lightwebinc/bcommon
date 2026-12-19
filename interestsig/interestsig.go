@@ -46,16 +46,35 @@ func Signer(key *ec.PrivateKey) func(signed []byte) ([]byte, error) {
 	return func(signed []byte) ([]byte, error) { return message.Sign(signed, key, nil) }
 }
 
-// Verify checks sig over signed and returns the signer's compressed public
-// key. Only signatures made to anyone are accepted: a hop holds no private
-// key for this. The shape is checked before the SDK sees the bytes, which
-// would otherwise panic on a short one.
-func Verify(signed, sig []byte) ([]byte, error) {
+// SignerKey returns the key a signature claims to be by, after checking its
+// shape, without verifying it: cheap, so a hop can refuse a key it does not
+// list before paying for the verification. Only signatures made to anyone,
+// with nothing after their DER encoding, have a shape that passes. The
+// shape is checked before the SDK sees the bytes, which would otherwise
+// panic on a short one.
+func SignerKey(sig []byte) ([]byte, error) {
 	if len(sig) < MinLen || len(sig) > MaxLen || string(sig[:4]) != string(version) || sig[37] != 0 {
+		return nil, ErrShape
+	}
+	// A DER sequence, its declared length the rest exactly: the SDK's
+	// parser ignores trailing bytes, which would make the signature bytes
+	// malleable.
+	if der := sig[headLen:]; der[0] != 0x30 || int(der[1])+2 != len(der) {
 		return nil, ErrShape
 	}
 	if _, err := ec.ParsePubKey(sig[4:37]); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrShape, err)
+	}
+	return append([]byte(nil), sig[4:37]...), nil
+}
+
+// Verify checks sig over signed and returns the signer's compressed public
+// key. Only signatures made to anyone are accepted: a hop holds no private
+// key for this.
+func Verify(signed, sig []byte) ([]byte, error) {
+	key, err := SignerKey(sig)
+	if err != nil {
+		return nil, err
 	}
 	ok, err := message.Verify(signed, sig, nil)
 	if err != nil {
@@ -64,7 +83,23 @@ func Verify(signed, sig []byte) ([]byte, error) {
 	if !ok {
 		return nil, ErrSignature
 	}
-	return append([]byte(nil), sig[4:37]...), nil
+	return key, nil
+}
+
+// ErrNotListed is returned by [KeySet.Verify] for a key not in the set.
+var ErrNotListed = errors.New("interestsig: key not listed")
+
+// Verify is [Verify] for a signer that must be in the set. The list is
+// checked first, so a key that is not on it costs no verification.
+func (ks KeySet) Verify(signed, sig []byte) ([]byte, error) {
+	key, err := SignerKey(sig)
+	if err != nil {
+		return nil, err
+	}
+	if !ks.Has(key) {
+		return nil, ErrNotListed
+	}
+	return Verify(signed, sig)
 }
 
 // KeySet is a set of accepted interest keys, by their compressed encoding.
