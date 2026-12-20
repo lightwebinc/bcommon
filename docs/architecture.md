@@ -236,7 +236,10 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   it is here so that another application (bfinger's pay notice and private
   store handoff) writes to a bbox office with go-sdk and this module alone,
   and it is the same code bbox runs. bbox's generator owns the golden
-  vectors; a change here is a change to bbox's frozen contract.
+  vectors; a copy of the generator and of bbox's vector files
+  (`boxrec/internal/vectors`, `boxrec/testdata/vectors`) regenerates them
+  from this package and compares them byte for byte, so a change here that
+  would break bbox's frozen contract fails here first.
 
 ### Keys and outputs
 
