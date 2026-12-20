@@ -184,6 +184,10 @@ assigned here).
 | Host route | `<base>/ls_bbox/terms` | The host terms document for priced questions |
 | Basket | `bbox fund` | Wallet basket (the only one bbox uses) |
 
+The Go form of these values and of bbox's records is bcommon's `boxrec`
+package, so that another application writes to an office with the same
+code (bbox `docs/spec.md` is the normative text).
+
 The prefix `bb` is registered to bbox. `0x65` and `0x72` are never assigned
 as tag type bytes under it, because `bb` `0x65` and `bb` `0x72` are the
 first three bytes of the record magics `bbe` and `bbr`.

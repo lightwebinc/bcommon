@@ -1,6 +1,6 @@
 # Architecture
 
-bcommon is a library, not a service: thirty-nine Go packages under one module,
+bcommon is a library, not a service: forty Go packages under one module,
 one TypeScript package, and no process of its own. Each package owns one part of what an
 overlay application does when it publishes a committed record and when a
 reader checks one, and none of them names an application. This page covers
@@ -89,6 +89,7 @@ beside the standard library and, where noted, go-sdk.
 | 5 | `race` | `bwallet`, `mint` | yes |
 | 5 | `contextkey` | `bwallet` | yes |
 | 6 | `principal` | `contextkey` | yes |
+| 3 | `boxrec` | `carrier`, `cbor`, `guard`, `pushdrop`, `record` | yes |
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
@@ -125,6 +126,7 @@ Every edge inside the module:
   keyref ─▶ guard, knownkeys, resolve
   contextkey ▶ bwallet
   principal ─▶ contextkey
+  boxrec   ──▶ carrier, cbor, guard, pushdrop, record
   jsonwallet ▶ wirewallet
   publish  ──▶ nodeapi
   unicast  ──▶ publish
@@ -222,6 +224,19 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   library's own `[1, "authz decision"]` protocol, key id `receipt`, record
   magic `azr` `0x01`. The decision itself is the application's; a receipt is
   evidence of it, never authority.
+
+- **`boxrec`** owns bbox's message contract (bbox `docs/spec.md`): the
+  envelope and receipt records, the BRC-169 envelope a record's content is,
+  sealed to the recipient under BRC-78 (`SealEnvelope`) and opened by the
+  recipient (`Open`), the plaintext and its payment member
+  (`Payment.Object`, `ParsePlaintext`, `CheckPayment`), the office and box
+  grammars (`NewOffice`), a host's admission of a carrier (`Admit`) and the
+  lookup question classes. It is the one package that carries an
+  application's own registry values (bbox's, [registry.md](registry.md)):
+  it is here so that another application (bfinger's pay notice and private
+  store handoff) writes to a bbox office with go-sdk and this module alone,
+  and it is the same code bbox runs. bbox's generator owns the golden
+  vectors; a change here is a change to bbox's frozen contract.
 
 ### Keys and outputs
 
@@ -715,7 +730,9 @@ or put one application's name on another's requests. Because these values
 are hashed into keys or written on chain, they are frozen once an
 application first uses them; [configuration.md](configuration.md) lists
 which. The values applications have chosen are recorded in
-[registry.md](registry.md), so that no two collide. The library's own tests
+[registry.md](registry.md), so that no two collide. One package is the exception, by design: `boxrec` is bbox's contract, with
+bbox's values in it, held here so that a second application speaks it with
+the same code rather than a copy. The library's own tests
 use a derivation and tag reserved for tests (`[1, "vector sample"]`, prefix
 `vx`) that no application may use.
 
