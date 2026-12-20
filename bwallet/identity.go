@@ -64,3 +64,25 @@ func OpenIdentity(path string, pool *Pool, p Profile) (*Embedded, error) {
 	}
 	return &Embedded{ProtoWallet: pw, Pool: pool, identity: key.PubKey(), profile: p}, nil
 }
+
+// FromKey is OpenIdentity over a key the caller holds in memory: an
+// embedded wallet over key that shares pool, for a key that is never
+// written to a file (a context key, bcommon contextkey). The wallet is what
+// the pool's spends and a purse's payments need of an identity: it derives
+// and signs as key, takes a payment to it into pool, and records key as the
+// owner of what it takes. Which wallet spends a pool output is decided by
+// its locking script, as for OpenIdentity. The caller keeps key out of
+// every file and log; FromKey keeps it only in the wallet it returns.
+func FromKey(key *ec.PrivateKey, pool *Pool, p Profile) (*Embedded, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	if key == nil {
+		return nil, errors.New("bwallet: no key")
+	}
+	pw, err := wallet.NewProtoWallet(wallet.ProtoWalletArgs{Type: wallet.ProtoWalletArgsTypePrivateKey, PrivateKey: key})
+	if err != nil {
+		return nil, err
+	}
+	return &Embedded{ProtoWallet: pw, Pool: pool, identity: key.PubKey(), profile: p}, nil
+}
