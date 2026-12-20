@@ -506,9 +506,104 @@ read-only.
 `Dial(originator, base, timeout)` connects to a BRC-100 wallet over the
 wallet wire. `base` must be an `http` URL on a loopback address or
 `localhost` (`CheckURL`); anything else is `ErrNotLoopback`, because the wire
-carries no authentication. A remote wallet is reached through a tunnel.
-`timeout` bounds each call; 0 means none. `Serve(w)` returns the handler for
-the other end.
+carries no authentication. A remote wallet is reached through its gate
+(below) or a tunnel. `timeout` bounds each call; 0 means none. `Serve(w)`
+returns the handler for the other end.
+
+### A wallet past loopback: the gate
+
+`DialAuth(originator, AuthConfig)` and `DialAuthURL(originator, url,
+timeout)` reach a wallet on another machine through its gate. The URL is
+
+```text
+auth+https://host:port/?identity=<wallet identity key>&key=<caller key file>#<pin>[,<next pin>]
+```
+
+| Part | Meaning |
+|---|---|
+| `host:port` | where the gate listens; only where to connect, not what is trusted |
+| `identity` | the wallet's identity key, 66 hex characters. Each session is made with this key named, so a handshake answered by any other key is refused before a request is sent, and an answer signed by another key is refused |
+| `key` | the caller key's file: 64 hex characters, mode 0600 (`LoadCallerKey`; `NewCallerKey` writes one). Its public key is the subject the gate's policy names |
+| fragment | one pin, or two during a rotation: the SHA-384 of the gate's TLS key (its SubjectPublicKeyInfo), 96 lower-case hex characters (`Pin`) |
+
+The connection is TLS 1.3 with key exchange on P-384, an AES-GCM suite, and
+a gate key that is ECDSA P-384 and one of the pins; anything else is
+refused (`ErrPin`, `ErrTLS`), and there is no fallback to the system's
+certificate authorities. The certificate's name, issuer and dates are not
+checked: the pin names the exact key. Go picks the TLS 1.3 suite itself and
+prefers AES-128-GCM where the processor has AES instructions, so both
+AES-GCM suites are accepted. Inside the connection each call is one
+BRC-104 request, `POST /<call>` with the call's wire parameters as the
+body and the originator in `x-bsv-wallet-originator` (signed with the
+request), and the answer is the wire's result frame. A refusal is
+`ErrRefused` with the gate's status and reason. A gate that restarted has
+forgotten the session; the client makes a new one and sends the request
+once more.
+
+`ServerTLS(cert)`, `ClientTLS(pins)`, `NewGateCertificate()` and
+`LoadGateCertificate(certFile, keyFile)` are the TLS layer for a gate and
+its tests.
+
+## Wallet gate: `walletgate`
+
+`Gate` is the `http.Handler` behind a gate's authentication layer. For each
+call it names what the call asks (`Ask`), asks `Decider` for every
+permission, holds a `createAction` to `Ceilings`, writes a receipt
+(`Log.Decide`), and only then asks the wallet; the answer leaves after a
+second receipt (`Log.Done`) with its SHA-384. A refusal is 403, an
+unauthenticated request 401, both with a receipt.
+
+| `Gate` field | Default | |
+|---|---|---|
+| `Wallet` | required | the wallet behind the gate |
+| `Identity` | required | the authenticated caller of a request; for go-bsv-middleware, `middleware.ShouldGetAuthenticatedIdentity(r.Context())`. An error is an unauthenticated request |
+| `Decider` | required | decides each permission; an error is a refusal |
+| `Ceilings` | none | per-call and per-day spending ceilings; none allows no call that spends |
+| `Log` | required | the receipt log (`OpenLog`) |
+| `Notify` | none | told of each refusal and each failure to record, for the operator's log |
+
+Permissions name a call by its BRC-43 terms, normalized as BRC-43 says, and
+invent nothing beside them. A grant is a permission listed in full: there
+are no wildcards.
+
+| Permission | Asked by |
+|---|---|
+| `wallet:<call>:<level>:<protocol>` | a key call (`getPublicKey`, `encrypt`, `decrypt`, `createHmac`, `verifyHmac`, `createSignature`, `verifySignature`, `revealSpecificKeyLinkage`) at level 0 or 1 |
+| `wallet:<call>:2:<protocol>:<counterparty>` | the same at level 2: `self`, `anyone` or the key in hex; an unset counterparty is the wallet's default for the call (`anyone` for `createSignature`, `self` otherwise) |
+| `wallet:<call>:privileged:...` | the same, asked privileged |
+| `wallet:getPublicKey:identity` | the identity key |
+| `wallet:createAction`, and `wallet:createAction:basket:<basket>` for each basket an output names | an action |
+| `wallet:internalizeAction:payment`, `wallet:internalizeAction:basket:<basket>` | an action taken in, per output |
+| `wallet:listOutputs:basket:<basket>`, `wallet:relinquishOutput:basket:<basket>` | a basket's outputs |
+| `wallet:<call>` | every other call, which has no terms |
+
+The key ID is never part of a permission; the receipt records it as given.
+A `createAction` spends the satoshis its outputs carry, counted whole
+whatever basket an output goes to.
+
+`Policy` (`LoadPolicy`, `ParsePolicy`) is a gate's own `Decider` and
+`Ceilings`, from a JSON file:
+
+```json
+{"callers": [{"key": "02…", "name": "web-1",
+  "allow": ["wallet:getPublicKey:identity", "wallet:createSignature:1:bdns fund"],
+  "spend_per_call": 10000, "spend_per_day": 1000000}]}
+```
+
+An unknown field, a key that is not compressed, a caller listed twice, a
+permission that does not begin `wallet:` or holds `*`, and a per-call
+ceiling above the per-day one are refused. borg's `enforce` fits `Decider`
+with the caller key as the subject; its signed receipt goes in
+`Decision.Evidence` and so into the gate's receipt.
+
+The receipt log (`OpenLog(path, now)`) is one JSON line a record, mode 0600,
+appended and synced before the gate goes on. Each line names the SHA-384 of
+the line before it (`prev`; the first names 96 zeros), so a line changed,
+removed or cut short breaks the chain: `OpenLog` refuses such a log
+(`ErrChain`) and `VerifyLog` checks one. After a failed write nothing more
+is appended and every call is refused. The day's spend per caller (UTC) is
+rebuilt from the log when it is opened: an allowed `createAction` reserves
+its spend, and one the wallet failed gives it back.
 
 ## Wallet over JSON: `jsonwallet`
 
@@ -538,6 +633,7 @@ its wallet URL setting:
 |---|---|
 | `json+http://127.0.0.1:3321` | a desktop wallet application, by `Dial` |
 | `http://127.0.0.1:3301` | a service wallet on the wire, by `wirewallet.Dial` |
+| `auth+https://host:port/?identity=…&key=…#pin` | a wallet on another machine behind its gate, by `wirewallet.DialAuthURL` |
 
 ## Context keys: `contextkey`
 

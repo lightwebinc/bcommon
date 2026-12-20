@@ -65,6 +65,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `module` | none | yes |
 | 0 | `interestsig` | none | yes |
 | 1 | `jsonwallet` | `wirewallet` | yes |
+| 1 | `walletgate` | `wirewallet` | yes |
 | 1 | `store` | `cbor`, `commit` | no |
 | 1 | `record` | `cbor` | no |
 | 1 | `knownkeys` | `guard` | no |
@@ -126,6 +127,7 @@ Every edge inside the module:
   contextkey ▶ bwallet
   principal ─▶ contextkey
   jsonwallet ▶ wirewallet
+  walletgate ▶ wirewallet
   publish  ──▶ nodeapi
   unicast  ──▶ publish
   heldpay  ──▶ nodeapi
@@ -327,12 +329,25 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   does not implement returns `ErrNotSupported` rather than `nil, nil`.
 - **`wirewallet`** owns the wallet wire: a client for a BRC-100 wallet on
   the loopback interface only, and a handler that serves any
-  `wallet.Interface` over the wire.
+  `wallet.Interface` over the wire. Past loopback it owns the client of a
+  wallet's gate (`DialAuth`): TLS 1.3 on P-384 with the gate's key pinned,
+  and BRC-103 mutual authentication over BRC-104 inside it, built on
+  go-sdk's `auth.Peer` with the wallet's identity key named before the
+  handshake. It does not use `authhttp.AuthFetch`, which falls back to
+  plain HTTP when a handshake fails and pays a 402 from the caller's
+  wallet.
+- **`walletgate`** owns what a gate decides about each call: the
+  permissions the call asks (from its BRC-43 terms), the `Decider` that
+  grants them, the spending ceilings for `createAction`, and the receipt
+  log. It takes the caller's identity from the authentication layer in
+  front of it and serves no TLS and no BRC-104 itself: an application
+  (bfinger's `walletd`) puts go-bsv-middleware's auth middleware in front,
+  which this module cannot depend on.
 - **`jsonwallet`** owns the other way to a wallet: the JSON form of the
   BRC-100 HTTP interface, which a desktop wallet application serves. The
   client is go-sdk's; the package adds `wallet.Interface`'s method set, the
   loopback rule, and `Open`, which reads a `json+http` URL as JSON and a
-  plain one as the wire.
+  plain one as the wire, and an `auth+https` one as a wallet's gate.
 - **`contextkey`** owns the key of one context: one HMAC from the wallet
   under a frozen protocol and label grammar
   ([context-keys.md](context-keys.md)), taken as a private key and held in

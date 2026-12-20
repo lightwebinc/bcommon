@@ -83,9 +83,13 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 
 // Open is the one way an application takes a wallet from a URL setting: a
 // json+http URL is a desktop wallet application's JSON interface (Dial), a
-// plain http URL is the wallet wire (wirewallet.Dial). Loopback only,
-// either way.
+// plain http URL is the wallet wire (wirewallet.Dial), both loopback only;
+// an auth+https URL is a wallet on another machine behind its gate
+// (wirewallet.DialAuthURL).
 func Open(originator, raw string, timeout time.Duration) (wallet.Interface, error) {
+	if strings.HasPrefix(raw, wirewallet.AuthScheme) {
+		return wirewallet.DialAuthURL(originator, raw, timeout)
+	}
 	if strings.HasPrefix(raw, Scheme) {
 		return Dial(originator, raw, timeout)
 	}
