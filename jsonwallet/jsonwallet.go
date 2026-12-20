@@ -83,9 +83,13 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 
 // Open is the one way an application takes a wallet from a URL setting: a
 // json+http URL is a desktop wallet application's JSON interface (Dial), a
-// plain http URL is the wallet wire (wirewallet.Dial). Loopback only,
-// either way.
+// plain http URL is the wallet wire (wirewallet.Dial), both loopback only;
+// an auth+https URL is a wallet on another machine behind its gate
+// (wirewallet.DialAuthURL).
 func Open(originator, raw string, timeout time.Duration) (wallet.Interface, error) {
+	if strings.HasPrefix(raw, wirewallet.AuthScheme) {
+		return wirewallet.DialAuthURL(originator, raw, timeout)
+	}
 	if strings.HasPrefix(raw, Scheme) {
 		return Dial(originator, raw, timeout)
 	}
@@ -110,6 +114,10 @@ type transport struct {
 	max    int64
 }
 
+// pooled is the connection pool every JSON client shares: the default
+// transport's settings with more idle connections kept to the wallet.
+var pooled = wirewallet.NewTransport()
+
 func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	if t.origin != "" {
@@ -127,7 +135,7 @@ func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	}
-	resp, err := http.DefaultTransport.RoundTrip(r)
+	resp, err := pooled.RoundTrip(r)
 	if err != nil {
 		return nil, err
 	}
