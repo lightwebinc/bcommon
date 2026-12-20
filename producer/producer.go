@@ -66,6 +66,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
@@ -195,13 +196,18 @@ func (p Proofs) spends() nodeapi.SpendSource {
 // asks Kept, so every place gets the same object, and a proof collected
 // during the run reaches that object too.
 //
-// The zero value is usable once Load is set.
+// The zero value is usable once Load is set. It is safe for concurrent
+// use: an application spends trees of several kinds at once (each under a
+// lock of its own) and every spend asks the one Kept.
 type Kept struct {
 	// Load rebuilds a transaction the application keeps from its own state,
 	// usually with funding.Rebuild. Its error is returned as it is, so it is
-	// also how the application words "not one of mine".
+	// also how the application words "not one of mine". It is called
+	// without Kept's lock held, and may be called for one txid by two
+	// callers at once: the first copy stored is the one both get.
 	Load func(txid string) (*transaction.Transaction, error)
 
+	mu  sync.Mutex
 	txs map[string]*transaction.Transaction
 }
 
@@ -212,7 +218,10 @@ func (k *Kept) Tx(txid string) (*transaction.Transaction, error) {
 	if k == nil {
 		return nil, fmt.Errorf("producer: no kept transactions, so none is %s", txid)
 	}
-	if tx, ok := k.txs[txid]; ok {
+	k.mu.Lock()
+	tx, ok := k.txs[txid]
+	k.mu.Unlock()
+	if ok {
 		return tx, nil
 	}
 	if k.Load == nil {
@@ -229,6 +238,12 @@ func (k *Kept) Tx(txid string) (*transaction.Transaction, error) {
 	// a sibling leaf as a transaction id too: the copy handed out carries
 	// the minimal path, as the hosts take it.
 	tx.MerklePath = minimalProof(tx.MerklePath, tx)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if had, ok := k.txs[txid]; ok {
+		// Another caller loaded it meanwhile: its copy is the one.
+		return had, nil
+	}
 	if k.txs == nil {
 		k.txs = map[string]*transaction.Transaction{}
 	}
@@ -243,6 +258,8 @@ func (k *Kept) Prove(txid string, mp *transaction.MerklePath) {
 	if k == nil {
 		return
 	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if tx, ok := k.txs[txid]; ok {
 		tx.MerklePath = minimalProof(mp, tx)
 	}

@@ -2,6 +2,7 @@ package producer_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -73,5 +74,55 @@ func TestKeptHandsOutOneCopy(t *testing.T) {
 	nilTx := &producer.Kept{Load: func(string) (*transaction.Transaction, error) { return nil, nil }}
 	if _, err := nilTx.Tx(id); err == nil {
 		t.Fatal("a loader answering nothing was taken for a transaction")
+	}
+}
+
+// Kept is asked by several spends at once (an application's tree kinds
+// each spend under a lock of their own): every caller gets the one copy,
+// and the race detector finds no unguarded access.
+func TestKeptConcurrent(t *testing.T) {
+	var txs []*transaction.Transaction
+	byID := map[string][2]string{}
+	for i := range 8 {
+		parent := coinFor(&script.Script{script.OpTRUE}, 10, byte(0x40+i))
+		tx := transaction.NewTransaction()
+		tx.AddInputFromTx(parent, 0, nil)
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 9, LockingScript: &script.Script{script.OpTRUE}})
+		beef, err := funding.KeepBEEF(tx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs = append(txs, tx)
+		byID[tx.TxID().String()] = [2]string{tx.Hex(), beef}
+	}
+	k := &producer.Kept{Load: func(txid string) (*transaction.Transaction, error) {
+		b, ok := byID[txid]
+		if !ok {
+			return nil, errors.New("not mine")
+		}
+		return funding.Rebuild(b[0], "", b[1])
+	}}
+	got := make([][]*transaction.Transaction, 16)
+	var wg sync.WaitGroup
+	for g := range got {
+		wg.Go(func() {
+			for _, tx := range txs {
+				c, err := k.Tx(tx.TxID().String())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				k.Prove(tx.TxID().String(), nil)
+				got[g] = append(got[g], c)
+			}
+		})
+	}
+	wg.Wait()
+	for g := range got {
+		for i := range got[g] {
+			if got[g][i] != got[0][i] {
+				t.Fatalf("caller %d got another copy of transaction %d", g, i)
+			}
+		}
 	}
 }
