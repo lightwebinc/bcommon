@@ -513,35 +513,37 @@ func TestTermsafeImportsOnlyTheStandardLibrary(t *testing.T) {
 // wallet's loopback rule; homelock is two files in a directory and the
 // standard library; groupseal is one ECDH, one HKDF and one GCM;
 // interestsig is one BRC-77 signature over the SDK alone, which the edge and
-// the relay link and nothing else of this module.
+// the relay link and nothing else of this module; bstoreclient is one
+// signed HTTP request to a bstore gateway over the standard library alone.
 var layers = map[string]struct {
 	module []string
 	tests  []string
 	sdk    bool
 }{
-	"record":      {module: []string{"cbor"}},
-	"keyed":       {tests: []string{"goldentest"}, sdk: true},
-	"groupseal":   {sdk: true},
-	"chaintoken":  {module: []string{"guard", "pushdrop"}, tests: []string{"goldentest", "mint"}, sdk: true},
-	"chainview":   {module: []string{"nodeapi"}, sdk: true},
-	"acceptance":  {module: []string{"chainview", "nodeapi", "publish"}, tests: []string{"goldentest", "testchain"}, sdk: true},
-	"testchain":   {tests: []string{"goldentest", "headers", "nodeapi", "publish"}, sdk: true},
-	"sanitize":    {tests: []string{"termsafe"}},
-	"chirp":       {sdk: true},
-	"commit":      {},
-	"feepolicy":   {module: []string{"mint"}},
-	"payee":       {module: []string{"guard", "purse", "termsafe"}, tests: []string{"bwallet", "mint", "nodeapi", "producer", "publish", "testchain"}, sdk: true},
-	"payeecmd":    {module: []string{"payee"}, tests: []string{"purse"}, sdk: true},
-	"unicast":     {module: []string{"publish"}, sdk: true},
-	"heldpay":     {module: []string{"nodeapi"}, tests: []string{"testchain"}, sdk: true},
-	"resolve":     {sdk: true},
-	"engineask":   {},
-	"denylist":    {module: []string{"guard"}},
-	"contextkey":  {module: []string{"bwallet"}, sdk: true},
-	"keyref":      {module: []string{"guard", "knownkeys", "resolve"}, sdk: true},
-	"jsonwallet":  {module: []string{"wirewallet"}, tests: []string{"contextkey"}, sdk: true},
-	"homelock":    {},
-	"interestsig": {sdk: true},
+	"record":       {module: []string{"cbor"}},
+	"keyed":        {tests: []string{"goldentest"}, sdk: true},
+	"groupseal":    {sdk: true},
+	"chaintoken":   {module: []string{"guard", "pushdrop"}, tests: []string{"goldentest", "mint"}, sdk: true},
+	"chainview":    {module: []string{"nodeapi"}, sdk: true},
+	"acceptance":   {module: []string{"chainview", "nodeapi", "publish"}, tests: []string{"goldentest", "testchain"}, sdk: true},
+	"testchain":    {tests: []string{"goldentest", "headers", "nodeapi", "publish"}, sdk: true},
+	"sanitize":     {tests: []string{"termsafe"}},
+	"chirp":        {sdk: true},
+	"commit":       {},
+	"feepolicy":    {module: []string{"mint"}},
+	"payee":        {module: []string{"guard", "purse", "termsafe"}, tests: []string{"bwallet", "mint", "nodeapi", "producer", "publish", "testchain"}, sdk: true},
+	"payeecmd":     {module: []string{"payee"}, tests: []string{"purse"}, sdk: true},
+	"unicast":      {module: []string{"publish"}, sdk: true},
+	"heldpay":      {module: []string{"nodeapi"}, tests: []string{"testchain"}, sdk: true},
+	"resolve":      {sdk: true},
+	"engineask":    {},
+	"bstoreclient": {},
+	"denylist":     {module: []string{"guard"}},
+	"contextkey":   {module: []string{"bwallet"}, sdk: true},
+	"keyref":       {module: []string{"guard", "knownkeys", "resolve"}, sdk: true},
+	"jsonwallet":   {module: []string{"wirewallet"}, tests: []string{"contextkey"}, sdk: true},
+	"homelock":     {},
+	"interestsig":  {sdk: true},
 }
 
 // testOnly are the packages that exist for tests and local trials. No

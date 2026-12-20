@@ -50,6 +50,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `chirp` | none | yes |
 | 0 | `hostset` | none | no |
 | 0 | `engineask` | none | no |
+| 0 | `bstoreclient` | none | no |
 | 0 | `resolve` | none | yes |
 | 0 | `guard` | none | yes |
 | 0 | `mint` | none | yes |
@@ -540,6 +541,13 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   `domain`, and `h`, the hash of any other entry), what makes a line a
   problem, and the reload that never fails open. A web node, a zone
   renderer and a storage provider each open it with the kinds they act on.
+- **`bstoreclient`** owns the few S3 requests an application makes of a
+  [bstore](https://github.com/lightwebinc/bstore) gateway for objects it
+  keeps there (`PutObject`, `GetObject`, `HeadObject`, path-style), each
+  signed with AWS Signature Version 4 over the standard library alone, so
+  an application links no S3 SDK and nothing of bstore (which imports this
+  module). Every read is bounded by the caller; the secret key is never
+  printed.
 - **`engineask`** owns an application's ask that the overlay engine on its
   own host carry its topics
   ([overlay-engine](https://github.com/lightwebinc/overlay-engine)'s

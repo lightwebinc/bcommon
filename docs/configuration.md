@@ -1197,6 +1197,25 @@ cannot be read leaves the last list in force. A check takes its value in
 any spelling an entry may have (upper case, a name's trailing dot, an
 address in brackets or written long); a port is the caller's to take off.
 
+## A bstore gateway: `bstoreclient.Config`
+
+| Field | Default | |
+|---|---|---|
+| `Endpoint` | none | the gateway's base URL, `http` or `https`, no path, for example `https://gateway.example` |
+| `Region` | `us-east-1` | the region the gateway's configuration names |
+| `AccessKey` | none | an access key the gateway's operator configured; no `/`, `,` or space |
+| `SecretKey` | none | its secret, 16 to 256 characters; never printed (`Config` and `Client` print `[redacted]`) |
+| `HTTP` | a client with a 1 min timeout | |
+| `Now` | `time.Now` | the clock requests are dated by; the gateway holds it within 15 minutes of its own |
+
+`BucketName` turns a bucket identifier into its S3 name (`_` to `-`).
+`Put` signs the body's SHA-256, so the gateway refuses a changed body.
+`Get` takes a bound: an object over it is `ErrTooLarge`, by its declared
+length before a byte is read, or as soon as more arrives. A 404 is
+`ErrNotFound`; anything else is a `*StatusError`, whose `Temporary` is
+true for a 503, a 429 and a 409 `OperationAborted`. What a gateway serves
+is its word: hold the bytes to what you know of them.
+
 ## Engine topic asks: `engineask.Asker`
 
 | Field | Default | |
