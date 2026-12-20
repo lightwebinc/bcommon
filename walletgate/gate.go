@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -149,11 +150,16 @@ func (g *Gate) take(caller string) bool {
 // notifyField bounds each text field of a receipt given to Notify.
 const notifyField = 200
 
+// clip shortens s to at most notifyField bytes, on a rune boundary.
 func clip(s string) string {
 	if len(s) <= notifyField {
 		return s
 	}
-	return s[:notifyField] + "…"
+	n := notifyField
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 // maxErrorMessage bounds the wallet's error message passed to a caller.

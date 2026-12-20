@@ -578,7 +578,7 @@ line up to a burst of 20, refilled at one a second; past that they are counted t
 
 | `Gate` field | Default | |
 |---|---|---|
-| `Wallet` | required | the wallet behind the gate. Wrap a wallet in the gate's own process with `Own(w)`, so that its `createAction` errors count as its own answer (below) |
+| `Wallet` | required | the wallet behind the gate. Wrap a wallet in the gate's own process with `Own(w, before)`, so that its `createAction` errors from before a broadcast count as its own answer (below) |
 | `Self` | required | the wallet's identity key, so a counterparty given as that key is named `self` |
 | `Identity` | required | the authenticated caller of a request; for go-bsv-middleware, `middleware.ShouldGetAuthenticatedIdentity(r.Context())`. An error is an unauthenticated request |
 | `Callers` | required | who is listed, checked before a body is read, and each caller's `Limits` |
@@ -673,7 +673,12 @@ The day is the UTC day: spend and calls start again at 00:00 UTC. Both are
 rebuilt from the log when it is opened: an allowed `createAction` reserves
 its spend, and gives it back only when the wallet answered it in time with
 an error of its own: a `*wallet.Error`, an error result frame, or an error
-from a wallet wrapped with `Own`. Everything else counts as spent: a
+from a wallet wrapped with `Own`. `Own(w, before)` marks a `createAction`
+error when `before` says the wallet returned it before broadcasting (for
+the toolbox, `errors.Is` its `wdk.ErrNotEnoughFunds` or
+`wdk.ErrUTXOContention`; with `before` nil, any error), and never one that
+is or wraps a context error, `os.ErrDeadlineExceeded`, a `net.Error`,
+`io.EOF` or `io.ErrUnexpectedEOF`. Everything else counts as spent: a
 timeout, a cancellation, a transport or HTTP/2 stream failure, an answer
 that does not decode, and a wallet client's own refusals such as
 `jsonwallet`'s `ErrEmptyAnswer`, `ErrAnswerTooLarge` or `wirewallet`'s
@@ -698,14 +703,48 @@ and `OpenLog` puts it in place when it carries the newest rotated file's
 chain on. A log missing or empty beside rotated files with no such
 checkpoint is refused (`ErrRotation`). Any failure after the first rename
 stops the log, so every call is refused until it is opened again. A
-checkpoint over `MaxLine` is not written and the log is not rotated.
+checkpoint over `MaxLine` is not written and the log is not rotated. Before
+it puts `<path>.tmp` in place, `OpenLog` also checks that the checkpoint
+carries at least the spend and calls of its day that the newest rotated
+file shows.
+
+On `ErrRotation` the gate does not start. The operator:
+
+1. Stops anything else that may write the receipts directory, and keeps a
+   copy of it as it is.
+2. Verifies the rotated files in order (`VerifyLog` over them, first to
+   last) and reads the last lines of the newest.
+3. If `<path>.tmp` is there but refused, reads why: it is from another
+   chain, or carries less than the newest file shows. Do not put it in
+   place by hand.
+4. Moves the newest rotated file back to `<path>` (`mv <path>.<seq>
+   <path>`), removes any `<path>.tmp`, and starts the gate: it opens that
+   file as the log, its chain and the day's spend intact, and the next
+   rotation starts from it.
+
+The receipt log is trusted as far as its directory is: the gate assumes
+that only it writes there (mode 0700, owned by the gate's user). The chain
+shows a line changed or removed in the middle of a file; it does not stop
+someone who can write the directory from replacing whole files, and a
+checkpoint states the day's spend, it does not prove it.
 
 `Sessions` (`NewSessions(callers, limit, idle)`) is a session manager for
 the authentication layer. It keeps a session, and a handshake's nonce,
-only for an identity key `callers` lists (`ErrSessionCaller`); holds at most
-`MaxSessionsPerIdentity` (8) for one key, ending that key's least recently
-used one for a new one; holds at most `limit` in all (`ErrSessionsFull`);
-and drops those idle longer than `idle` (`Sweep`).
+only for an identity key `callers` lists (`ErrSessionCaller`). A BRC-103
+initial request is not signed, so a new session is pending: it is
+confirmed by the first message on it whose signature verified (go-sdk
+claims the message's nonce only then), and ends after `PendingTTL` (30 s)
+if none comes. Room is made only by ending pending sessions: one key holds
+at most `MaxPendingPerIdentity` (2) pending, the oldest ending for a new
+one, and past `limit` in all the oldest pending session anywhere ends. A
+confirmed session is never ended for a new one: a key at
+`MaxSessionsPerIdentity` (8) confirmed sessions, or a store full of
+confirmed ones, refuses the handshake (`ErrSessionsFull`). Looked up by
+identity key, a confirmed session is chosen over a pending one. Confirmed
+sessions idle longer than `idle` end (`Sweep`). Someone who knows a listed
+key but not its private half can keep that key's pending sessions busy,
+and so delay the caller's next handshake, but cannot end its confirmed
+session.
 
 ## Wallet over JSON: `jsonwallet`
 

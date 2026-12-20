@@ -617,24 +617,43 @@ func finishRotation(path string) error {
 	if newest == "" {
 		return nil
 	}
-	last := newLog("", nil)
-	nf, err := os.Open(newest)
-	if err != nil {
-		return err
-	}
-	_, cut, rerr := last.replay(nf, time.Now().UTC())
-	_ = nf.Close()
-	if rerr != nil || cut > 0 {
-		return fmt.Errorf("%w: %s does not verify", ErrRotation, newest)
-	}
 	raw, err := os.ReadFile(tmp)
 	if err != nil {
 		return fmt.Errorf("%w: %s holds the chain; no checkpoint to carry it on", ErrRotation, newest)
 	}
 	var rc Receipt
 	if len(raw) == 0 || raw[len(raw)-1] != '\n' || json.Unmarshal(raw[:len(raw)-1], &rc) != nil ||
-		rc.Event != EventCheckpoint || rc.Seq != last.seq+1 || rc.Prev != last.prev {
+		rc.Event != EventCheckpoint || rc.Checkpoint == nil {
+		return fmt.Errorf("%w: the checkpoint beside %s does not read", ErrRotation, newest)
+	}
+	day, err := time.Parse(time.DateOnly, rc.Checkpoint.Day)
+	if err != nil {
+		return fmt.Errorf("%w: the checkpoint beside %s names no day", ErrRotation, newest)
+	}
+	last := newLog("", nil)
+	nf, err := os.Open(newest)
+	if err != nil {
+		return err
+	}
+	_, cut, rerr := last.replay(nf, day)
+	_ = nf.Close()
+	if rerr != nil || cut > 0 {
+		return fmt.Errorf("%w: %s does not verify", ErrRotation, newest)
+	}
+	if rc.Seq != last.seq+1 || rc.Prev != last.prev {
 		return fmt.Errorf("%w: %s holds the chain; the checkpoint beside it does not carry it on", ErrRotation, newest)
+	}
+	// The checkpoint carries at least the day's spend and calls the
+	// rotated file shows: one that carries less would forget spend.
+	for k, v := range last.spent {
+		if rc.Checkpoint.Spent[k] < v {
+			return fmt.Errorf("%w: the checkpoint beside %s carries less spend than it shows", ErrRotation, newest)
+		}
+	}
+	for k, v := range last.calls {
+		if rc.Checkpoint.Calls[k] < v {
+			return fmt.Errorf("%w: the checkpoint beside %s carries fewer calls than it shows", ErrRotation, newest)
+		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return err

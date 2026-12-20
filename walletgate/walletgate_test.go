@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bsv-blockchain/go-sdk/auth"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -213,7 +215,18 @@ const callerHeader = "X-Test-Caller"
 // standing in for the BRC-104 layer, and a policy for the callers given.
 func newRig(t *testing.T, policy string) *rig {
 	t.Helper()
-	return newRigWith(t, policy, Own)
+	return newRigWith(t, policy, own)
+}
+
+// own is Own with no list of the wallet's errors.
+func own(w wallet.Interface) wallet.Interface { return Own(w, nil) }
+
+// errBeforeBroadcast stands for a wallet's error that is known to come
+// before anything was broadcast, such as the toolbox's not enough funds.
+var errBeforeBroadcast = errors.New("not enough funds")
+
+func ownBefore(w wallet.Interface) wallet.Interface {
+	return Own(w, func(err error) bool { return errors.Is(err, errBeforeBroadcast) })
 }
 
 // newRigWith serves the wallet as wrap gives it to the gate.
@@ -466,6 +479,11 @@ func createAction(w wallet.Interface, sats uint64) error {
 // at the default margin of 150 percent.
 const actionFee = ((txOverhead+changeBytes+2*inputBytes+9+1)*DefaultFeeMarginPct + 99) / 100
 
+// TestGateCeilings holds createAction to its ceilings on what it spends:
+// the outputs' satoshis plus the estimated fee. The estimate is a floor on
+// the size (two funding inputs, one change output) times the policy's
+// rate, times the margin (150 percent by default), so the ceilings below
+// are set in whole actionFee steps.
 func TestGateCeilings(t *testing.T) {
 	ck := key(t)
 	rg := newRig(t, policyFor(ck, pol{allow: []string{"wallet:createAction"}, perCall: 600 + actionFee, perDay: 1000 + 2*actionFee}))
@@ -559,7 +577,14 @@ func TestGateRefundsOnlyAWalletError(t *testing.T) {
 		err    error
 		refund bool
 	}{
-		{"the in-process wallet's own error", Own, errors.New("insufficient funds"), true},
+		{"the in-process wallet's own error", own, errors.New("insufficient funds"), true},
+		{"a listed error before broadcast", ownBefore, fmt.Errorf("create action failed: %w", errBeforeBroadcast), true},
+		{"an error not listed as before broadcast", ownBefore, errors.New("broadcast failed"), false},
+		{"a net.Error, marked", own, fmt.Errorf("x: %w", &net.OpError{Op: "dial", Err: errors.New("refused")}), false},
+		{"io.EOF, marked", own, fmt.Errorf("x: %w", io.EOF), false},
+		{"io.ErrUnexpectedEOF, marked", own, fmt.Errorf("x: %w", io.ErrUnexpectedEOF), false},
+		{"os.ErrDeadlineExceeded, marked", own, fmt.Errorf("x: %w", os.ErrDeadlineExceeded), false},
+		{"a net.Error behind a listed error", ownBefore, errors.Join(errBeforeBroadcast, &net.OpError{Op: "read", Err: errors.New("reset")}), false},
 		{"a wallet error", plain, &wallet.Error{Code: 1, Message: "insufficient funds"}, true},
 		{"a wallet error, wrapped", plain, fmt.Errorf("remote: %w", &wallet.Error{Code: 1, Message: "no"}), true},
 		{"an unmarked error", plain, errors.New("insufficient funds"), false},
@@ -567,7 +592,7 @@ func TestGateRefundsOnlyAWalletError(t *testing.T) {
 		{"a GOAWAY", plain, errors.New("http2: server sent GOAWAY and closed the connection"), false},
 		{"an answer that does not decode", plain, fmt.Errorf("decode: %w", io.ErrUnexpectedEOF), false},
 		{"a gate's refusal on the way", plain, fmt.Errorf("x: %w", wirewallet.ErrRefused), false},
-		{"a context error, marked", Own, fmt.Errorf("x: %w", context.DeadlineExceeded), false},
+		{"a context error, marked", own, fmt.Errorf("x: %w", context.DeadlineExceeded), false},
 	}
 	for _, c := range cases {
 		ck := key(t)
@@ -774,60 +799,136 @@ func (k keySet) Known(c *ec.PublicKey) bool          { return c != nil && k[hex.
 func (keySet) Limits(*ec.PublicKey) Limits           { return Limits{} }
 func (k keySet) add(c *ec.PrivateKey) *ec.PrivateKey { k[hexKey(c)] = true; return c }
 
+// sessionRig is a Sessions with a clock the test moves.
+type sessionRig struct {
+	s   *Sessions
+	now time.Time
+	n   int
+}
+
+func newSessionRig(callers Callers, limit int) *sessionRig {
+	r := &sessionRig{now: time.Now()}
+	r.s = NewSessions(callers, limit, time.Minute)
+	r.s.now = func() time.Time { return r.now }
+	return r
+}
+
+// handshake adds a session for k, as go-sdk does on an initial request.
+func (r *sessionRig) handshake(k *ec.PrivateKey) (string, error) {
+	r.n++
+	nonce := fmt.Sprint("s", r.n)
+	p := &auth.PeerSession{IsAuthenticated: true, SessionNonce: nonce, PeerIdentityKey: k.PubKey(), LastUpdate: r.now.UnixMilli()}
+	return nonce, r.s.AddSession(p)
+}
+
+// confirm is the first signed message on a session.
+func (r *sessionRig) confirm(t *testing.T, nonce string) {
+	t.Helper()
+	if !r.s.ClaimMessageNonce(nonce, "m-"+nonce) {
+		t.Fatalf("%s not confirmed", nonce)
+	}
+}
+
 func TestSessionsBoundAndExpire(t *testing.T) {
 	listed := keySet{}
-	var keys []*ec.PrivateKey
-	for i := 0; i < 3; i++ {
-		keys = append(keys, listed.add(key(t)))
-	}
-	s := NewSessions(listed, 2, time.Minute)
-	add := func(n string, k *ec.PrivateKey) error {
-		p := &auth.PeerSession{SessionNonce: n, PeerIdentityKey: k.PubKey()}
-		p.TouchLastUpdate()
-		return s.AddSession(p)
-	}
-	if add("a", keys[0]) != nil || add("b", keys[1]) != nil {
-		t.Fatal("within the bound")
-	}
-	if err := add("c", keys[2]); !errors.Is(err, ErrSessionsFull) {
+	a, b, c := listed.add(key(t)), listed.add(key(t)), listed.add(key(t))
+	r := newSessionRig(listed, 2)
+	na, _ := r.handshake(a)
+	nb, _ := r.handshake(b)
+	r.confirm(t, na)
+	r.confirm(t, nb)
+	// Full of confirmed sessions: a new one is refused, none ended.
+	if _, err := r.handshake(c); !errors.Is(err, ErrSessionsFull) {
 		t.Fatalf("past the bound: %v", err)
 	}
-	s.Sweep(time.Now().Add(2 * time.Minute))
-	if s.Len() != 0 || s.HasSession("a") {
+	if !r.s.HasSession(na) || !r.s.HasSession(nb) {
+		t.Fatal("a confirmed session was ended for a new one")
+	}
+	r.s.Sweep(r.now.Add(2 * time.Minute))
+	if r.s.Len() != 0 {
 		t.Fatal("idle sessions kept")
 	}
-	if add("c", keys[2]) != nil {
-		t.Fatal("after the sweep")
+	nc, err := r.handshake(c)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !s.ClaimMessageNonce("c", "n1") || s.ClaimMessageNonce("c", "n1") {
+	if !r.s.ClaimMessageNonce(nc, "n1") || r.s.ClaimMessageNonce(nc, "n1") {
 		t.Fatal("a message nonce claimed twice")
+	}
+	// A pending session not confirmed within PendingTTL ends.
+	np, _ := r.handshake(a)
+	r.now = r.now.Add(PendingTTL + time.Second)
+	r.s.Sweep(r.now)
+	if r.s.HasSession(np) {
+		t.Fatal("a pending session outlived PendingTTL")
 	}
 }
 
 func TestSessionsOnlyForListedCallers(t *testing.T) {
 	listed := keySet{}
 	caller, stranger := listed.add(key(t)), key(t)
-	s := NewSessions(listed, 1000, time.Minute)
-	p := &auth.PeerSession{SessionNonce: "x", PeerIdentityKey: stranger.PubKey()}
-	if err := s.AddSession(p); !errors.Is(err, ErrSessionCaller) {
+	r := newSessionRig(listed, 1000)
+	if _, err := r.handshake(stranger); !errors.Is(err, ErrSessionCaller) {
 		t.Fatalf("a stranger's session: %v", err)
 	}
-	if s.ClaimInitialRequestNonce(stranger.PubKey().ToDERHex(), "n") {
+	if r.s.ClaimInitialRequestNonce(stranger.PubKey().ToDERHex(), "n") {
 		t.Fatal("a stranger's handshake nonce was kept")
 	}
-	if !s.ClaimInitialRequestNonce(caller.PubKey().ToDERHex(), "n") || s.ClaimInitialRequestNonce(caller.PubKey().ToDERHex(), "n") {
+	if !r.s.ClaimInitialRequestNonce(caller.PubKey().ToDERHex(), "n") || r.s.ClaimInitialRequestNonce(caller.PubKey().ToDERHex(), "n") {
 		t.Fatal("a listed caller's handshake nonce")
 	}
-	// One caller holds at most MaxSessionsPerIdentity; a new one ends its
-	// least recently used.
-	for i := 0; i < MaxSessionsPerIdentity+3; i++ {
-		q := &auth.PeerSession{SessionNonce: fmt.Sprint("s", i), PeerIdentityKey: caller.PubKey(), LastUpdate: int64(i + 1)}
-		if err := s.AddSession(q); err != nil {
+	// One caller holds at most MaxSessionsPerIdentity confirmed sessions;
+	// past that a new one is refused.
+	for i := 0; i < MaxSessionsPerIdentity; i++ {
+		n, err := r.handshake(caller)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.confirm(t, n)
+	}
+	if _, err := r.handshake(caller); !errors.Is(err, ErrSessionsFull) {
+		t.Fatalf("past MaxSessionsPerIdentity: %v", err)
+	}
+}
+
+// Someone who knows a listed key, but not its private half, can make
+// pending sessions for it and cannot end the caller's confirmed one, nor
+// be chosen over it.
+func TestSessionsAClaimedKeyCannotEndAConfirmedSession(t *testing.T) {
+	listed := keySet{}
+	caller := listed.add(key(t))
+	r := newSessionRig(listed, 4)
+	mine, err := r.handshake(caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.confirm(t, mine)
+	for i := 0; i < 100; i++ {
+		r.now = r.now.Add(time.Millisecond)
+		if _, err := r.handshake(caller); err != nil {
+			t.Fatalf("handshake %d: %v", i, err)
+		}
+	}
+	if !r.s.HasSession(mine) {
+		t.Fatal("the caller's confirmed session was ended")
+	}
+	if n := r.s.Len(); n != 1+MaxPendingPerIdentity {
+		t.Fatalf("%d sessions held; want the confirmed one and %d pending", n, MaxPendingPerIdentity)
+	}
+	got, err := r.s.GetSession(caller.PubKey().ToDERHex())
+	if err != nil || got.SessionNonce != mine {
+		t.Fatalf("by key: %v %v", got, err)
+	}
+	// Other callers' pending sessions make room for one another, never
+	// for the caller's confirmed session.
+	other := listed.add(key(t))
+	for i := 0; i < 10; i++ {
+		if _, err := r.handshake(other); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if s.Len() != MaxSessionsPerIdentity || s.HasSession("s0") || !s.HasSession(fmt.Sprint("s", MaxSessionsPerIdentity+2)) {
-		t.Fatalf("sessions held %d", s.Len())
+	if !r.s.HasSession(mine) || r.s.Len() > 4 {
+		t.Fatalf("held %d", r.s.Len())
 	}
 }
 
@@ -963,5 +1064,51 @@ func TestLogRotationDropsEarlierDaysPending(t *testing.T) {
 	rs := readReceipts(t, path)
 	if len(rs) != 1 || rs[0].Checkpoint == nil || len(rs[0].Checkpoint.Pending) != 0 {
 		t.Fatalf("checkpoint: %+v", rs[0].Checkpoint)
+	}
+}
+
+// A checkpoint left by a cut rotation that carries less than the rotated
+// file shows is not put in place.
+func TestLogRefusesACheckpointThatForgetsSpend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.log")
+	l, err := OpenLog(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := Limits{SpendPerDay: 1000, CallsPerDay: 1 << 40}
+	if _, err := l.Decide(Receipt{Call: "createAction", Caller: "c", Allow: true, Spend: 600}, lim); err != nil {
+		t.Fatal(err)
+	}
+	crash := errors.New("crash")
+	rotateStep = func(n int) error {
+		if n == stepOldAside {
+			return crash
+		}
+		return nil
+	}
+	err = l.Rotate()
+	rotateStep = nil
+	if !errors.Is(err, crash) {
+		t.Fatal(err)
+	}
+	_ = l.f.Close()
+	tmp := path + ".tmp"
+	raw, _ := os.ReadFile(tmp)
+	if err := os.WriteFile(tmp, bytes.Replace(raw, []byte(`"c":600`), []byte(`"c":1`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenLog(path, nil); !errors.Is(err, ErrRotation) {
+		t.Fatalf("a checkpoint that forgets spend: %v", err)
+	}
+}
+
+func TestClipKeepsRunesWhole(t *testing.T) {
+	s := strings.Repeat("a", notifyField-1) + "é" + "tail"
+	got := clip(s)
+	if !utf8.ValidString(got) || len(got) > notifyField+len("…") {
+		t.Fatalf("%q", got)
+	}
+	if clip("short") != "short" {
+		t.Fatal("a short field was clipped")
 	}
 }
