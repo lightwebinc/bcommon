@@ -77,6 +77,10 @@ an edit.
   that is asked for permissions registers its label here with its other
   names, and its own specification fixes the actions and resources it reads
   under that label.
+- **Binding labels** are the `_<label>` a service is bound under in a
+  zone's record set (`_bweb.www TXT "v=bweb1 site=..."`). Their own
+  registry, with each label's fields, is [bindings.md](bindings.md) and
+  package `binding`: a label is registered there, never only here.
 - **Borrowed protocols** are protocols another specification defines and an
   application uses as written, such as a BRC's own derivation. They are not
   the application's and are not registered to it; a note under the
