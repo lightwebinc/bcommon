@@ -21,6 +21,7 @@ func TestParseFormatRoundTrip(t *testing.T) {
 		{"_bdns", map[string]string{"zone": strings.Repeat("a", 28), "key": key}, "v=bdns1 zone=" + strings.Repeat("a", 28) + " key=" + key},
 		{"overlay", map[string]string{"service": "ls_bweb", "url": "https://api.example.com/overlay"}, "v=overlay1 service=ls_bweb url=https://api.example.com/overlay"},
 		{"trust", map[string]string{"key": key, "name": "Example Co", "note": "Signs our releases"}, "v=trust1 key=" + key + " name=Example%20Co note=Signs%20our%20releases"},
+		{"trust", map[string]string{"key": key, "name": "Café Ltd", "note": "Signs releases"}, "v=trust1 key=" + key + " name=Caf%C3%A9%20Ltd note=Signs%20releases"},
 		{"trust", map[string]string{"key": key, "name": "Ex 50%", "note": `a "q";`, "icon": "https://example.com/i.png"}, "v=trust1 key=" + key + " name=Ex%2050%25 note=a%20%22q%22%3B icon=https://example.com/i.png"},
 	} {
 		got, err := Format(c.label, 1, c.values)
@@ -74,6 +75,11 @@ func TestParseRefuses(t *testing.T) {
 		{"v=trust1 key=" + key + " name=Exa note=hello", ErrValue},
 		{"v=trust1 key=" + key + " note=hello name=Example", ErrField},
 		{"v=bweb1 site=" + site + strings.Repeat("x", 250), ErrLong},
+		{"v=b2web1 site=" + site, ErrForm},
+		{"v=trust1 key=" + key + " name=Example note=hello%E2%80%AEthere", ErrValue},
+		{"v=trust1 key=" + key + " name=Example note=hello%E2%80%8Bthere", ErrValue},
+		{"v=trust1 key=" + key + " name=Example note=hello%FFthere", ErrValue},
+		{"v=trust1 key=" + key + " name=Example note=hello%07there", ErrValue},
 	} {
 		if _, err := Parse(c.text); !errors.Is(err, c.want) {
 			t.Errorf("Parse(%q) = %v, want %v", c.text, err, c.want)

@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // MaxText is the most bytes a binding's text may hold: one DNS character
@@ -68,9 +70,9 @@ var (
 	letters  = regexp.MustCompile(`^[a-z]{28}$`)
 	service  = regexp.MustCompile(`^(tm|ls)_[a-z]+(_[a-z]+)*$`)
 	dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	// labelName is a registered label: lower-case letters and digits,
-	// starting with a letter, at most 15.
-	labelName = regexp.MustCompile(`^[a-z][a-z0-9]{0,14}$`)
+	// labelName is a registered label: 1 to 15 lower-case letters. No
+	// digit, so the version after it in v=<label><version> is unambiguous.
+	labelName = regexp.MustCompile(`^[a-z]{1,15}$`)
 )
 
 // host is a lower-case domain name in dotted form, at least two labels, no
@@ -91,11 +93,26 @@ func host(s string) bool {
 	return strings.Trim(ls[len(ls)-1], "0123456789") != ""
 }
 
+// between is free text of lo to hi characters: valid UTF-8 with no
+// control (Cc), format (Cf) or bidirectional control character, so a
+// value cannot hide or reorder what a reader is shown.
 func between(lo, hi int) func(string) bool {
 	return func(s string) bool {
-		n := len([]rune(s))
-		return n >= lo && n <= hi && printable(s)
+		if !utf8.ValidString(s) {
+			return false
+		}
+		n := utf8.RuneCountInString(s)
+		return n >= lo && n <= hi && plainText(s)
 	}
+}
+
+func plainText(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r) {
+			return false
+		}
+	}
+	return true
 }
 
 func printable(s string) bool {

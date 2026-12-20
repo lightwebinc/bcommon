@@ -13,7 +13,7 @@ below.
 | --- | --- |
 | Where | a text record at `_<label>.<name>` in a zone's record set. No new record kind |
 | Text | `v=<label><version>` first, then the label's fields as `field=value` pairs in the registry's order, one space between. One DNS character string, at most 255 bytes |
-| Values | printable ASCII. A space, a control character, a byte above 0x7e, `"`, `\`, `%` and `;` are written as `%XX` in upper-case hexadecimal, and nothing else is: one value has one spelling |
+| Values | printable ASCII. A space, a control character, a byte above 0x7e, `"`, `\`, `%` and `;` are written as `%XX` in upper-case hexadecimal, and nothing else is: one value has one spelling. A free-text value (`_trust` `name`, `note`), unescaped, is valid UTF-8 with no control (Cc), format (Cf) or bidirectional control character |
 | Optional fields | left out entirely; the others keep their order |
 | Target | a unit by its identifier, or a name. Never an address, never a provider |
 | Protection | every registered label is a protected name: a change of any binding needs the zone guard's second key (bdns `docs/spec.md` section 5.1) |
