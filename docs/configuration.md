@@ -1437,6 +1437,28 @@ cannot be read leaves the last list in force. A check takes its value in
 any spelling an entry may have (upper case, a name's trailing dot, an
 address in brackets or written long); a port is the caller's to take off.
 
+## A bstore gateway: `bstoreclient.Config`
+
+| Field | Default | |
+|---|---|---|
+| `Endpoint` | none | the gateway's base URL, no path: `https`, or `http` to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for example `https://gateway.example` |
+| `AllowInsecure` | false | take plain `http` to a host that is not loopback: the body and a read's answer then travel in the clear |
+| `Region` | `us-east-1` | the region the gateway's configuration names |
+| `AccessKey` | none | an access key the gateway's operator configured; no `/`, `,` or space |
+| `SecretKey` | none | its secret, `NewSecret(s)`, 16 to 256 characters; a `Secret` prints `[redacted]` under every verb, and is held behind a pointer, so a `Config` or `Client` printed by reflection shows no key either |
+| `HTTP` | a client with a 1 min timeout | a copy of it is used with `CheckRedirect` set to `http.ErrUseLastResponse`: no redirect is followed |
+| `Now` | `time.Now` | the clock requests are dated by; the gateway holds it within 15 minutes of its own |
+
+`BucketName` turns a bucket identifier into its S3 name (`_` to `-`). A
+bucket name must begin and end with a letter or a digit; a key has no
+empty, `.` or `..` segment.
+`Put` signs the body's SHA-256, so the gateway refuses a changed body.
+`Get` takes a bound: an object over it is `ErrTooLarge`, by its declared
+length before a byte is read, or as soon as more arrives. A 404 is
+`ErrNotFound`; anything else is a `*StatusError`, whose `Temporary` is
+true for a 503, a 429 and a 409 `OperationAborted`. What a gateway serves
+is its word: hold the bytes to what you know of them.
+
 ## Engine topic asks: `engineask.Asker`
 
 | Field | Default | |
