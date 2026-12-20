@@ -261,9 +261,15 @@ func (l *Log) Lookup(o Outpoint) (carrier [32]byte, ok bool) {
 	return e.carrier, ok
 }
 
+// ErrBelowFloor is Add's refusal of an output mined below the floor: it
+// may have been used and forgotten.
+var ErrBelowFloor = errors.New("postage: the output was mined below the record's floor")
+
 // Add records a carrier accepted on an output mined at height. The record
 // is durable only after Sync. An output already recorded keeps its first
-// carrier. The outpoint of all zeros is the floor's record and is refused.
+// carrier. The outpoint of all zeros is the floor's record and is refused,
+// and so, with ErrBelowFloor, is an output mined below the floor: the floor
+// check and the record are one step under the log's lock.
 func (l *Log) Add(o Outpoint, carrier [32]byte, height uint32) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -272,6 +278,9 @@ func (l *Log) Add(o Outpoint, carrier [32]byte, height uint32) error {
 	}
 	if o == (Outpoint{}) {
 		return errors.New("postage: the zero outpoint names no stamp")
+	}
+	if height < l.floor {
+		return ErrBelowFloor
 	}
 	if _, ok := l.m[o]; ok {
 		return nil

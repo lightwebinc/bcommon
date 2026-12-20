@@ -68,7 +68,8 @@ type Config struct {
 	// topic interest stamp is made out to the door. Its Policy.Seen must be
 	// set: it is what makes a stamp single use. For a door that must not
 	// let a stamp be used twice across a restart, it is a postage.Log,
-	// synced by Sync. Admit is called with the receiver's lock held, so its
+	// synced by Sync. Any other Seen must refuse, inside Add, a height below
+	// its floor (postage.ErrBelowFloor), or a prune can admit a stamp twice. Admit is called with the receiver's lock held, so its
 	// header source should answer the tip from memory.
 	Verifier *postage.Verifier
 	// Door is the door's identity key, D.
