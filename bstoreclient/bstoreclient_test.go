@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -139,7 +140,7 @@ func rig(t *testing.T) (*gateway, *Client) {
 	g := &gateway{objects: map[string][]byte{}}
 	s := httptest.NewServer(g)
 	t.Cleanup(s.Close)
-	c, err := New(Config{Endpoint: s.URL, AccessKey: access, SecretKey: secret})
+	c, err := New(Config{Endpoint: s.URL, AccessKey: access, SecretKey: NewSecret(secret)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +213,7 @@ func TestGetBoundsAStream(t *testing.T) {
 		}
 	}))
 	defer s.Close()
-	c, err := New(Config{Endpoint: s.URL, AccessKey: access, SecretKey: secret})
+	c, err := New(Config{Endpoint: s.URL, AccessKey: access, SecretKey: NewSecret(secret)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,19 +227,19 @@ func TestGetBoundsAStream(t *testing.T) {
 
 func TestNewAndNames(t *testing.T) {
 	for _, e := range []string{"", "ftp://h", "http://", "http://h/p", "http://h?q", "http://u:p@h", "http://h#f"} {
-		if _, err := New(Config{Endpoint: e, AccessKey: access, SecretKey: secret}); err == nil {
+		if _, err := New(Config{Endpoint: e, AccessKey: access, SecretKey: NewSecret(secret)}); err == nil {
 			t.Errorf("endpoint %q taken", e)
 		}
 	}
 	for _, k := range []string{"", "a/b", "a,b", "a b"} {
-		if _, err := New(Config{Endpoint: "http://h", AccessKey: k, SecretKey: secret}); err == nil {
+		if _, err := New(Config{Endpoint: "https://h", AccessKey: k, SecretKey: NewSecret(secret)}); err == nil {
 			t.Errorf("access key %q taken", k)
 		}
 	}
-	if _, err := New(Config{Endpoint: "http://h", AccessKey: access, SecretKey: "short"}); err == nil {
+	if _, err := New(Config{Endpoint: "https://h", AccessKey: access, SecretKey: NewSecret("short")}); err == nil {
 		t.Error("a short secret taken")
 	}
-	cfg := Config{Endpoint: "https://gw.example", AccessKey: access, SecretKey: secret}
+	cfg := Config{Endpoint: "https://gw.example", AccessKey: access, SecretKey: NewSecret(secret)}
 	c, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -248,12 +249,86 @@ func TestNewAndNames(t *testing.T) {
 			t.Errorf("printed %q", s)
 		}
 	}
-	for _, b := range []string{"", "has_underscore", "a/b"} {
+	for _, b := range []string{"", "has_underscore", "a/b", ".", "..", "-b", "b-", ".b", "b."} {
 		if err := c.Put(context.Background(), b, "k", nil, ""); err == nil {
 			t.Errorf("bucket %q taken", b)
 		}
 	}
-	if _, err := c.Get(context.Background(), "b", "", 1); err == nil {
-		t.Error("an empty key taken")
+	for _, k := range []string{"", "/k", "k/", "a//b", ".", "..", "a/./b", "a/../b"} {
+		if _, err := c.Get(context.Background(), "b", k, 1); err == nil {
+			t.Errorf("key %q taken", k)
+		}
+	}
+}
+
+// TestSecretNeverPrints holds the secret to "[redacted]" in a Client value,
+// a *Client, a Config, a struct holding a Config unexported, and slog.
+func TestSecretNeverPrints(t *testing.T) {
+	cfg := Config{Endpoint: "https://gw.example", AccessKey: access, SecretKey: NewSecret(secret)}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type holder struct {
+		cfg Config
+		c   Client
+	}
+	h := holder{cfg: cfg, c: *c}
+	var logged strings.Builder
+	slog.New(slog.NewTextHandler(&logged, nil)).Info("x", "secret", cfg.SecretKey, "cfg", cfg)
+	for _, v := range []any{*c, c, cfg, &cfg, h, &h, cfg.SecretKey} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			if out := fmt.Sprintf(verb, v); strings.Contains(out, secret) {
+				t.Errorf("%s of %T printed the secret: %s", verb, v, out)
+			}
+		}
+	}
+	if strings.Contains(logged.String(), secret) {
+		t.Errorf("slog printed the secret: %s", logged.String())
+	}
+}
+
+// TestPlainHTTPOnlyToLoopback: http to a host that is not loopback only
+// when allowed.
+func TestPlainHTTPOnlyToLoopback(t *testing.T) {
+	for e, ok := range map[string]bool{"http://127.0.0.1:9000": true, "http://localhost": true, "http://[::1]:80": true,
+		"http://gw.example": false, "http://192.0.2.1": false, "https://gw.example": true} {
+		_, err := New(Config{Endpoint: e, AccessKey: access, SecretKey: NewSecret(secret)})
+		if (err == nil) != ok {
+			t.Errorf("%s: %v, want taken %v", e, err, ok)
+		}
+	}
+	if _, err := New(Config{Endpoint: "http://gw.example", AllowInsecure: true, AccessKey: access, SecretKey: NewSecret(secret)}); err != nil {
+		t.Errorf("allowed insecure: %v", err)
+	}
+}
+
+// TestNoRedirectIsFollowed: a 307 on a put is the answer, not a second put
+// elsewhere, with the package's client and with a supplied one, which is
+// left as it was.
+func TestNoRedirectIsFollowed(t *testing.T) {
+	var elsewhere int
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere++ }))
+	defer other.Close()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer s.Close()
+	supplied := &http.Client{}
+	for _, hc := range []*http.Client{nil, supplied} {
+		c, err := New(Config{Endpoint: s.URL, AccessKey: access, SecretKey: NewSecret(secret), HTTP: hc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var se *StatusError
+		if err := c.Put(context.Background(), "b", "k", []byte("body"), ""); !errors.As(err, &se) || se.Status != http.StatusTemporaryRedirect {
+			t.Errorf("put answered %v, want the 307", err)
+		}
+	}
+	if elsewhere != 0 {
+		t.Errorf("the redirect was followed %d times", elsewhere)
+	}
+	if supplied.CheckRedirect != nil {
+		t.Error("the supplied client was changed")
 	}
 }

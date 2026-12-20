@@ -11,8 +11,11 @@
 // by the caller before a byte is taken, and an error body is read to a few
 // kilobytes at most.
 //
-// The secret key signs and is never written anywhere: a Client and its
-// Config print the access key and "[redacted]" in its place.
+// The secret key signs and is never written anywhere: it is held as a
+// Secret, which prints "[redacted]" however it is printed, and a Client
+// and its Config print the access key and "[redacted]" in its place.
+// Plain http is taken only to a loopback host unless the configuration
+// allows it, and no redirect is followed.
 package bstoreclient
 
 import (
@@ -25,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -74,19 +78,50 @@ func (e *StatusError) Temporary() bool {
 		(e.Status == http.StatusConflict && e.Code == "OperationAborted")
 }
 
+// Secret is a secret key that does not print: String, GoString and
+// Format give "[redacted]" (so does a log/slog handler, which formats a
+// value it does not know with fmt), and the key is held behind a pointer, so
+// a struct printed by reflection (an unexported Config or Client field,
+// %+v, %#v) shows an address and never the key.
+type Secret struct{ p *string }
+
+// NewSecret holds s as a Secret.
+func NewSecret(s string) Secret { return Secret{p: &s} }
+
+func (s Secret) reveal() string {
+	if s.p == nil {
+		return ""
+	}
+	return *s.p
+}
+
+// String is "[redacted]".
+func (Secret) String() string { return "[redacted]" }
+
+// GoString is "[redacted]".
+func (Secret) GoString() string { return "[redacted]" }
+
+// Format prints "[redacted]" under every verb.
+func (Secret) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "[redacted]") }
+
 // Config is a gateway and the access key it maps to an identity.
 type Config struct {
-	// Endpoint is the gateway's base URL, http or https, with no path,
-	// query or fragment.
+	// Endpoint is the gateway's base URL, https, or http to a loopback
+	// host, with no path, query or fragment.
 	Endpoint string
+	// AllowInsecure accepts plain http to a host that is not loopback. The
+	// signature binds the body, but the body, and a GetObject's answer,
+	// travel in the clear.
+	AllowInsecure bool
 	// Region is the region the gateway signs for; DefaultRegion if empty.
 	Region string
 	// AccessKey and SecretKey are an access key the gateway's operator
 	// configured. The secret never leaves this process.
 	AccessKey string
-	SecretKey string
+	SecretKey Secret
 	// HTTP is the client requests go through; a client with a one-minute
-	// timeout if nil.
+	// timeout if nil. Redirects are never followed: a copy of it is used
+	// with CheckRedirect set to http.ErrUseLastResponse.
 	HTTP *http.Client
 	// Now is the clock requests are dated by; time.Now if nil.
 	Now func() time.Time
@@ -105,7 +140,7 @@ type Client struct {
 	endpoint *url.URL
 	region   string
 	access   string
-	secret   string
+	secret   Secret
 	http     *http.Client
 	now      func() time.Time
 }
@@ -121,10 +156,13 @@ func New(c Config) (*Client, error) {
 		return nil, fmt.Errorf("bstoreclient: endpoint %q is not an http(s) base URL with a host and no path, query or credentials", c.Endpoint)
 	}
 	u.Path, u.RawPath = "", ""
+	if u.Scheme == "http" && !c.AllowInsecure && !Loopback(u.Hostname()) {
+		return nil, fmt.Errorf("bstoreclient: endpoint %q is plain http to a host that is not loopback; use https, or allow it explicitly", c.Endpoint)
+	}
 	if c.AccessKey == "" || strings.ContainsAny(c.AccessKey, "/, \t\r\n") {
 		return nil, errors.New("bstoreclient: an access key is required, without slashes, commas or spaces")
 	}
-	if len(c.SecretKey) < 16 || len(c.SecretKey) > 256 {
+	if n := len(c.SecretKey.reveal()); n < 16 || n > 256 {
 		return nil, errors.New("bstoreclient: the secret key must be 16 to 256 characters, as a gateway's are")
 	}
 	cl := &Client{endpoint: u, region: c.Region, access: c.AccessKey, secret: c.SecretKey, http: c.HTTP, now: c.Now}
@@ -133,7 +171,13 @@ func New(c Config) (*Client, error) {
 	}
 	if cl.http == nil {
 		cl.http = &http.Client{Timeout: time.Minute}
+	} else {
+		cp := *cl.http
+		cl.http = &cp
 	}
+	// A gateway's redirect would take a signed request, and its body,
+	// somewhere the caller did not name.
+	cl.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if cl.now == nil {
 		cl.now = time.Now
 	}
@@ -148,22 +192,48 @@ func (c *Client) String() string {
 // GoString is String.
 func (c *Client) GoString() string { return c.String() }
 
+// Loopback is whether host (a name or an address, no port) is loopback:
+// "localhost", or an IP address in 127.0.0.0/8 or ::1.
+func Loopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // BucketName is a bucket identifier's S3 name: every "_" a "-".
 func BucketName(id string) string { return strings.ReplaceAll(id, "_", "-") }
 
 // object checks a bucket's S3 name and a key, and returns the request's
 // URL and its canonical path.
 func (c *Client) object(bucket, key string) (string, string, error) {
-	if bucket == "" || strings.ContainsAny(bucket, "/_") {
+	if !validBucket(bucket) {
 		return "", "", fmt.Errorf("bstoreclient: %q is not a bucket's S3 name (BucketName gives it)", bucket)
 	}
 	if key == "" || len(key) > 1024 {
 		return "", "", errors.New("bstoreclient: a key is 1 to 1024 bytes")
 	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", fmt.Errorf("bstoreclient: key %q has an empty, \".\" or \"..\" segment", key)
+		}
+	}
 	path := "/" + uriEncode(bucket) + "/" + uriEncode(key)
 	u := *c.endpoint
 	u.Path, u.RawPath = "/"+bucket+"/"+key, path
 	return u.String(), path, nil
+}
+
+// validBucket is an S3 bucket name as the gateway serves one: no "/" or
+// "_", beginning and ending with a lowercase letter or digit, so never "."
+// or "..".
+func validBucket(b string) bool {
+	if b == "" || strings.ContainsAny(b, "/_") {
+		return false
+	}
+	an := func(c byte) bool { return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || 'A' <= c && c <= 'Z' }
+	return an(b[0]) && an(b[len(b)-1])
 }
 
 // Put writes body under key in bucket (PutObject). The body's SHA-256 is
@@ -272,7 +342,7 @@ func (c *Client) sign(req *http.Request, path, payload string) {
 	req.Header.Set("X-Amz-Date", date)
 	req.Header.Set("X-Amz-Content-Sha256", payload)
 	headers := [][2]string{{"host", c.endpoint.Host}, {"x-amz-content-sha256", payload}, {"x-amz-date", date}}
-	req.Header.Set("Authorization", authorization(c.access, c.secret, c.region, req.Method, path, "", headers, payload, t))
+	req.Header.Set("Authorization", authorization(c.access, c.secret.reveal(), c.region, req.Method, path, "", headers, payload, t))
 }
 
 // authorization is the Authorization value of Signature Version 4 for a
