@@ -2,7 +2,6 @@ package walletgate
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
@@ -10,16 +9,20 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Receipt is one line of the receipt log. A call writes two: "decide"
-// before the wallet is asked, allowed or refused, and "done" after an
-// allowed call, with the answer's hash, before the answer leaves. Each line
-// names the SHA-384 of the line before it, so a line removed or changed
-// breaks the chain at that point.
+// Receipt is one line of the receipt log. A call from a listed caller
+// writes two: "decide" before the wallet is asked, allowed or refused, and
+// "done" after an allowed call, with the answer's hash, before the answer
+// leaves. Refusals made before a listed caller is known are counted and
+// written as one "refusals" line at a time (Log.Flush). Each line names the
+// SHA-384 of the line before it, so a line removed or changed breaks the
+// chain at that point.
 type Receipt struct {
 	Seq   uint64 `json:"seq"`
 	Time  string `json:"time"`
@@ -36,126 +39,229 @@ type Receipt struct {
 	KeyID        string `json:"key_id,omitempty"`
 	Counterparty string `json:"counterparty,omitempty"`
 	Args         string `json:"args_sha384,omitempty"`
-	Spend        uint64 `json:"spend,omitempty"`
-	Allow        bool   `json:"allow"`
-	Reason       string `json:"reason,omitempty"`
-	Evidence     string `json:"evidence,omitempty"`
-	Answer       string `json:"answer_sha384,omitempty"`
+	// Spend is a createAction's outputs and estimated fee.
+	Spend    uint64 `json:"spend,omitempty"`
+	Allow    bool   `json:"allow"`
+	Reason   string `json:"reason,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+	Answer   string `json:"answer_sha384,omitempty"`
 	// OK is, on a done line, whether the wallet answered without an error.
-	OK   *bool  `json:"ok,omitempty"`
-	Prev string `json:"prev"`
+	OK *bool `json:"ok,omitempty"`
+	// Refund is, on a done line, that the wallet answered with an error of
+	// its own, so the call's spend is given back. A call that timed out or
+	// whose answer was lost is not refunded.
+	Refund bool `json:"refund,omitempty"`
+	// Counts and Prefixes are, on a refusals line, the refusals by reason
+	// and by the caller key's first PrefixLen hex characters.
+	Counts   map[string]uint64 `json:"counts,omitempty"`
+	Prefixes map[string]uint64 `json:"caller_prefixes,omitempty"`
+	// Checkpoint is, on the first line of a rotated log, what the lines
+	// before it left open.
+	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
+	Prev       string      `json:"prev"`
+}
+
+// Checkpoint is the state a rotated log carries into the next file: the
+// day's spend and calls of each caller, and the spends still waiting for
+// their done line.
+type Checkpoint struct {
+	Day     string              `json:"day"`
+	Spent   map[string]uint64   `json:"spent,omitempty"`
+	Calls   map[string]uint64   `json:"calls,omitempty"`
+	Pending map[string]reserved `json:"pending,omitempty"`
 }
 
 // Events.
 const (
-	EventDecide = "decide"
-	EventDone   = "done"
+	EventDecide     = "decide"
+	EventDone       = "done"
+	EventRefusals   = "refusals"
+	EventRecovered  = "recovered"
+	EventCheckpoint = "checkpoint"
 )
 
 // Refusal reasons the gate itself gives.
 const (
 	ReasonUnauthenticated = "unauthenticated"
+	ReasonUnknownCaller   = "unknown caller"
+	ReasonUnknownCall     = "unknown call"
+	ReasonMethod          = "method"
+	ReasonTooLarge        = "too large"
 	ReasonArgs            = "arguments"
+	ReasonReserved        = "reserved"
 	ReasonCallCeiling     = "over the per-call ceiling"
 	ReasonDayCeiling      = "over the per-day ceiling"
+	ReasonCallsPerDay     = "over the calls per day"
+	ReasonRate            = "refusals over the caller's rate"
 	ReasonDecider         = "decider failed"
+)
+
+// PrefixLen is how much of a caller key a refusals line keeps, and
+// MaxPrefixes how many prefixes one line counts apart; the rest count as
+// "other".
+const (
+	PrefixLen   = 16
+	MaxPrefixes = 32
 )
 
 // genesis is the prev of the first line.
 var genesis = strings.Repeat("0", 2*sha512.Size384)
 
-// ErrChain is a receipt log whose chain does not hold: a line changed,
-// removed or cut short. The gate does not start on one; the log is kept for
-// whoever looks into it, and a new one is begun beside it.
+// ErrChain is a receipt log whose chain does not hold: a line changed or
+// removed. The gate does not start on one; the log is kept for whoever looks
+// into it, and a new one is begun beside it.
 var ErrChain = errors.New("walletgate: the receipt log's chain is broken")
 
 // MaxLine bounds one receipt line.
 const MaxLine = 1 << 20
 
 // Log is the receipt log: one JSON line a record, appended and synced
-// before the gate goes on. It also keeps the day's spend of each caller,
-// rebuilt from the log when it is opened, which the per-day ceiling is
-// checked against.
+// before the gate goes on. It keeps each caller's spend and calls for the
+// UTC day, rebuilt from the log when it is opened, which the per-day
+// bounds are checked against.
 type Log struct {
+	path string
+	now  func() time.Time
+
 	mu   sync.Mutex
 	f    *os.File
 	seq  uint64
 	prev string
-	now  func() time.Time
+	size int64
 	// broken is the first write that failed: the file may hold part of a
 	// line, so nothing more is appended to it.
 	broken error
 
 	day     string
 	spent   map[string]uint64
+	calls   map[string]uint64
 	pending map[uint64]reserved
+
+	// The refusal counters have their own lock, so counting never waits
+	// on a sync.
+	refMu    sync.Mutex
+	counts   map[string]uint64
+	prefixes map[string]uint64
 }
 
 type reserved struct {
-	day    string
-	caller string
-	spend  uint64
+	Day    string `json:"day"`
+	Caller string `json:"caller"`
+	Spend  uint64 `json:"spend"`
 }
 
-// OpenLog opens or creates the receipt log at path (mode 0600), checks its
-// chain and rebuilds the day's spend from it. now is the clock; nil is
-// time.Now.
-func OpenLog(path string, now func() time.Time) (*Log, error) {
+func newLog(path string, now func() time.Time) *Log {
 	if now == nil {
 		now = time.Now
 	}
+	return &Log{path: path, now: now, prev: genesis, spent: map[string]uint64{}, calls: map[string]uint64{},
+		pending: map[uint64]reserved{}, counts: map[string]uint64{}, prefixes: map[string]uint64{}}
+}
+
+// OpenLog opens or creates the receipt log at path (mode 0600), checks its
+// chain and rebuilds the day's spend and calls from it. A last line cut
+// short (a crash while it was written) is removed, and a "recovered" line
+// says so. now is the clock; nil is time.Now.
+func OpenLog(path string, now func() time.Time) (*Log, error) {
+	l := newLog(path, now)
+	_, statErr := os.Stat(path)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	l := &Log{f: f, prev: genesis, now: now, spent: map[string]uint64{}, pending: map[uint64]reserved{}}
-	if err := l.replay(f); err != nil {
+	if errors.Is(statErr, os.ErrNotExist) {
+		if err := syncDir(path); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	l.f = f
+	good, cut, err := l.replay(f, l.now().UTC())
+	if err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+	l.size = good
+	if cut > 0 {
+		if err := f.Truncate(good); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if _, err := l.appendLocked(Receipt{Event: EventRecovered, Allow: false, Reason: "a last line of " + strconv.FormatInt(cut, 10) + " bytes, cut short, was removed"}); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return l, nil
 }
 
-// Close closes the log.
+func syncDir(path string) error {
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}
+
+// Close writes the refusals counted since the last flush and closes the
+// log.
 func (l *Log) Close() error {
+	ferr := l.Flush()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.f.Close()
+	return errors.Join(ferr, l.f.Close())
 }
 
 // VerifyLog checks a receipt log's chain and answers how many lines it has.
+// A last line cut short is ErrChain here: OpenLog is what removes one.
 func VerifyLog(r io.Reader) (uint64, error) {
-	l := &Log{prev: genesis, now: time.Now, spent: map[string]uint64{}, pending: map[uint64]reserved{}}
-	if err := l.replay(r); err != nil {
-		return l.seq, err
+	l := newLog("", nil)
+	_, cut, err := l.replay(r, l.now().UTC())
+	if err == nil && cut > 0 {
+		err = fmt.Errorf("%w: the last line is cut short", ErrChain)
 	}
-	return l.seq, nil
+	return l.seq, err
 }
 
-func (l *Log) replay(r io.Reader) error {
+// replay reads the log and answers the offset after its last whole line and
+// the length of a cut last line.
+func (l *Log) replay(r io.Reader, now time.Time) (good, cut int64, err error) {
 	br := bufio.NewReaderSize(r, 64<<10)
-	l.day = l.today()
+	l.day = now.Format(time.DateOnly)
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) == 0 && errors.Is(err, io.EOF) {
-			return nil
+		line, rerr := br.ReadBytes('\n')
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return good, 0, rerr
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
+		if len(line) == 0 {
+			return good, 0, nil
 		}
-		if !bytes.HasSuffix(line, []byte{'\n'}) || len(line) > MaxLine {
-			return fmt.Errorf("%w: line %d is cut short", ErrChain, l.seq+1)
+		if line[len(line)-1] != '\n' {
+			return good, int64(len(line)), nil
 		}
-		line = line[:len(line)-1]
+		if len(line) > MaxLine {
+			return good, 0, fmt.Errorf("%w: line %d is too long", ErrChain, l.seq+1)
+		}
+		body := line[:len(line)-1]
 		var rc Receipt
-		if err := json.Unmarshal(line, &rc); err != nil {
-			return fmt.Errorf("%w: line %d: %v", ErrChain, l.seq+1, err)
+		if err := json.Unmarshal(body, &rc); err != nil {
+			return good, 0, fmt.Errorf("%w: line %d: %v", ErrChain, l.seq+1, err)
+		}
+		// A rotated log begins with a checkpoint that carries the chain on
+		// from the file before it.
+		if good == 0 && rc.Event == EventCheckpoint && rc.Seq > 0 {
+			l.seq, l.prev = rc.Seq-1, rc.Prev
 		}
 		if rc.Seq != l.seq+1 || rc.Prev != l.prev {
-			return fmt.Errorf("%w at line %d", ErrChain, l.seq+1)
+			return good, 0, fmt.Errorf("%w at line %d", ErrChain, l.seq+1)
 		}
 		l.account(&rc)
-		l.seq, l.prev = rc.Seq, lineHash(line)
+		l.seq, l.prev = rc.Seq, lineHash(body)
+		good += int64(len(line))
+		if errors.Is(rerr, io.EOF) {
+			return good, 0, nil
+		}
 	}
 }
 
@@ -164,71 +270,120 @@ func lineHash(line []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (l *Log) today() string { return l.now().UTC().Format(time.DateOnly) }
+func dayOf(rfc3339 string) string {
+	if t, err := time.Parse(time.RFC3339Nano, rfc3339); err == nil {
+		return t.UTC().Format(time.DateOnly)
+	}
+	return ""
+}
 
-// account keeps the day's spend: an allowed decide reserves its spend, a
-// done that failed gives it back.
+// account keeps the day's spend and calls: an allowed decide counts a call
+// and reserves its spend, a done the wallet refused with an error of its
+// own gives the spend back.
 func (l *Log) account(rc *Receipt) {
-	switch {
-	case rc.Event == EventDecide && rc.Allow && rc.Spend > 0:
-		day := rc.Time
-		if t, err := time.Parse(time.RFC3339Nano, rc.Time); err == nil {
-			day = t.UTC().Format(time.DateOnly)
+	switch rc.Event {
+	case EventDecide:
+		if !rc.Allow {
+			return
 		}
-		l.pending[rc.Seq] = reserved{day: day, caller: rc.Caller, spend: rc.Spend}
+		day := dayOf(rc.Time)
 		if day == l.day {
-			l.spent[rc.Caller] += rc.Spend
+			l.calls[rc.Caller]++
 		}
-	case rc.Event == EventDone:
+		if rc.Spend > 0 {
+			l.pending[rc.Seq] = reserved{Day: day, Caller: rc.Caller, Spend: rc.Spend}
+			if day == l.day {
+				l.spent[rc.Caller] += rc.Spend
+			}
+		}
+	case EventDone:
 		res, ok := l.pending[rc.Ref]
 		delete(l.pending, rc.Ref)
-		if ok && rc.OK != nil && !*rc.OK && res.day == l.day && l.spent[res.caller] >= res.spend {
-			l.spent[res.caller] -= res.spend
+		if ok && rc.Refund && res.Day == l.day && l.spent[res.Caller] >= res.Spend {
+			l.spent[res.Caller] -= res.Spend
+		}
+	case EventCheckpoint:
+		if c := rc.Checkpoint; c != nil {
+			if c.Day == l.day {
+				for k, v := range c.Spent {
+					l.spent[k] += v
+				}
+				for k, v := range c.Calls {
+					l.calls[k] += v
+				}
+			}
+			for k, v := range c.Pending {
+				if n, err := strconv.ParseUint(k, 10, 64); err == nil {
+					l.pending[n] = v
+				}
+			}
 		}
 	}
 }
 
-// rollDay starts a new day's spend when the date has changed.
-func (l *Log) rollDay() {
-	if d := l.today(); d != l.day {
+// rollDay starts a new day's spend and calls when the date has changed.
+func (l *Log) rollDay(t time.Time) {
+	if d := t.Format(time.DateOnly); d != l.day {
 		l.day = d
 		l.spent = map[string]uint64{}
+		l.calls = map[string]uint64{}
 	}
 }
 
-// Decide appends a decide line. An allowed receipt that spends is first
-// held to perDay against the caller's spend today, under the same lock, and
-// written as a refusal when it would go over. It answers the line as
-// written, with its seq; an error means nothing was written and the call
-// must not go on.
-func (l *Log) Decide(rc Receipt, perDay uint64) (Receipt, error) {
+// Decide appends a decide line. An allowed receipt is first held to the
+// caller's calls per day and, when it spends, to its spend per day, under
+// the same lock, and written as a refusal when it would go over. It answers
+// the line as written, with its seq; an error means nothing was written and
+// the call must not go on.
+func (l *Log) Decide(rc Receipt, lim Limits) (Receipt, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rollDay()
-	if rc.Allow && rc.Spend > 0 && (rc.Spend > perDay || l.spent[rc.Caller] > perDay-rc.Spend) {
-		rc.Allow, rc.Reason = false, ReasonDayCeiling
-	}
+	rc = l.limitLocked(rc, lim)
 	rc.Event = EventDecide
 	return l.appendLocked(rc)
 }
 
-// Done appends the done line of an allowed call.
-func (l *Log) Done(ref uint64, answer []byte, ok bool) error {
+// Within answers rc as Decide would hold it to the day's limits now,
+// without writing: a gate learns before writing whether a call is a
+// refusal. Decide holds it again under its lock.
+func (l *Log) Within(rc Receipt, lim Limits) Receipt {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rollDay()
+	return l.limitLocked(rc, lim)
+}
+
+func (l *Log) limitLocked(rc Receipt, lim Limits) Receipt {
+	l.rollDay(l.now().UTC())
+	if rc.Allow && lim.CallsPerDay > 0 && l.calls[rc.Caller] >= lim.CallsPerDay {
+		rc.Allow, rc.Reason = false, ReasonCallsPerDay
+	}
+	if rc.Allow && rc.Spend > 0 && (rc.Spend > lim.SpendPerDay || l.spent[rc.Caller] > lim.SpendPerDay-rc.Spend) {
+		rc.Allow, rc.Reason = false, ReasonDayCeiling
+	}
+	return rc
+}
+
+// Done appends the done line of an allowed call. refund gives its spend
+// back: only for an error the wallet itself answered.
+func (l *Log) Done(ref uint64, answer []byte, ok, refund bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	h := sha512.Sum384(answer)
-	_, err := l.appendLocked(Receipt{Event: EventDone, Ref: ref, Allow: true, Answer: hex.EncodeToString(h[:]), OK: &ok})
+	_, err := l.appendLocked(Receipt{Event: EventDone, Ref: ref, Allow: true, Answer: hex.EncodeToString(h[:]), OK: &ok, Refund: refund})
 	return err
 }
 
+// appendLocked writes one line with one clock reading for its time and for
+// the day it counts in.
 func (l *Log) appendLocked(rc Receipt) (Receipt, error) {
 	if l.broken != nil {
 		return rc, l.broken
 	}
+	t := l.now().UTC()
+	l.rollDay(t)
 	rc.Seq = l.seq + 1
 	rc.Prev = l.prev
-	rc.Time = l.now().UTC().Format(time.RFC3339Nano)
+	rc.Time = t.Format(time.RFC3339Nano)
 	line, err := json.Marshal(rc)
 	if err != nil {
 		return rc, err
@@ -244,15 +399,104 @@ func (l *Log) appendLocked(rc Receipt) (Receipt, error) {
 		l.broken = fmt.Errorf("walletgate: receipt log: %w", err)
 		return rc, l.broken
 	}
+	l.size += int64(len(line)) + 1
 	l.account(&rc)
 	l.seq, l.prev = rc.Seq, lineHash(line)
 	return rc, nil
+}
+
+// Count counts one refusal made before a listed caller is known, in memory;
+// Flush writes the counts. caller is the key in hex, or empty.
+func (l *Log) Count(reason, caller string) {
+	l.refMu.Lock()
+	defer l.refMu.Unlock()
+	l.counts[reason]++
+	if caller == "" {
+		return
+	}
+	p := caller
+	if len(p) > PrefixLen {
+		p = p[:PrefixLen]
+	}
+	if _, seen := l.prefixes[p]; !seen && len(l.prefixes) >= MaxPrefixes {
+		p = "other"
+	}
+	l.prefixes[p]++
+}
+
+// Flush writes the refusals counted since the last flush as one refusals
+// line, when there are any. A gate calls it every 30 to 60 seconds.
+func (l *Log) Flush() error {
+	l.refMu.Lock()
+	counts, prefixes := l.counts, l.prefixes
+	if len(counts) == 0 {
+		l.refMu.Unlock()
+		return nil
+	}
+	l.counts, l.prefixes = map[string]uint64{}, map[string]uint64{}
+	l.refMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err := l.appendLocked(Receipt{Event: EventRefusals, Counts: counts, Prefixes: prefixes})
+	return err
+}
+
+// Size is the log file's size in bytes, for an alarm and for rotation.
+func (l *Log) Size() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.size
+}
+
+// Rotate closes the log as path.<last seq> and begins a new one at path
+// whose first line is a checkpoint: it names the last line of the old file
+// as its prev, so the chain runs on across files, and carries the day's
+// spend and calls and the spends still open.
+func (l *Log) Rotate() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.broken != nil {
+		return l.broken
+	}
+	old := fmt.Sprintf("%s.%020d", l.path, l.seq)
+	if err := l.f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(l.path, old); err != nil {
+		l.broken = err
+		return err
+	}
+	f, err := os.OpenFile(l.path, os.O_RDWR|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
+	if err != nil {
+		l.broken = err
+		return err
+	}
+	if err := syncDir(l.path); err != nil {
+		_ = f.Close()
+		l.broken = err
+		return err
+	}
+	l.f, l.size = f, 0
+	t := l.now().UTC()
+	l.rollDay(t)
+	cp := &Checkpoint{Day: l.day, Spent: l.spent, Calls: l.calls, Pending: map[string]reserved{}}
+	for k, v := range l.pending {
+		cp.Pending[strconv.FormatUint(k, 10)] = v
+	}
+	// The checkpoint's state is already counted: account it into empty maps.
+	spent, calls, pending := l.spent, l.calls, l.pending
+	l.spent, l.calls, l.pending = map[string]uint64{}, map[string]uint64{}, map[uint64]reserved{}
+	if _, err := l.appendLocked(Receipt{Event: EventCheckpoint, Checkpoint: cp}); err != nil {
+		l.spent, l.calls, l.pending = spent, calls, pending
+		return err
+	}
+	return nil
 }
 
 // Spent answers what a caller (compressed key, hex) has spent today.
 func (l *Log) Spent(caller string) uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rollDay()
+	l.rollDay(l.now().UTC())
 	return l.spent[caller]
 }

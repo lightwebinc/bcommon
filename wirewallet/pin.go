@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -92,17 +91,19 @@ func NewGateCertificate() (certPEM, keyPEM []byte, err error) {
 }
 
 // LoadGateCertificate reads a gate's certificate and key, refuses a key
-// that is not ECDSA P-384 or a key file others can read, and answers the
-// pin clients hold for it.
+// that is not ECDSA P-384, and a key file that is a link, is not this
+// user's or that others can read (ReadOwnedFile), and answers the pin
+// clients hold for it.
 func LoadGateCertificate(certFile, keyFile string) (tls.Certificate, string, error) {
-	fi, err := os.Stat(keyFile)
+	keyPEM, err := ReadOwnedFile(keyFile, 64<<10, 0o077)
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return tls.Certificate{}, "", fmt.Errorf("wirewallet: %s is readable by others (mode %v); want 0600", keyFile, fi.Mode().Perm())
+	certPEM, err := ReadOwnedFile(certFile, 64<<10, 0o022)
+	if err != nil {
+		return tls.Certificate{}, "", err
 	}
-	c, err := tls.LoadX509KeyPair(certFile, keyFile)
+	c, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return tls.Certificate{}, "", err
 	}
@@ -177,7 +178,11 @@ func ClientTLS(pins []string) (*tls.Config, error) {
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.CurveP384},
 		// The pin is the whole verification: there is no chain to build,
-		// and the name and dates are not what is trusted.
+		// and the name and dates are not what is trusted. crypto/tls
+		// documents this pattern: "If InsecureSkipVerify is set,
+		// VerifyConnection is still called and can do custom verification"
+		// (Config.VerifyConnection; the example Config (VerifyConnection)
+		// verifies the leaf itself the same way).
 		InsecureSkipVerify: true, //nolint:gosec // verified by VerifyConnection against the pins
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {

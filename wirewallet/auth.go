@@ -42,8 +42,8 @@ const AuthScheme = "auth+"
 // so BRC-104 signs it with the request.
 const HeaderOriginator = "x-bsv-wallet-originator"
 
-// MaxOriginator bounds the originator, the wire frame's own bound.
-const MaxOriginator = 255
+// MaxOriginator bounds the originator a client sends and a gate records.
+const MaxOriginator = 250
 
 // maxRefusal bounds what a refusal's text carries into an error.
 const maxRefusal = 512
@@ -133,17 +133,10 @@ func parseCompressedKey(s string) (*ec.PublicKey, error) {
 	return ec.ParsePubKey(b)
 }
 
-// LoadCallerKey reads a caller key: 64 hex characters, in a file only its
-// owner can read.
+// LoadCallerKey reads a caller key: 64 hex characters, in a regular file
+// (not a link) of this user that only its owner can read.
 func LoadCallerKey(path string) (*ec.PrivateKey, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("wirewallet: %s is readable by others (mode %v); want 0600", path, fi.Mode().Perm())
-	}
-	raw, err := os.ReadFile(path)
+	raw, err := ReadOwnedFile(path, 4096, 0o077)
 	if err != nil {
 		return nil, err
 	}
@@ -245,8 +238,12 @@ func newAuthWire(originator string, c AuthConfig) (*authWire, error) {
 		return nil, err
 	}
 	hc := &http.Client{
-		Timeout:   timeout,
-		Transport: &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: true, TLSHandshakeTimeout: timeout},
+		Timeout: timeout,
+		Transport: func() *http.Transport {
+			t := NewTransport()
+			t.TLSClientConfig, t.ForceAttemptHTTP2, t.TLSHandshakeTimeout = tc, true, timeout
+			return t
+		}(),
 		// A gate answers at its own address; a redirect is another host
 		// asking for the call.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -313,6 +310,9 @@ func (w *authWire) TransmitToWallet(ctx context.Context, message []byte) ([]byte
 	originator := f.Originator
 	if originator == "" {
 		originator = w.originator
+	}
+	if len(originator) > MaxOriginator {
+		return nil, errors.New("wirewallet: originator too long")
 	}
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()

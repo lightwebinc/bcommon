@@ -192,3 +192,80 @@ func TestDialAuthRefusesBadConfig(t *testing.T) {
 		}
 	}
 }
+
+// The pin is the whole of what is checked: a gate certificate with any
+// name, long expired, is accepted when its P-384 key is pinned.
+func TestPinIgnoresNameAndDates(t *testing.T) {
+	k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(9), DNSNames: []string{"not-this-host.example"},
+		NotBefore: time.Now().Add(-48 * time.Hour), NotAfter: time.Now().Add(-24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(der)
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k, Leaf: leaf}
+	cfg, err := ServerTLS(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := tlsServer(t, cfg)
+	if err := get(t, srv.URL, []string{Pin(leaf)}); err != nil {
+		t.Fatalf("an odd-named, expired certificate with the pinned key: %v", err)
+	}
+	_, other := gateCert(t)
+	if err := get(t, srv.URL, []string{other}); err == nil {
+		t.Fatal("the same certificate under a different pin was accepted")
+	}
+}
+
+func TestReadOwnedFile(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "key")
+	if err := os.WriteFile(f, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := ReadOwnedFile(f, 64, 0o077); err != nil || string(b) != "secret" {
+		t.Fatalf("a private file: %q %v", b, err)
+	}
+	if _, err := ReadOwnedFile(f, 3, 0o077); err == nil {
+		t.Fatal("a file over the limit was read")
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(f, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadOwnedFile(link, 64, 0o077); err == nil {
+		t.Fatal("a symbolic link was followed")
+	}
+	if _, err := ReadOwnedFile(dir, 64, 0o077); err == nil {
+		t.Fatal("a directory was read")
+	}
+	if err := os.Chmod(f, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadOwnedFile(f, 64, 0o077); err == nil {
+		t.Fatal("a key others can read was read")
+	}
+	if _, err := ReadOwnedFile(f, 64, 0o022); err != nil {
+		t.Fatalf("a file others can read but not change: %v", err)
+	}
+}
+
+func TestOriginatorIsBounded(t *testing.T) {
+	_, pin := gateCert(t)
+	ck := filepath.Join(t.TempDir(), "caller.key")
+	if _, err := NewCallerKey(ck); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := ec.NewPrivateKey()
+	u := "auth+https://127.0.0.1:1/?identity=" + hex.EncodeToString(k.PubKey().Compressed()) + "&key=" + ck + "#" + pin
+	if _, err := DialAuthURL(strings.Repeat("o", MaxOriginator+1), u, time.Second); err == nil {
+		t.Fatal("an originator over the bound was accepted")
+	}
+}

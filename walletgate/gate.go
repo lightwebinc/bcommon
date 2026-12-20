@@ -2,9 +2,14 @@
 // wallet from another machine. It is the part of a wallet's gate that is
 // about the call: what it asks (permissions named from its BRC-43 terms),
 // whether the caller holds that (a Decider: borg's enforce, or a Policy
-// file), what it may spend (per-call and per-day ceilings for
-// createAction), and a receipt of every decision, written and synced before
-// the wallet is asked and again before its answer leaves.
+// file), what it may spend and how often it may call (Limits), and a
+// receipt of every decision about a listed caller, written and synced
+// before the wallet is asked and again before its answer leaves.
+// Refusals made before a listed caller is known (no authentication, a key
+// the policy does not list, an unknown call, arguments that do not parse
+// or are too large) are counted and written as one summary line at a time,
+// so that whoever can reach the port cannot make the gate sync a line per
+// request.
 //
 // Who the caller is, the gate takes from the layer in front of it: BRC-103
 // mutual authentication over BRC-104 (go-sdk's auth, served by
@@ -18,10 +23,14 @@ import (
 	"context"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -37,25 +46,52 @@ const (
 	MaxActionParams = 32 << 20
 )
 
+// DefaultCallTimeout bounds one call to the wallet when Gate.CallTimeout is
+// zero.
+const DefaultCallTimeout = 2 * time.Minute
+
+// Each listed caller's refusals are written one by one up to a burst, then
+// at a steady rate; beyond it they are counted like the refusals of
+// callers the gate does not know.
+const (
+	refusalBurst = 20
+	refusalEvery = time.Second
+)
+
 // Gate is an http.Handler that serves a wallet over the wire, one call at
-// a time through Decider, Ceilings and Log.
+// a time through Callers, Decider and Log.
 type Gate struct {
 	// Wallet is the wallet the gate stands in front of.
 	Wallet wallet.Interface
+	// Self is the wallet's identity key, so that a counterparty that is the
+	// wallet is named self. Nil names it by its key.
+	Self *ec.PublicKey
 	// Identity answers the authenticated caller of a request: for
 	// go-bsv-middleware, middleware.ShouldGetAuthenticatedIdentity on the
 	// request's context. An error is an unauthenticated request.
 	Identity func(*http.Request) (*ec.PublicKey, error)
+	// Callers says who the gate serves and bounds each. Required: with
+	// none, every caller is unknown.
+	Callers Callers
 	// Decider decides each permission. Required.
 	Decider Decider
-	// Ceilings bounds spending. Nil allows no call that spends.
-	Ceilings Ceilings
 	// Log is the receipt log. Required.
 	Log *Log
-	// Notify, when set, is told of each refusal and each failure to record,
-	// for the operator's log: the receipt as far as it was made, and the
-	// error when there is one.
+	// CallTimeout bounds one call to the wallet; zero is
+	// DefaultCallTimeout. The call does not end when the caller goes away.
+	CallTimeout time.Duration
+	// Notify, when set, is told of each refusal written to the log and each
+	// failure to record, for the operator's log: the receipt as far as it
+	// was made, and the error when there is one.
 	Notify func(rc Receipt, err error)
+
+	bucketMu sync.Mutex
+	buckets  map[string]*bucket
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
 }
 
 var _ http.Handler = (*Gate)(nil)
@@ -66,17 +102,72 @@ func (g *Gate) notify(rc Receipt, err error) {
 	}
 }
 
+// count refuses a request made before a listed caller is known: counted,
+// not written one by one.
+func (g *Gate) count(rw http.ResponseWriter, status int, reason, caller string) {
+	g.Log.Count(reason, caller)
+	http.Error(rw, "wallet gate: refused: "+reason, status)
+}
+
+// take reports whether a listed caller's refusal is written on its own line.
+func (g *Gate) take(caller string) bool {
+	g.bucketMu.Lock()
+	defer g.bucketMu.Unlock()
+	if g.buckets == nil {
+		g.buckets = map[string]*bucket{}
+	}
+	now := time.Now()
+	b := g.buckets[caller]
+	if b == nil {
+		b = &bucket{tokens: refusalBurst, last: now}
+		g.buckets[caller] = b
+	}
+	b.tokens += now.Sub(b.last).Seconds() / refusalEvery.Seconds()
+	if b.tokens > refusalBurst {
+		b.tokens = refusalBurst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// maxErrorMessage bounds the wallet's error message passed to a caller.
+const maxErrorMessage = 1024
+
+// walletAnswered reports that err is the wallet's own answer to a call,
+// not a timeout, a cancellation or a transport failure.
+func walletAnswered(ctx context.Context, err error) bool {
+	var ne net.Error
+	return ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
+		!errors.As(err, &ne) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF)
+}
+
+// LimitFor answers the parameters bound for a call by a caller: what the
+// gate reads at most, and what an HTTP layer in front of it may cap the
+// body at.
+func LimitFor(call string, lim Limits) int64 {
+	if call != "createAction" && call != "internalizeAction" {
+		return MaxParams
+	}
+	if lim.MaxActionBytes > 0 && lim.MaxActionBytes < MaxActionParams {
+		return lim.MaxActionBytes
+	}
+	return MaxActionParams
+}
+
 // ServeHTTP decides, records, and then asks the wallet.
 func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(rw, "wallet gate: POST a call", http.StatusMethodNotAllowed)
+		g.count(rw, http.StatusMethodNotAllowed, ReasonMethod, "")
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	call, known := wirewallet.CallNamed(name)
-	rc := Receipt{Call: name, Originator: r.Header.Get(wirewallet.HeaderOriginator)}
-	if len(rc.Originator) > wirewallet.MaxOriginator {
-		rc.Originator = rc.Originator[:wirewallet.MaxOriginator]
+	if !known {
+		name = "?"
 	}
 
 	var caller *ec.PublicKey
@@ -86,54 +177,70 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if caller == nil {
-		g.refuse(rw, rc, http.StatusUnauthorized, ReasonUnauthenticated)
+		g.count(rw, http.StatusUnauthorized, ReasonUnauthenticated, "")
 		return
 	}
-	rc.Caller = hex.EncodeToString(caller.Compressed())
+	id := hex.EncodeToString(caller.Compressed())
+	if g.Callers == nil || !g.Callers.Known(caller) {
+		g.count(rw, http.StatusForbidden, ReasonUnknownCaller, id)
+		return
+	}
 	if !known {
-		g.refuse(rw, rc, http.StatusNotFound, "unknown call")
+		g.count(rw, http.StatusNotFound, ReasonUnknownCall, id)
+		return
+	}
+	lim := g.Callers.Limits(caller)
+	limit := LimitFor(name, lim)
+	params, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil || int64(len(params)) > limit {
+		g.count(rw, http.StatusRequestEntityTooLarge, ReasonTooLarge, id)
 		return
 	}
 
-	limit := int64(MaxParams)
-	if name == "createAction" || name == "internalizeAction" {
-		limit = MaxActionParams
-	}
-	params, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil || int64(len(params)) > limit {
-		g.refuse(rw, rc, http.StatusRequestEntityTooLarge, ReasonArgs)
-		return
+	rc := Receipt{Call: name, Caller: id, Originator: r.Header.Get(wirewallet.HeaderOriginator)}
+	if len(rc.Originator) > wirewallet.MaxOriginator {
+		rc.Originator = rc.Originator[:wirewallet.MaxOriginator]
 	}
 	h := sha512.Sum384(params)
 	rc.Args = hex.EncodeToString(h[:])
 
-	ask, err := Ask(name, params)
-	if err != nil {
-		g.refuse(rw, rc, http.StatusBadRequest, ReasonArgs)
+	ask, err := Ask(name, params, g.Self)
+	var allow bool
+	var reason, evidence string
+	switch {
+	case errors.Is(err, ErrReserved):
+		reason = ReasonReserved + ": " + err.Error()
+	case err != nil:
+		g.count(rw, http.StatusBadRequest, ReasonArgs, id)
 		return
-	}
-	rc.Perms, rc.Protocol, rc.KeyID, rc.Counterparty, rc.Spend = ask.Permissions, ask.Protocol, ask.KeyID, ask.Counterparty, ask.Spend
-	if ask.Level >= 0 {
-		lvl := ask.Level
-		rc.Level = &lvl
-	}
-
-	allow, reason, evidence, derr := g.decide(r.Context(), caller, ask)
-	if derr != nil {
-		g.notify(rc, derr)
-	}
-	var perDay uint64
-	if allow && ask.Spend > 0 {
-		var perCall uint64
-		if g.Ceilings != nil {
-			perCall, perDay = g.Ceilings.Ceiling(caller)
+	default:
+		rc.Perms, rc.Protocol, rc.KeyID, rc.Counterparty = ask.Permissions, ask.Protocol, ask.KeyID, ask.Counterparty
+		if ask.Level >= 0 {
+			lvl := ask.Level
+			rc.Level = &lvl
 		}
-		if ask.Spend > perCall {
-			allow, reason = false, ReasonCallCeiling
+		var derr error
+		allow, reason, evidence, derr = g.decide(r.Context(), caller, ask)
+		if derr != nil {
+			g.notify(rc, derr)
+		}
+		if name == "createAction" {
+			// Every action is held to the ceilings, whatever it says it pays:
+			// the miner's fee is spent too.
+			rc.Spend = spend(ask, lim)
+			if allow && (rc.Spend == 0 || rc.Spend > lim.SpendPerCall) {
+				allow, reason = false, ReasonCallCeiling
+			}
 		}
 	}
 	rc.Allow, rc.Reason, rc.Evidence = allow, reason, evidence
-	written, err := g.Log.Decide(rc, perDay)
+	// Over the day's limits is a refusal too, held to the same rate.
+	rc = g.Log.Within(rc, lim)
+	if !rc.Allow && !g.take(id) {
+		g.count(rw, http.StatusForbidden, ReasonRate, id)
+		return
+	}
+	written, err := g.Log.Decide(rc, lim)
 	if err != nil {
 		g.notify(rc, err)
 		http.Error(rw, "wallet gate: the call could not be recorded", http.StatusServiceUnavailable)
@@ -145,16 +252,40 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The call runs to its own end once it is recorded: a caller that goes
+	// away does not cancel a spend halfway.
+	timeout := g.CallTimeout
+	if timeout <= 0 {
+		timeout = DefaultCallTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
+	defer cancel()
 	frame := serializer.WriteRequestFrame(serializer.RequestFrame{Call: byte(call), Originator: rc.Originator, Params: params})
-	out, err := substrates.NewWalletWireProcessor(g.Wallet).TransmitToWallet(r.Context(), frame)
-	ok := err == nil
-	if ok {
+	out, err := substrates.NewWalletWireProcessor(g.Wallet).TransmitToWallet(ctx, frame)
+	// Only an error the wallet itself answered, in time, gives the spend
+	// back: a call that timed out, was cut off or failed in transport may
+	// still have spent. The wallet's answer goes to the caller as an error
+	// frame, as the plain wire gives it.
+	ok, refund := false, false
+	switch {
+	case err == nil && ctx.Err() == nil:
 		_, ferr := serializer.ReadResultFrame(out)
 		ok = ferr == nil
-	} else {
+		refund = !ok
+	case err != nil && walletAnswered(ctx, err):
+		msg := err.Error()
+		if len(msg) > maxErrorMessage {
+			msg = msg[:maxErrorMessage]
+		}
+		out = serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: msg})
+		err, refund = nil, true
+	default:
 		out = nil
+		if err == nil {
+			err = ctx.Err()
+		}
 	}
-	if derr := g.Log.Done(written.Seq, out, ok); derr != nil {
+	if derr := g.Log.Done(written.Seq, out, ok, refund); derr != nil {
 		g.notify(written, derr)
 		http.Error(rw, "wallet gate: the answer could not be recorded", http.StatusServiceUnavailable)
 		return
@@ -165,6 +296,23 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	rw.Header().Set("Content-Type", "application/octet-stream")
 	_, _ = rw.Write(out)
+}
+
+// spend is a createAction's outputs and its estimated fee, or zero when the
+// sum overflows (refused).
+func spend(ask *Request, lim Limits) uint64 {
+	rate := lim.FeePerKB
+	if rate == 0 {
+		rate = DefaultFeePerKB
+	}
+	if ask.Bytes > 0 && rate > ^uint64(0)/ask.Bytes {
+		return 0
+	}
+	fee := (ask.Bytes*rate + 999) / 1000
+	if fee > ^uint64(0)-ask.Spend {
+		return 0
+	}
+	return ask.Spend + fee
 }
 
 // decide asks the Decider for every permission; the first refusal, or any
@@ -191,17 +339,4 @@ func (g *Gate) decide(ctx context.Context, caller *ec.PublicKey, ask *Request) (
 		}
 	}
 	return true, "", strings.Join(evidence, ","), nil
-}
-
-// refuse records a refusal the gate makes before a decision is possible,
-// and answers it. A refusal that cannot be recorded is still a refusal.
-func (g *Gate) refuse(rw http.ResponseWriter, rc Receipt, status int, reason string) {
-	rc.Allow, rc.Reason = false, reason
-	written, err := g.Log.Decide(rc, 0)
-	if err != nil {
-		g.notify(rc, err)
-	} else {
-		g.notify(written, nil)
-	}
-	http.Error(rw, "wallet gate: refused: "+reason, status)
 }

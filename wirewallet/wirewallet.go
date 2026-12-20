@@ -60,7 +60,7 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 	if err := CheckURL(base); err != nil {
 		return nil, err
 	}
-	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{Timeout: timeout})
+	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{Timeout: timeout, Transport: NewTransport()})
 	return &substrates.WalletWireTransceiver{Wire: wire}, nil
 }
 

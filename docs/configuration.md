@@ -544,23 +544,54 @@ once more.
 `LoadGateCertificate(certFile, keyFile)` are the TLS layer for a gate and
 its tests.
 
+The caller key and the gate's TLS key must be regular files owned by the
+process's user with no group or other permission bits; the gate's
+certificate may be readable but not writable by others. A symbolic link is
+refused (`ReadOwnedFile`). An originator is at most `MaxOriginator` (250)
+bytes.
+
+Every client this package and `jsonwallet` build keeps up to
+`MaxIdleConnsPerHost` (64) idle connections to a wallet (`NewTransport`), so
+calls in parallel reuse their connections rather than open new ones.
+
 ## Wallet gate: `walletgate`
 
 `Gate` is the `http.Handler` behind a gate's authentication layer. For each
-call it names what the call asks (`Ask`), asks `Decider` for every
-permission, holds a `createAction` to `Ceilings`, writes a receipt
-(`Log.Decide`), and only then asks the wallet; the answer leaves after a
-second receipt (`Log.Done`) with its SHA-384. A refusal is 403, an
-unauthenticated request 401, both with a receipt.
+call from a caller the policy lists, it names what the call asks (`Ask`),
+asks `Decider` for every permission, holds every `createAction` to the
+caller's `Limits`, writes a receipt (`Log.Decide`), and only then asks the
+wallet; the answer leaves after a second receipt (`Log.Done`) with its
+SHA-384. A refusal of a listed caller is 403 with a receipt.
+
+A request refused before a listed caller is known writes no line of its
+own: no authenticated identity (401), a caller the policy does not list
+(403, checked before the body is read), an unknown call (404, recorded as
+`?`), a method other than POST (405), arguments that do not parse (400) or
+a body over the bound (413). These are counted in memory by reason, with
+the first `PrefixLen` (16) hex characters of up to `MaxPrefixes` (32)
+caller keys and the rest as `other`, and `Log.Flush` writes one chained
+`refusals` line with the counts when any are held. A listed caller's
+refusals, those over its day's limits included, are written each to a
+line up to a burst of 20, refilled at one a second; past that they are counted the same way
+(`refusals over the caller's rate`).
 
 | `Gate` field | Default | |
 |---|---|---|
-| `Wallet` | required | the wallet behind the gate |
+| `Wallet` | required | the wallet behind the gate, in the same process: its error is the wallet's own answer |
+| `Self` | required | the wallet's identity key, so a counterparty given as that key is named `self` |
 | `Identity` | required | the authenticated caller of a request; for go-bsv-middleware, `middleware.ShouldGetAuthenticatedIdentity(r.Context())`. An error is an unauthenticated request |
+| `Callers` | required | who is listed, checked before a body is read, and each caller's `Limits` |
 | `Decider` | required | decides each permission; an error is a refusal |
-| `Ceilings` | none | per-call and per-day spending ceilings; none allows no call that spends |
 | `Log` | required | the receipt log (`OpenLog`) |
-| `Notify` | none | told of each refusal and each failure to record, for the operator's log |
+| `CallTimeout` | 2 minutes | how long the gate waits on the wallet for one call |
+| `Notify` | none | told of each refusal written and each failure to record, for the operator's log |
+
+The wallet is called with the request's context detached
+(`context.WithoutCancel`) and the gate's own timeout, so a caller that goes
+away does not cut a spend short. `MaxParams` (1 MiB) bounds a call's
+arguments, and `MaxActionParams` (32 MiB) those of `createAction` and
+`internalizeAction`; `LimitFor(call, limits)` is the bound for one caller,
+which a server applies to the body before authentication too.
 
 Permissions name a call by its BRC-43 terms, normalized as BRC-43 says, and
 invent nothing beside them. A grant is a permission listed in full: there
@@ -569,41 +600,82 @@ are no wildcards.
 | Permission | Asked by |
 |---|---|
 | `wallet:<call>:<level>:<protocol>` | a key call (`getPublicKey`, `encrypt`, `decrypt`, `createHmac`, `verifyHmac`, `createSignature`, `verifySignature`, `revealSpecificKeyLinkage`) at level 0 or 1 |
-| `wallet:<call>:2:<protocol>:<counterparty>` | the same at level 2: `self`, `anyone` or the key in hex; an unset counterparty is the wallet's default for the call (`anyone` for `createSignature`, `self` otherwise) |
+| `wallet:<call>:2:<protocol>:<counterparty>` | the same at level 2: `self`, `anyone` or the key in hex; an unset counterparty is the wallet's default for the call (`anyone` for `createSignature`, `self` otherwise). The wallet's own key is named `self` and the anyone key `anyone`, however given |
 | `wallet:<call>:privileged:...` | the same, asked privileged |
 | `wallet:getPublicKey:identity` | the identity key |
 | `wallet:createAction`, and `wallet:createAction:basket:<basket>` for each basket an output names | an action |
 | `wallet:internalizeAction:payment`, `wallet:internalizeAction:basket:<basket>` | an action taken in, per output |
 | `wallet:listOutputs:basket:<basket>`, `wallet:relinquishOutput:basket:<basket>` | a basket's outputs |
+| `wallet:acquireCertificate:<type>:<certifier>` | a certificate taken in: its type in hex and the certifier's key |
+| `wallet:proveCertificate:<type>:<certifier>:<verifier>` | fields of a certificate revealed to a verifier |
+| `wallet:revealCounterpartyKeyLinkage:<counterparty>:<verifier>` | the linkage to one counterparty revealed to a verifier (with `privileged:` before the keys when asked privileged) |
 | `wallet:<call>` | every other call, which has no terms |
 
-The key ID is never part of a permission; the receipt records it as given.
+A basket is named as given, as the wallet takes it (no case folding). Some
+names are refused whatever a policy grants (`reserved`): a protocol that
+begins `admin`, and a basket that is `default` or begins `admin` (compared
+after trimming, without case). The key ID is never part of a permission;
+the receipt records it as given.
+
 A `createAction` spends the satoshis its outputs carry, counted whole
-whatever basket an output goes to.
+whatever basket an output goes to, plus an estimated fee: its size (10
+bytes, 34 for change, 148 for each input it names and for two funding
+inputs, and each output's script) at the policy's `fee_per_kb`. Every
+`createAction` is held to the ceilings, a zero-satoshi one too, so a caller
+with no `spend_per_call` takes no action at all.
 
 `Policy` (`LoadPolicy`, `ParsePolicy`) is a gate's own `Decider` and
-`Ceilings`, from a JSON file:
+`Callers`, from a JSON file that is a regular file owned by the gate's user
+and not writable by group or others:
 
 ```json
-{"callers": [{"key": "02…", "name": "web-1",
+{"fee_per_kb": 100,
+ "callers": [{"key": "02…", "name": "web-1",
   "allow": ["wallet:getPublicKey:identity", "wallet:createSignature:1:bdns fund"],
-  "spend_per_call": 10000, "spend_per_day": 1000000}]}
+  "spend_per_call": 10000, "spend_per_day": 1000000,
+  "calls_per_day": 100000, "max_action_bytes": 4194304}]}
 ```
 
+| Field | Default | |
+|---|---|---|
+| `fee_per_kb` | 100 | satoshis per 1000 bytes in the fee estimate |
+| `spend_per_call` | 0 | satoshis one `createAction` may spend, fee included; 0 allows none |
+| `spend_per_day` | 0 | satoshis a caller may spend in one UTC day; at least `spend_per_call` |
+| `calls_per_day` | 0, no bound | calls a caller may make in one UTC day, every call counted |
+| `max_action_bytes` | 0, 32 MiB | the bound on one `createAction` or `internalizeAction` body |
+
 An unknown field, a key that is not compressed, a caller listed twice, a
-permission that does not begin `wallet:` or holds `*`, and a per-call
-ceiling above the per-day one are refused. borg's `enforce` fits `Decider`
-with the caller key as the subject; its signed receipt goes in
-`Decision.Evidence` and so into the gate's receipt.
+permission that does not begin `wallet:` or holds `*`, a per-call ceiling
+above the per-day one and a `max_action_bytes` below 0 or above 32 MiB are refused. borg's
+`enforce` fits `Decider` with the caller key as the subject; its signed
+receipt goes in `Decision.Evidence` and so into the gate's receipt.
 
 The receipt log (`OpenLog(path, now)`) is one JSON line a record, mode 0600,
-appended and synced before the gate goes on. Each line names the SHA-384 of
-the line before it (`prev`; the first names 96 zeros), so a line changed,
-removed or cut short breaks the chain: `OpenLog` refuses such a log
-(`ErrChain`) and `VerifyLog` checks one. After a failed write nothing more
-is appended and every call is refused. The day's spend per caller (UTC) is
+appended and synced before the gate goes on; the directory is synced when
+the log is made. Each line names the SHA-384 of the line before it
+(`prev`; the first names 96 zeros), so a line changed or removed breaks the
+chain: `OpenLog` refuses such a log (`ErrChain`) and `VerifyLog` checks
+one. A last line cut short by a crash is the one exception `OpenLog`
+mends: it truncates the cut line and appends a `recovered` line, keeping
+the day's spend; `VerifyLog` still reports the cut. After a failed write
+nothing more is appended and every call is refused.
+
+The day is the UTC day: spend and calls start again at 00:00 UTC. Both are
 rebuilt from the log when it is opened: an allowed `createAction` reserves
-its spend, and one the wallet failed gives it back.
+its spend, and gives it back only when the wallet answered it with an error
+of its own in time. A call that timed out or failed on the way counts as
+spent.
+
+`Log.Size` answers the log's size, for an alarm. `Log.Rotate` renames the
+log to `<path>.<last seq>` (20 digits) and starts a new one whose first
+line is a `checkpoint`: it carries the chain (its `prev` is the last line's
+hash and its `seq` follows on) and the day's spend, calls and reserved
+spends, so the new file alone rebuilds the day, and the files read in
+order verify as one chain.
+
+`Sessions` (`NewSessions(limit, idle)`) is a session manager for the
+authentication layer that holds at most `limit` sessions and drops those idle
+longer than `idle` (`Sweep`).
 
 ## Wallet over JSON: `jsonwallet`
 

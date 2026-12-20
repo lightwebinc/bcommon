@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+
+	"github.com/lightwebinc/bcommon/wirewallet"
 )
 
 // Decider decides whether a caller holds one permission. It is the seam
@@ -31,19 +32,43 @@ type Decision struct {
 	Evidence []byte
 }
 
-// Ceilings bounds what a caller's createAction calls spend. enforce decides
+// Callers is who a gate knows and what it bounds each to. enforce decides
 // permissions, not amounts, so the gate keeps the amounts itself.
-type Ceilings interface {
-	// Ceiling answers the most one call and one UTC day may spend; zero
-	// allows no spend.
-	Ceiling(caller *ec.PublicKey) (perCall, perDay uint64)
+type Callers interface {
+	// Known reports whether the caller is one the gate serves at all. A
+	// request from any other is refused before its body is read, and
+	// counted rather than written to the receipt log one by one.
+	Known(caller *ec.PublicKey) bool
+	// Limits answers the caller's bounds.
+	Limits(caller *ec.PublicKey) Limits
 }
 
-// Policy is a gate's own grants and ceilings, read from a JSON file:
+// Limits bound one caller. A zero spend ceiling allows no createAction;
+// the days are UTC days.
+type Limits struct {
+	// SpendPerCall and SpendPerDay bound what createAction spends: the
+	// satoshis its outputs carry and its estimated fee.
+	SpendPerCall, SpendPerDay uint64
+	// CallsPerDay bounds the calls allowed in a day; zero is no bound.
+	CallsPerDay uint64
+	// MaxActionBytes bounds a createAction's or internalizeAction's
+	// parameters; zero is MaxActionParams.
+	MaxActionBytes int64
+	// FeePerKB is the fee rate a createAction's fee is estimated at, in
+	// satoshis per 1,000 bytes; zero is DefaultFeePerKB.
+	FeePerKB uint64
+}
+
+// DefaultFeePerKB is the fee rate the estimate takes when a policy names none.
+const DefaultFeePerKB = 100
+
+// Policy is a gate's own grants and bounds, read from a JSON file:
 //
-//	{"callers": [{"key": "02…", "name": "web-1",
+//	{"fee_per_kb": 100,
+//	 "callers": [{"key": "02…", "name": "web-1",
 //	  "allow": ["wallet:getPublicKey:identity", "wallet:createSignature:1:bdns fund"],
-//	  "spend_per_call": 10000, "spend_per_day": 1000000}]}
+//	  "spend_per_call": 10000, "spend_per_day": 1000000,
+//	  "calls_per_day": 100000, "max_action_bytes": 1048576}]}
 //
 // A permission is granted only by being listed in full: there are no
 // wildcards. A caller that is not listed is refused everything.
@@ -54,17 +79,19 @@ type Policy struct {
 type caller struct {
 	name   string
 	allow  map[string]bool
-	call   uint64
-	perDay uint64
+	limits Limits
 }
 
 type policyFile struct {
-	Callers []struct {
-		Key          string   `json:"key"`
-		Name         string   `json:"name"`
-		Allow        []string `json:"allow"`
-		SpendPerCall uint64   `json:"spend_per_call"`
-		SpendPerDay  uint64   `json:"spend_per_day"`
+	FeePerKB uint64 `json:"fee_per_kb"`
+	Callers  []struct {
+		Key            string   `json:"key"`
+		Name           string   `json:"name"`
+		Allow          []string `json:"allow"`
+		SpendPerCall   uint64   `json:"spend_per_call"`
+		SpendPerDay    uint64   `json:"spend_per_day"`
+		CallsPerDay    uint64   `json:"calls_per_day"`
+		MaxActionBytes int64    `json:"max_action_bytes"`
 	} `json:"callers"`
 }
 
@@ -74,12 +101,14 @@ const MaxPolicy = 1 << 20
 // ReasonNotGranted is a Policy's refusal.
 const ReasonNotGranted = "not granted"
 
-// LoadPolicy reads a policy file. An unknown field, a key that is not a
-// compressed public key, a caller listed twice, a permission that is not a
-// wallet permission or that holds a wildcard, and a per-call ceiling above
-// the per-day one are refused.
+// LoadPolicy reads a policy file. The file must be a regular file of this
+// user that others cannot change (wirewallet.ReadOwnedFile). An unknown
+// field, a key that is not a compressed public key, a caller listed twice,
+// a permission that is not a wallet permission or that holds a wildcard, a
+// per-call ceiling above the per-day one and a max_action_bytes outside 0
+// to MaxActionParams are refused.
 func LoadPolicy(path string) (*Policy, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := wirewallet.ReadOwnedFile(path, MaxPolicy, 0o022)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +146,17 @@ func ParsePolicy(raw []byte) (*Policy, error) {
 		if c.SpendPerCall > c.SpendPerDay {
 			return nil, fmt.Errorf("walletgate: policy caller %s: spend_per_call is above spend_per_day", id)
 		}
-		e := caller{name: c.Name, allow: map[string]bool{}, call: c.SpendPerCall, perDay: c.SpendPerDay}
+		if c.MaxActionBytes < 0 || c.MaxActionBytes > MaxActionParams {
+			return nil, fmt.Errorf("walletgate: policy caller %s: max_action_bytes", id)
+		}
+		fee := f.FeePerKB
+		if fee == 0 {
+			fee = DefaultFeePerKB
+		}
+		e := caller{name: c.Name, allow: map[string]bool{}, limits: Limits{
+			SpendPerCall: c.SpendPerCall, SpendPerDay: c.SpendPerDay, CallsPerDay: c.CallsPerDay,
+			MaxActionBytes: c.MaxActionBytes, FeePerKB: fee,
+		}}
 		for _, perm := range c.Allow {
 			if !strings.HasPrefix(perm, "wallet:") || strings.Contains(perm, "*") || len(perm) > 1024 {
 				return nil, fmt.Errorf("walletgate: policy caller %s: permission %q", id, perm)
@@ -140,13 +179,22 @@ func (p *Policy) Decide(_ context.Context, c *ec.PublicKey, permission string) (
 	return Decision{Reason: ReasonNotGranted}, nil
 }
 
-// Ceiling answers a caller's ceilings; an unlisted caller has none.
-func (p *Policy) Ceiling(c *ec.PublicKey) (perCall, perDay uint64) {
+// Known reports whether the policy lists the caller.
+func (p *Policy) Known(c *ec.PublicKey) bool {
 	if c == nil {
-		return 0, 0
+		return false
 	}
-	e := p.callers[hex.EncodeToString(c.Compressed())]
-	return e.call, e.perDay
+	_, ok := p.callers[hex.EncodeToString(c.Compressed())]
+	return ok
+}
+
+// Limits answers a caller's bounds; an unlisted caller has none, which
+// allows no spend.
+func (p *Policy) Limits(c *ec.PublicKey) Limits {
+	if c == nil {
+		return Limits{}
+	}
+	return p.callers[hex.EncodeToString(c.Compressed())].limits
 }
 
 // Name answers the name a policy gives a caller, for logs.

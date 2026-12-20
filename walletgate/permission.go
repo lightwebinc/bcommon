@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/bsv-blockchain/go-sdk/wallet/serializer"
 )
@@ -32,7 +33,22 @@ import (
 // permission (a protocol's key IDs are open-ended): it is recorded in the
 // receipt as given. A counterparty is self, anyone or a compressed key in
 // hex; an unset one is the wallet's default for the call (anyone for
-// createSignature, self for the rest).
+// createSignature, self for the rest), and a key that is the wallet's own
+// identity key or the anyone key is named self or anyone, so one
+// counterparty has one name.
+//
+// Some calls are refused whatever a policy grants (ErrReserved): a protocol
+// ID beginning "admin", and a basket named "default" (the wallet's change)
+// or beginning "admin". The certificate calls and the counterparty linkage
+// name what they reach, so a policy grants them one certificate type and
+// certifier, or one counterparty, at a time:
+//
+//	wallet:acquireCertificate:<type hex>:<certifier>
+//	wallet:proveCertificate:<type hex>:<certifier>:<verifier>
+//	wallet:revealCounterpartyKeyLinkage[:privileged]:<counterparty>:<verifier>
+//
+// A basket is named as given, without case folding or trimming: the wallet
+// toolbox stores it so, and two spellings are two baskets.
 
 // Request is what a call asks: its permissions, all of which must be
 // granted, the BRC-43 terms of its key when it has one, and what it spends.
@@ -45,17 +61,40 @@ type Request struct {
 	KeyID        string
 	Counterparty string
 	// Spend is the satoshis a createAction's outputs carry: what it moves
-	// out of the wallet's coin at most, counted whole whatever basket an
-	// output goes to.
+	// out of the wallet's coin, counted whole whatever basket an output goes
+	// to. The miner's fee is added by the gate from Bytes.
 	Spend uint64
+	// Bytes is a createAction's estimated size: its outputs, the inputs it
+	// names, two inputs the wallet adds to fund it and a change output.
+	Bytes uint64
+	self  *ec.PublicKey
 }
 
-// ErrArgs is a call whose parameters do not parse or name an invalid term.
-var ErrArgs = errors.New("walletgate: the call's arguments are not valid")
+var (
+	// ErrArgs is a call whose parameters do not parse or name an invalid
+	// term.
+	ErrArgs = errors.New("walletgate: the call's arguments are not valid")
+	// ErrReserved is a call no policy may grant: an admin protocol, the
+	// default basket or an admin basket.
+	ErrReserved = errors.New("walletgate: reserved")
+)
 
-// Ask reads a call's wire parameters and answers what it asks.
-func Ask(call string, params []byte) (*Request, error) {
-	r := &Request{Call: call, Level: -1}
+// Size estimates for a createAction, in bytes.
+const (
+	txOverhead  = 10
+	inputBytes  = 148
+	changeBytes = 34
+	fundInputs  = 2
+)
+
+// anyoneKey is the public key of the anyone counterparty.
+var _, anyoneKey = wallet.AnyoneKey()
+
+// Ask reads a call's wire parameters and answers what it asks. self is the
+// wallet's identity key, for naming a counterparty that is the wallet; nil
+// leaves such a key as a key.
+func Ask(call string, params []byte, self *ec.PublicKey) (*Request, error) {
+	r := &Request{Call: call, Level: -1, self: self}
 	var err error
 	switch call {
 	case "getPublicKey":
@@ -108,24 +147,47 @@ func Ask(call string, params []byte) (*Request, error) {
 	case "revealCounterpartyKeyLinkage":
 		var a *wallet.RevealCounterpartyKeyLinkageArgs
 		if a, err = serializer.DeserializeRevealCounterpartyKeyLinkageArgs(params); err == nil {
+			if a.Counterparty == nil || a.Verifier == nil {
+				err = fmt.Errorf("%w: counterparty and verifier", ErrArgs)
+				break
+			}
 			p := "wallet:revealCounterpartyKeyLinkage"
 			if a.Privileged != nil && *a.Privileged {
 				p += ":privileged"
 			}
-			r.Permissions = []string{p}
-			if a.Counterparty != nil {
-				r.Counterparty = hex.EncodeToString(a.Counterparty.Compressed())
+			r.Counterparty = r.keyName(a.Counterparty)
+			r.Permissions = []string{p + ":" + r.Counterparty + ":" + r.keyName(a.Verifier)}
+		}
+	case "acquireCertificate":
+		var a *wallet.AcquireCertificateArgs
+		if a, err = serializer.DeserializeAcquireCertificateArgs(params); err == nil {
+			if a.Certifier == nil {
+				err = fmt.Errorf("%w: certifier", ErrArgs)
+				break
 			}
+			r.Permissions = []string{"wallet:acquireCertificate:" + hex.EncodeToString(a.Type[:]) + ":" + r.keyName(a.Certifier)}
+		}
+	case "proveCertificate":
+		var a *wallet.ProveCertificateArgs
+		if a, err = serializer.DeserializeProveCertificateArgs(params); err == nil {
+			if a.Certificate.Certifier == nil || a.Verifier == nil {
+				err = fmt.Errorf("%w: certifier and verifier", ErrArgs)
+				break
+			}
+			r.Permissions = []string{"wallet:proveCertificate:" + hex.EncodeToString(a.Certificate.Type[:]) + ":" +
+				r.keyName(a.Certificate.Certifier) + ":" + r.keyName(a.Verifier)}
 		}
 	case "createAction":
 		var a *wallet.CreateActionArgs
 		if a, err = serializer.DeserializeCreateActionArgs(params); err == nil {
 			r.Permissions = []string{"wallet:createAction"}
+			r.Bytes = txOverhead + changeBytes + inputBytes*uint64(fundInputs+len(a.Inputs))
 			for _, o := range a.Outputs {
 				if o.Satoshis > math.MaxUint64-r.Spend {
 					return nil, fmt.Errorf("%w: output amounts overflow", ErrArgs)
 				}
 				r.Spend += o.Satoshis
+				r.Bytes += 9 + uint64(len(o.LockingScript))
 				if o.Basket != "" {
 					if err = r.basket(o.Basket); err != nil {
 						break
@@ -164,7 +226,7 @@ func Ask(call string, params []byte) (*Request, error) {
 			err = r.basket(a.Basket)
 		}
 	case "signAction", "abortAction", "listActions",
-		"acquireCertificate", "listCertificates", "proveCertificate", "relinquishCertificate",
+		"listCertificates", "relinquishCertificate",
 		"discoverByIdentityKey", "discoverByAttributes",
 		"isAuthenticated", "waitForAuthentication", "getHeight", "getHeaderForHeight", "getNetwork", "getVersion":
 		r.Permissions = []string{"wallet:" + call}
@@ -172,7 +234,7 @@ func Ask(call string, params []byte) (*Request, error) {
 		return nil, fmt.Errorf("%w: unknown call %q", ErrArgs, call)
 	}
 	if err != nil {
-		if errors.Is(err, ErrArgs) {
+		if errors.Is(err, ErrArgs) || errors.Is(err, ErrReserved) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %s: %v", ErrArgs, call, err)
@@ -192,6 +254,9 @@ func (r *Request) terms(a wallet.EncryptionArgs, defaultCounterparty string) err
 	if err != nil {
 		return err
 	}
+	if strings.HasPrefix(proto, "admin") {
+		return fmt.Errorf("%w: protocol %q", ErrReserved, proto)
+	}
 	cp := defaultCounterparty
 	switch a.Counterparty.Type {
 	case wallet.CounterpartyTypeAnyone:
@@ -202,7 +267,7 @@ func (r *Request) terms(a wallet.EncryptionArgs, defaultCounterparty string) err
 		if a.Counterparty.Counterparty == nil {
 			return fmt.Errorf("%w: counterparty", ErrArgs)
 		}
-		cp = hex.EncodeToString(a.Counterparty.Counterparty.Compressed())
+		cp = r.keyName(a.Counterparty.Counterparty)
 	}
 	r.Level, r.Protocol, r.KeyID, r.Counterparty = lvl, proto, a.KeyID, cp
 	p := "wallet:" + r.Call + ":"
@@ -217,13 +282,27 @@ func (r *Request) terms(a wallet.EncryptionArgs, defaultCounterparty string) err
 	return nil
 }
 
-// basket names a call on a basket.
+// keyName names a key: self for the wallet's identity key, anyone for the
+// anyone key, else the compressed key in hex.
+func (r *Request) keyName(k *ec.PublicKey) string {
+	switch {
+	case r.self != nil && k.IsEqual(r.self):
+		return "self"
+	case k.IsEqual(anyoneKey):
+		return "anyone"
+	}
+	return hex.EncodeToString(k.Compressed())
+}
+
+// basket names a call on a basket, as the basket is given.
 func (r *Request) basket(b string) error {
-	n := strings.ToLower(strings.TrimSpace(b))
-	if n == "" || len(n) > 300 || strings.ContainsRune(n, ':') || strings.IndexFunc(n, unicode.IsControl) >= 0 {
+	if b == "" || len(b) > 300 || strings.ContainsRune(b, ':') || strings.IndexFunc(b, unicode.IsControl) >= 0 {
 		return fmt.Errorf("%w: basket %q", ErrArgs, b)
 	}
-	r.Permissions = append(r.Permissions, "wallet:"+r.Call+":basket:"+n)
+	if f := strings.ToLower(strings.TrimSpace(b)); f == "default" || strings.HasPrefix(f, "admin") {
+		return fmt.Errorf("%w: basket %q", ErrReserved, b)
+	}
+	r.Permissions = append(r.Permissions, "wallet:"+r.Call+":basket:"+b)
 	return nil
 }
 

@@ -338,8 +338,9 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   wallet.
 - **`walletgate`** owns what a gate decides about each call: the
   permissions the call asks (from its BRC-43 terms), the `Decider` that
-  grants them, the spending ceilings for `createAction`, and the receipt
-  log. It takes the caller's identity from the authentication layer in
+  grants them, each caller's limits (spend with an estimated fee, calls a
+  day, action size), the receipt log with its refusal counts, recovery and
+  rotation, and a bounded session manager. It takes the caller's identity from the authentication layer in
   front of it and serves no TLS and no BRC-104 itself: an application
   (bfinger's `walletd`) puts go-bsv-middleware's auth middleware in front,
   which this module cannot depend on.

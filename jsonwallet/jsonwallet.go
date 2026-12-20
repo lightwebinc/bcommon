@@ -114,6 +114,10 @@ type transport struct {
 	max    int64
 }
 
+// pooled is the connection pool every JSON client shares: the default
+// transport's settings with more idle connections kept to the wallet.
+var pooled = wirewallet.NewTransport()
+
 func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	if t.origin != "" {
@@ -131,7 +135,7 @@ func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	}
-	resp, err := http.DefaultTransport.RoundTrip(r)
+	resp, err := pooled.RoundTrip(r)
 	if err != nil {
 		return nil, err
 	}
