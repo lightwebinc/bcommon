@@ -276,11 +276,11 @@ func (l *Log) Add(o Outpoint, carrier [32]byte, height uint32) error {
 	if l.failed != nil {
 		return l.failed
 	}
-	if height < l.floor {
-		return ErrBelowFloor
-	}
 	if o == (Outpoint{}) {
 		return errors.New("postage: the zero outpoint names no stamp")
+	}
+	if height < l.floor {
+		return ErrBelowFloor
 	}
 	if _, ok := l.m[o]; ok {
 		return nil
