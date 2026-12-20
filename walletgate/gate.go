@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -98,6 +97,19 @@ var _ http.Handler = (*Gate)(nil)
 
 func (g *Gate) notify(rc Receipt, err error) {
 	if g.Notify != nil {
+		// The operator's log takes a short form: a caller's terms are
+		// bounded, but not for a log line.
+		rc.KeyID, rc.Protocol, rc.Reason, rc.Originator = clip(rc.KeyID), clip(rc.Protocol), clip(rc.Reason), clip(rc.Originator)
+		rc.Evidence = ""
+		perms := make([]string, 0, 9)
+		for i, p := range rc.Perms {
+			if i == 8 {
+				perms = append(perms, "…")
+				break
+			}
+			perms = append(perms, clip(p))
+		}
+		rc.Perms = perms
 		g.Notify(rc, err)
 	}
 }
@@ -134,15 +146,30 @@ func (g *Gate) take(caller string) bool {
 	return true
 }
 
+// notifyField bounds each text field of a receipt given to Notify.
+const notifyField = 200
+
+func clip(s string) string {
+	if len(s) <= notifyField {
+		return s
+	}
+	return s[:notifyField] + "…"
+}
+
 // maxErrorMessage bounds the wallet's error message passed to a caller.
 const maxErrorMessage = 1024
 
-// walletAnswered reports that err is the wallet's own answer to a call,
-// not a timeout, a cancellation or a transport failure.
+// walletAnswered reports that err is the wallet's own answer to a call: a
+// *wallet.Error, or an error the wallet in this process returned (Own),
+// answered in time. Anything else, a timeout, a cancellation, a transport
+// or HTTP/2 stream failure, an answer that does not decode, is not.
 func walletAnswered(ctx context.Context, err error) bool {
-	var ne net.Error
-	return ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
-		!errors.As(err, &ne) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF)
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var we *wallet.Error
+	var own *OwnError
+	return errors.As(err, &we) || errors.As(err, &own)
 }
 
 // LimitFor answers the parameters bound for a call by a caller: what the
@@ -271,8 +298,10 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	case err == nil && ctx.Err() == nil:
 		_, ferr := serializer.ReadResultFrame(out)
 		ok = ferr == nil
-		refund = !ok
-	case err != nil && walletAnswered(ctx, err):
+		// An error frame is the wallet's answer; a frame that does not
+		// decode is not.
+		refund = walletAnswered(ctx, ferr)
+	case walletAnswered(ctx, err):
 		msg := err.Error()
 		if len(msg) > maxErrorMessage {
 			msg = msg[:maxErrorMessage]
@@ -305,11 +334,20 @@ func spend(ask *Request, lim Limits) uint64 {
 	if rate == 0 {
 		rate = DefaultFeePerKB
 	}
-	if ask.Bytes > 0 && rate > ^uint64(0)/ask.Bytes {
+	margin := lim.FeeMarginPct
+	if margin == 0 {
+		margin = DefaultFeeMarginPct
+	}
+	const most = ^uint64(0)
+	if ask.Bytes > 0 && rate > most/ask.Bytes {
 		return 0
 	}
 	fee := (ask.Bytes*rate + 999) / 1000
-	if fee > ^uint64(0)-ask.Spend {
+	if fee > 0 && margin > most/fee {
+		return 0
+	}
+	fee = (fee*margin + 99) / 100
+	if fee > most-ask.Spend {
 		return 0
 	}
 	return ask.Spend + fee

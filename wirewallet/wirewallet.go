@@ -60,7 +60,12 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 	if err := CheckURL(base); err != nil {
 		return nil, err
 	}
-	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{Timeout: timeout, Transport: NewTransport()})
+	// A redirect is not followed: a 307 or 308 would send the call's
+	// arguments on to wherever the answer pointed.
+	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{
+		Timeout: timeout, Transport: NewTransport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	})
 	return &substrates.WalletWireTransceiver{Wire: wire}, nil
 }
 

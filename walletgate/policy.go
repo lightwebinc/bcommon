@@ -49,7 +49,7 @@ type Limits struct {
 	// SpendPerCall and SpendPerDay bound what createAction spends: the
 	// satoshis its outputs carry and its estimated fee.
 	SpendPerCall, SpendPerDay uint64
-	// CallsPerDay bounds the calls allowed in a day; zero is no bound.
+	// CallsPerDay bounds the calls allowed in a day; zero allows none.
 	CallsPerDay uint64
 	// MaxActionBytes bounds a createAction's or internalizeAction's
 	// parameters; zero is MaxActionParams.
@@ -57,14 +57,27 @@ type Limits struct {
 	// FeePerKB is the fee rate a createAction's fee is estimated at, in
 	// satoshis per 1,000 bytes; zero is DefaultFeePerKB.
 	FeePerKB uint64
+	// FeeMarginPct multiplies the fee estimate, in percent; zero is
+	// DefaultFeeMarginPct. The size estimate is a floor (two funding
+	// inputs, one change output), so the margin covers a wallet that
+	// funds an action with more.
+	FeeMarginPct uint64
 }
 
 // DefaultFeePerKB is the fee rate the estimate takes when a policy names none.
 const DefaultFeePerKB = 100
 
+// DefaultFeeMarginPct is the fee estimate's margin when a policy names none:
+// 150 percent.
+const DefaultFeeMarginPct = 150
+
+// DefaultCallsPerDay is a policy caller's calls per day when the policy
+// does not say; a policy that says 0 allows the caller no call.
+const DefaultCallsPerDay = 10000
+
 // Policy is a gate's own grants and bounds, read from a JSON file:
 //
-//	{"fee_per_kb": 100,
+//	{"fee_per_kb": 100, "fee_margin_pct": 150,
 //	 "callers": [{"key": "02…", "name": "web-1",
 //	  "allow": ["wallet:getPublicKey:identity", "wallet:createSignature:1:bdns fund"],
 //	  "spend_per_call": 10000, "spend_per_day": 1000000,
@@ -83,14 +96,15 @@ type caller struct {
 }
 
 type policyFile struct {
-	FeePerKB uint64 `json:"fee_per_kb"`
-	Callers  []struct {
+	FeePerKB     uint64 `json:"fee_per_kb"`
+	FeeMarginPct uint64 `json:"fee_margin_pct"`
+	Callers      []struct {
 		Key            string   `json:"key"`
 		Name           string   `json:"name"`
 		Allow          []string `json:"allow"`
 		SpendPerCall   uint64   `json:"spend_per_call"`
 		SpendPerDay    uint64   `json:"spend_per_day"`
-		CallsPerDay    uint64   `json:"calls_per_day"`
+		CallsPerDay    *uint64  `json:"calls_per_day"`
 		MaxActionBytes int64    `json:"max_action_bytes"`
 	} `json:"callers"`
 }
@@ -129,6 +143,9 @@ func ParsePolicy(raw []byte) (*Policy, error) {
 	if dec.More() {
 		return nil, errors.New("walletgate: policy: trailing data")
 	}
+	if f.FeeMarginPct != 0 && f.FeeMarginPct < 100 {
+		return nil, errors.New("walletgate: policy: fee_margin_pct is below 100")
+	}
 	p := &Policy{callers: map[string]caller{}}
 	for i, c := range f.Callers {
 		b, err := hex.DecodeString(c.Key)
@@ -153,9 +170,13 @@ func ParsePolicy(raw []byte) (*Policy, error) {
 		if fee == 0 {
 			fee = DefaultFeePerKB
 		}
+		calls := uint64(DefaultCallsPerDay)
+		if c.CallsPerDay != nil {
+			calls = *c.CallsPerDay
+		}
 		e := caller{name: c.Name, allow: map[string]bool{}, limits: Limits{
-			SpendPerCall: c.SpendPerCall, SpendPerDay: c.SpendPerDay, CallsPerDay: c.CallsPerDay,
-			MaxActionBytes: c.MaxActionBytes, FeePerKB: fee,
+			SpendPerCall: c.SpendPerCall, SpendPerDay: c.SpendPerDay, CallsPerDay: calls,
+			MaxActionBytes: c.MaxActionBytes, FeePerKB: fee, FeeMarginPct: f.FeeMarginPct,
 		}}
 		for _, perm := range c.Allow {
 			if !strings.HasPrefix(perm, "wallet:") || strings.Contains(perm, "*") || len(perm) > 1024 {

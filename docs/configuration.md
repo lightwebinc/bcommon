@@ -507,7 +507,8 @@ read-only.
 wallet wire. `base` must be an `http` URL on a loopback address or
 `localhost` (`CheckURL`); anything else is `ErrNotLoopback`, because the wire
 carries no authentication. A remote wallet is reached through its gate
-(below) or a tunnel. `timeout` bounds each call; 0 means none. `Serve(w)`
+(below) or a tunnel. `timeout` bounds each call; 0 means none. A redirect
+is not followed, so a call's arguments go nowhere but `base`. `Serve(w)`
 returns the handler for the other end.
 
 ### A wallet past loopback: the gate
@@ -577,7 +578,7 @@ line up to a burst of 20, refilled at one a second; past that they are counted t
 
 | `Gate` field | Default | |
 |---|---|---|
-| `Wallet` | required | the wallet behind the gate, in the same process: its error is the wallet's own answer |
+| `Wallet` | required | the wallet behind the gate. Wrap a wallet in the gate's own process with `Own(w)`, so that its `createAction` errors count as its own answer (below) |
 | `Self` | required | the wallet's identity key, so a counterparty given as that key is named `self` |
 | `Identity` | required | the authenticated caller of a request; for go-bsv-middleware, `middleware.ShouldGetAuthenticatedIdentity(r.Context())`. An error is an unauthenticated request |
 | `Callers` | required | who is listed, checked before a body is read, and each caller's `Limits` |
@@ -615,12 +616,18 @@ A basket is named as given, as the wallet takes it (no case folding). Some
 names are refused whatever a policy grants (`reserved`): a protocol that
 begins `admin`, and a basket that is `default` or begins `admin` (compared
 after trimming, without case). The key ID is never part of a permission;
-the receipt records it as given.
+the receipt records it as given, up to `MaxTerm` (800 bytes, BRC-43's
+bound; a longer one is refused as bad arguments). `Notify` is given a
+short form of the receipt: each text field clipped to 200 bytes, at most
+eight permissions, no evidence.
 
 A `createAction` spends the satoshis its outputs carry, counted whole
 whatever basket an output goes to, plus an estimated fee: its size (10
 bytes, 34 for change, 148 for each input it names and for two funding
-inputs, and each output's script) at the policy's `fee_per_kb`. Every
+inputs, and each output's script) at the policy's `fee_per_kb`, times
+`fee_margin_pct`. The size is a floor, not what the wallet will pay: a
+wallet that funds the action from more inputs pays more, which is what
+the margin is for. Every
 `createAction` is held to the ceilings, a zero-satoshi one too, so a caller
 with no `spend_per_call` takes no action at all.
 
@@ -629,7 +636,7 @@ with no `spend_per_call` takes no action at all.
 and not writable by group or others:
 
 ```json
-{"fee_per_kb": 100,
+{"fee_per_kb": 100, "fee_margin_pct": 150,
  "callers": [{"key": "02…", "name": "web-1",
   "allow": ["wallet:getPublicKey:identity", "wallet:createSignature:1:bdns fund"],
   "spend_per_call": 10000, "spend_per_day": 1000000,
@@ -639,14 +646,16 @@ and not writable by group or others:
 | Field | Default | |
 |---|---|---|
 | `fee_per_kb` | 100 | satoshis per 1000 bytes in the fee estimate |
+| `fee_margin_pct` | 150 | the fee estimate times this, in percent; at least 100 |
 | `spend_per_call` | 0 | satoshis one `createAction` may spend, fee included; 0 allows none |
 | `spend_per_day` | 0 | satoshis a caller may spend in one UTC day; at least `spend_per_call` |
-| `calls_per_day` | 0, no bound | calls a caller may make in one UTC day, every call counted |
+| `calls_per_day` | 10000 when absent | calls a caller may make in one UTC day, every call counted; 0, given, allows none |
 | `max_action_bytes` | 0, 32 MiB | the bound on one `createAction` or `internalizeAction` body |
 
 An unknown field, a key that is not compressed, a caller listed twice, a
 permission that does not begin `wallet:` or holds `*`, a per-call ceiling
-above the per-day one and a `max_action_bytes` below 0 or above 32 MiB are refused. borg's
+above the per-day one, a `max_action_bytes` below 0 or above 32 MiB and a
+`fee_margin_pct` from 1 to 99 are refused. borg's
 `enforce` fits `Decider` with the caller key as the subject; its signed
 receipt goes in `Decision.Evidence` and so into the gate's receipt.
 
@@ -662,20 +671,41 @@ nothing more is appended and every call is refused.
 
 The day is the UTC day: spend and calls start again at 00:00 UTC. Both are
 rebuilt from the log when it is opened: an allowed `createAction` reserves
-its spend, and gives it back only when the wallet answered it with an error
-of its own in time. A call that timed out or failed on the way counts as
-spent.
+its spend, and gives it back only when the wallet answered it in time with
+an error of its own: a `*wallet.Error`, an error result frame, or an error
+from a wallet wrapped with `Own`. Everything else counts as spent: a
+timeout, a cancellation, a transport or HTTP/2 stream failure, an answer
+that does not decode, and a wallet client's own refusals such as
+`jsonwallet`'s `ErrEmptyAnswer`, `ErrAnswerTooLarge` or `wirewallet`'s
+`ErrRefused`.
 
 `Log.Size` answers the log's size, for an alarm. `Log.Rotate` renames the
 log to `<path>.<last seq>` (20 digits) and starts a new one whose first
 line is a `checkpoint`: it carries the chain (its `prev` is the last line's
 hash and its `seq` follows on) and the day's spend, calls and reserved
-spends, so the new file alone rebuilds the day, and the files read in
-order verify as one chain.
+spends of the day (those of earlier days are dropped), so the new file
+alone rebuilds the day, and the files read in order verify as one chain. A
+checkpoint is trusted only as the first line of the file it is in, and
+only by that file's reader: it states the chain and the day, it does not
+prove them. To check a rotated log, verify the files in order, from the
+first.
 
-`Sessions` (`NewSessions(limit, idle)`) is a session manager for the
-authentication layer that holds at most `limit` sessions and drops those idle
-longer than `idle` (`Sweep`).
+A rotation writes and syncs the checkpoint to `<path>.tmp`, renames the
+log aside, renames `<path>.tmp` to the log and syncs the directory. A crash
+before the first rename leaves the log as it was (`OpenLog` removes the
+stray `.tmp`); one after it leaves `<path>.tmp` beside the rotated file,
+and `OpenLog` puts it in place when it carries the newest rotated file's
+chain on. A log missing or empty beside rotated files with no such
+checkpoint is refused (`ErrRotation`). Any failure after the first rename
+stops the log, so every call is refused until it is opened again. A
+checkpoint over `MaxLine` is not written and the log is not rotated.
+
+`Sessions` (`NewSessions(callers, limit, idle)`) is a session manager for
+the authentication layer. It keeps a session, and a handshake's nonce,
+only for an identity key `callers` lists (`ErrSessionCaller`); holds at most
+`MaxSessionsPerIdentity` (8) for one key, ending that key's least recently
+used one for a new one; holds at most `limit` in all (`ErrSessionsFull`);
+and drops those idle longer than `idle` (`Sweep`).
 
 ## Wallet over JSON: `jsonwallet`
 

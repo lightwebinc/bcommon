@@ -244,6 +244,11 @@ func Ask(call string, params []byte, self *ec.PublicKey) (*Request, error) {
 	return r, nil
 }
 
+// MaxTerm bounds a key ID, as BRC-43 does (800 bytes). The other terms are
+// bounded tighter: a protocol at 400, a basket at 300, keys and
+// certificate types by their form.
+const MaxTerm = 800
+
 // terms names a key call by its BRC-43 terms.
 func (r *Request) terms(a wallet.EncryptionArgs, defaultCounterparty string) error {
 	lvl := int(a.ProtocolID.SecurityLevel)
@@ -268,6 +273,9 @@ func (r *Request) terms(a wallet.EncryptionArgs, defaultCounterparty string) err
 			return fmt.Errorf("%w: counterparty", ErrArgs)
 		}
 		cp = r.keyName(a.Counterparty.Counterparty)
+	}
+	if len(a.KeyID) > MaxTerm {
+		return fmt.Errorf("%w: key ID over %d bytes", ErrArgs, MaxTerm)
 	}
 	r.Level, r.Protocol, r.KeyID, r.Counterparty = lvl, proto, a.KeyID, cp
 	p := "wallet:" + r.Call + ":"

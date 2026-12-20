@@ -164,6 +164,9 @@ func newLog(path string, now func() time.Time) *Log {
 // says so. now is the clock; nil is time.Now.
 func OpenLog(path string, now func() time.Time) (*Log, error) {
 	l := newLog(path, now)
+	if err := finishRotation(path); err != nil {
+		return nil, err
+	}
 	_, statErr := os.Stat(path)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
@@ -354,7 +357,7 @@ func (l *Log) Within(rc Receipt, lim Limits) Receipt {
 
 func (l *Log) limitLocked(rc Receipt, lim Limits) Receipt {
 	l.rollDay(l.now().UTC())
-	if rc.Allow && lim.CallsPerDay > 0 && l.calls[rc.Caller] >= lim.CallsPerDay {
+	if rc.Allow && l.calls[rc.Caller] >= lim.CallsPerDay {
 		rc.Allow, rc.Reason = false, ReasonCallsPerDay
 	}
 	if rc.Allow && rc.Spend > 0 && (rc.Spend > lim.SpendPerDay || l.spent[rc.Caller] > lim.SpendPerDay-rc.Spend) {
@@ -436,8 +439,22 @@ func (l *Log) Flush() error {
 	l.counts, l.prefixes = map[string]uint64{}, map[string]uint64{}
 	l.refMu.Unlock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	_, err := l.appendLocked(Receipt{Event: EventRefusals, Counts: counts, Prefixes: prefixes})
+	l.mu.Unlock()
+	if err != nil {
+		// Not written: the counts are kept for the next flush.
+		l.refMu.Lock()
+		for k, v := range counts {
+			l.counts[k] += v
+		}
+		for k, v := range prefixes {
+			if _, seen := l.prefixes[k]; !seen && len(l.prefixes) >= MaxPrefixes {
+				k = "other"
+			}
+			l.prefixes[k] += v
+		}
+		l.refMu.Unlock()
+	}
 	return err
 }
 
@@ -448,49 +465,181 @@ func (l *Log) Size() int64 {
 	return l.size
 }
 
+// rotateStep, when set (tests only), is called after each step of Rotate;
+// an error stops Rotate there, as a crash would.
+var rotateStep func(step int) error
+
+// The steps of Rotate, for rotateStep.
+const (
+	stepTmpWritten = iota + 1
+	stepOldAside
+	stepNewInPlace
+	stepDirSynced
+)
+
+func (l *Log) step(n int) error {
+	if rotateStep == nil {
+		return nil
+	}
+	return rotateStep(n)
+}
+
 // Rotate closes the log as path.<last seq> and begins a new one at path
 // whose first line is a checkpoint: it names the last line of the old file
 // as its prev, so the chain runs on across files, and carries the day's
-// spend and calls and the spends still open.
+// spend and calls and the spends of the day still open.
+//
+// The checkpoint is written and synced to path.tmp first; then the log is
+// renamed aside, path.tmp renamed to path and the directory synced. A crash
+// before the first rename leaves the log as it was; one after it leaves
+// path.tmp beside the rotated file, which OpenLog puts in place. Any
+// failure after the first rename stops the log (every call refused) until
+// it is opened again.
 func (l *Log) Rotate() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.broken != nil {
 		return l.broken
 	}
-	old := fmt.Sprintf("%s.%020d", l.path, l.seq)
-	if err := l.f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(l.path, old); err != nil {
-		l.broken = err
-		return err
-	}
-	f, err := os.OpenFile(l.path, os.O_RDWR|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
-	if err != nil {
-		l.broken = err
-		return err
-	}
-	if err := syncDir(l.path); err != nil {
-		_ = f.Close()
-		l.broken = err
-		return err
-	}
-	l.f, l.size = f, 0
 	t := l.now().UTC()
 	l.rollDay(t)
 	cp := &Checkpoint{Day: l.day, Spent: l.spent, Calls: l.calls, Pending: map[string]reserved{}}
 	for k, v := range l.pending {
-		cp.Pending[strconv.FormatUint(k, 10)] = v
+		// A spend reserved on an earlier day no longer counts against
+		// anything: it is not carried.
+		if v.Day == l.day {
+			cp.Pending[strconv.FormatUint(k, 10)] = v
+		}
 	}
-	// The checkpoint's state is already counted: account it into empty maps.
-	spent, calls, pending := l.spent, l.calls, l.pending
-	l.spent, l.calls, l.pending = map[string]uint64{}, map[string]uint64{}, map[uint64]reserved{}
-	if _, err := l.appendLocked(Receipt{Event: EventCheckpoint, Checkpoint: cp}); err != nil {
-		l.spent, l.calls, l.pending = spent, calls, pending
+	rc := Receipt{Seq: l.seq + 1, Prev: l.prev, Time: t.Format(time.RFC3339Nano), Event: EventCheckpoint, Checkpoint: cp}
+	line, err := json.Marshal(rc)
+	if err != nil {
 		return err
 	}
+	line = append(line, '\n')
+	if len(line) > MaxLine {
+		return errors.New("walletgate: the checkpoint is over the line bound; the log is not rotated")
+	}
+	tmp := l.path + ".tmp"
+	if err := writeSynced(tmp, line); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := l.step(stepTmpWritten); err != nil {
+		return err
+	}
+	old := fmt.Sprintf("%s.%020d", l.path, l.seq)
+	if err := os.Rename(l.path, old); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	fail := func(err error) error {
+		l.broken = fmt.Errorf("walletgate: receipt log rotation: %w", err)
+		return l.broken
+	}
+	if err := l.step(stepOldAside); err != nil {
+		return fail(err)
+	}
+	if err := os.Rename(tmp, l.path); err != nil {
+		return fail(err)
+	}
+	if err := l.step(stepNewInPlace); err != nil {
+		return fail(err)
+	}
+	if err := syncDir(l.path); err != nil {
+		return fail(err)
+	}
+	if err := l.step(stepDirSynced); err != nil {
+		return fail(err)
+	}
+	f, err := os.OpenFile(l.path, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		return fail(err)
+	}
+	_ = l.f.Close()
+	l.f, l.size = f, int64(len(line))
+	// The checkpoint's state is already counted: account it into empty maps.
+	l.spent, l.calls, l.pending = map[string]uint64{}, map[string]uint64{}, map[uint64]reserved{}
+	l.account(&rc)
+	l.seq, l.prev = rc.Seq, lineHash(line[:len(line)-1])
 	return nil
+}
+
+// writeSynced writes a new file at path (mode 0600) and syncs it.
+func writeSynced(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// ErrRotation is a receipt log missing or empty beside rotated files, with
+// no checkpoint that carries their chain on: a rotation was cut short in a
+// way OpenLog cannot finish. The newest rotated file holds the chain.
+var ErrRotation = errors.New("walletgate: the receipt log is missing beside rotated files")
+
+// finishRotation puts a rotation cut short by a crash right before the log
+// is opened: a path.tmp beside an intact log is left from before the first
+// rename and is removed; a missing or empty log beside rotated files takes
+// path.tmp when it carries the newest rotated file's chain on, and is
+// refused (ErrRotation) when there is none.
+func finishRotation(path string) error {
+	tmp := path + ".tmp"
+	fi, err := os.Stat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && fi.Size() > 0 {
+		if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	rotated, err := filepath.Glob(path + ".[0-9]*")
+	if err != nil {
+		return err
+	}
+	newest := ""
+	for _, r := range rotated {
+		if suf := strings.TrimPrefix(r, path+"."); len(suf) == 20 && strings.Trim(suf, "0123456789") == "" && r > newest {
+			newest = r
+		}
+	}
+	if newest == "" {
+		return nil
+	}
+	last := newLog("", nil)
+	nf, err := os.Open(newest)
+	if err != nil {
+		return err
+	}
+	_, cut, rerr := last.replay(nf, time.Now().UTC())
+	_ = nf.Close()
+	if rerr != nil || cut > 0 {
+		return fmt.Errorf("%w: %s does not verify", ErrRotation, newest)
+	}
+	raw, err := os.ReadFile(tmp)
+	if err != nil {
+		return fmt.Errorf("%w: %s holds the chain; no checkpoint to carry it on", ErrRotation, newest)
+	}
+	var rc Receipt
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' || json.Unmarshal(raw[:len(raw)-1], &rc) != nil ||
+		rc.Event != EventCheckpoint || rc.Seq != last.seq+1 || rc.Prev != last.prev {
+		return fmt.Errorf("%w: %s holds the chain; the checkpoint beside it does not carry it on", ErrRotation, newest)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(path)
 }
 
 // Spent answers what a caller (compressed key, hex) has spent today.

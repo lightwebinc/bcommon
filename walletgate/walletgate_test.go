@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,6 +102,11 @@ func TestAskNames(t *testing.T) {
 	if _, err := Ask("createSignature", bad, self); !errors.Is(err, ErrArgs) {
 		t.Errorf("an invalid protocol ID: %v, want ErrArgs", err)
 	}
+	long := ser(serializer.SerializeCreateSignatureArgs(&wallet.CreateSignatureArgs{EncryptionArgs: wallet.EncryptionArgs{
+		ProtocolID: wallet.Protocol{SecurityLevel: 1, Protocol: "chat message"}, KeyID: strings.Repeat("k", MaxTerm+1)}, Data: []byte("x")}))
+	if _, err := Ask("createSignature", long, self); !errors.Is(err, ErrArgs) {
+		t.Errorf("a key ID over MaxTerm: %v", err)
+	}
 	if _, err := Ask("nosuchCall", nil, self); !errors.Is(err, ErrArgs) {
 		t.Errorf("an unknown call: %v", err)
 	}
@@ -143,6 +149,7 @@ func TestPolicyRefusals(t *testing.T) {
 		"not wallet":    `{"callers":[{"key":"` + k + `","allow":["bstore:write"]}]}`,
 		"ceilings":      `{"callers":[{"key":"` + k + `","spend_per_call":10,"spend_per_day":5}]}`,
 		"action bytes":  `{"callers":[{"key":"` + k + `","max_action_bytes":-1}]}`,
+		"fee margin":    `{"fee_margin_pct":99,"callers":[]}`,
 	} {
 		if _, err := ParsePolicy([]byte(raw)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -172,7 +179,7 @@ func TestPolicyRefusals(t *testing.T) {
 type countingWallet struct {
 	wallet.Interface
 	n    atomic.Int32
-	fail atomic.Bool
+	fail atomic.Value // the error createAction answers
 	hang atomic.Bool
 }
 
@@ -187,8 +194,8 @@ func (c *countingWallet) CreateAction(ctx context.Context, _ wallet.CreateAction
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	if c.fail.Load() {
-		return nil, errors.New("insufficient funds")
+	if err, _ := c.fail.Load().(error); err != nil {
+		return nil, err
 	}
 	return &wallet.CreateActionResult{Txid: [32]byte{1}}, nil
 }
@@ -205,6 +212,12 @@ const callerHeader = "X-Test-Caller"
 // newRig serves a gate on loopback with the caller named by a test header,
 // standing in for the BRC-104 layer, and a policy for the callers given.
 func newRig(t *testing.T, policy string) *rig {
+	t.Helper()
+	return newRigWith(t, policy, Own)
+}
+
+// newRigWith serves the wallet as wrap gives it to the gate.
+func newRigWith(t *testing.T, policy string, wrap func(wallet.Interface) wallet.Interface) *rig {
 	t.Helper()
 	wk := key(t)
 	pw, err := wallet.NewCompletedProtoWallet(wk)
@@ -223,7 +236,7 @@ func newRig(t *testing.T, policy string) *rig {
 	t.Cleanup(func() { _ = l.Close() })
 	cw := &countingWallet{Interface: pw}
 	g := &Gate{
-		Wallet: cw, Self: wk.PubKey(), Decider: p, Callers: p, Log: l, CallTimeout: 300 * time.Millisecond,
+		Wallet: wrap(cw), Self: wk.PubKey(), Decider: p, Callers: p, Log: l, CallTimeout: 300 * time.Millisecond,
 		Identity: func(r *http.Request) (*ec.PublicKey, error) {
 			h := r.Header.Get(callerHeader)
 			if h == "" {
@@ -281,16 +294,42 @@ type pol struct {
 	allow          []string
 	perCall        uint64
 	perDay         uint64
-	callsPerDay    uint64
+	callsPerDay    *uint64
 	maxActionBytes int64
 }
 
 func policyFor(k *ec.PrivateKey, p pol) string {
-	b, _ := json.Marshal(map[string]any{"fee_per_kb": 1000, "callers": []map[string]any{{
+	c := map[string]any{
 		"key": hexKey(k), "name": "svc", "allow": p.allow, "spend_per_call": p.perCall, "spend_per_day": p.perDay,
-		"calls_per_day": p.callsPerDay, "max_action_bytes": p.maxActionBytes,
-	}}})
+		"max_action_bytes": p.maxActionBytes,
+	}
+	if p.callsPerDay != nil {
+		c["calls_per_day"] = *p.callsPerDay
+	}
+	b, _ := json.Marshal(map[string]any{"fee_per_kb": 1000, "callers": []map[string]any{c}})
 	return string(b)
+}
+
+func u64(n uint64) *uint64 { return &n }
+
+func TestPolicyCallsPerDay(t *testing.T) {
+	k := key(t)
+	for _, c := range []struct {
+		set  *uint64
+		want uint64
+	}{{nil, DefaultCallsPerDay}, {u64(0), 0}, {u64(5), 5}} {
+		p, err := ParsePolicy([]byte(policyFor(k, pol{callsPerDay: c.set})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Limits(k.PubKey()).CallsPerDay; got != c.want {
+			t.Errorf("calls_per_day %v: %d, want %d", c.set, got, c.want)
+		}
+	}
+	rg := newRig(t, policyFor(k, pol{allow: []string{"wallet:getPublicKey:identity"}, callsPerDay: u64(0)}))
+	if _, err := rg.client(hexKey(k)).GetPublicKey(context.Background(), wallet.GetPublicKeyArgs{IdentityKey: true}, "x"); err == nil {
+		t.Fatal("a caller with calls_per_day 0 was answered")
+	}
 }
 
 var identityOnly = pol{allow: []string{"wallet:getPublicKey:identity"}}
@@ -423,8 +462,9 @@ func createAction(w wallet.Interface, sats uint64) error {
 }
 
 // actionFee is the estimated fee of createAction(w, n) at the test policy's
-// rate of 1 sat a byte: overhead, change, two funding inputs, one output.
-const actionFee = txOverhead + changeBytes + 2*inputBytes + 9 + 1
+// rate of 1 sat a byte (overhead, change, two funding inputs, one output),
+// at the default margin of 150 percent.
+const actionFee = ((txOverhead+changeBytes+2*inputBytes+9+1)*DefaultFeeMarginPct + 99) / 100
 
 func TestGateCeilings(t *testing.T) {
 	ck := key(t)
@@ -481,7 +521,7 @@ func TestGateNoSpendCeilingRefusesEveryAction(t *testing.T) {
 func TestGateCallsPerDayAndActionBytes(t *testing.T) {
 	ck := key(t)
 	rg := newRig(t, policyFor(ck, pol{allow: []string{"wallet:getPublicKey:identity", "wallet:createAction"},
-		perCall: 1 << 20, perDay: 1 << 30, callsPerDay: 2, maxActionBytes: 512}))
+		perCall: 1 << 20, perDay: 1 << 30, callsPerDay: u64(2), maxActionBytes: 512}))
 	w := rg.client(hexKey(ck))
 	big := make([]byte, 600)
 	_, err := w.CreateAction(context.Background(), wallet.CreateActionArgs{Description: "too big", Outputs: []wallet.CreateActionOutput{
@@ -511,25 +551,72 @@ func TestGateCallsPerDayAndActionBytes(t *testing.T) {
 }
 
 func TestGateRefundsOnlyAWalletError(t *testing.T) {
+	plain := func(w wallet.Interface) wallet.Interface { return w }
+	pl := pol{allow: []string{"wallet:createAction"}, perCall: 10_000, perDay: 100_000}
+	cases := []struct {
+		name   string
+		wrap   func(wallet.Interface) wallet.Interface
+		err    error
+		refund bool
+	}{
+		{"the in-process wallet's own error", Own, errors.New("insufficient funds"), true},
+		{"a wallet error", plain, &wallet.Error{Code: 1, Message: "insufficient funds"}, true},
+		{"a wallet error, wrapped", plain, fmt.Errorf("remote: %w", &wallet.Error{Code: 1, Message: "no"}), true},
+		{"an unmarked error", plain, errors.New("insufficient funds"), false},
+		{"a stream reset", plain, errors.New("http2: stream closed"), false},
+		{"a GOAWAY", plain, errors.New("http2: server sent GOAWAY and closed the connection"), false},
+		{"an answer that does not decode", plain, fmt.Errorf("decode: %w", io.ErrUnexpectedEOF), false},
+		{"a gate's refusal on the way", plain, fmt.Errorf("x: %w", wirewallet.ErrRefused), false},
+		{"a context error, marked", Own, fmt.Errorf("x: %w", context.DeadlineExceeded), false},
+	}
+	for _, c := range cases {
+		ck := key(t)
+		rg := newRigWith(t, policyFor(ck, pl), c.wrap)
+		rg.wallet.fail.Store(c.err)
+		_ = createAction(rg.client(hexKey(ck)), 100)
+		want := uint64(100 + actionFee)
+		if c.refund {
+			want = 0
+		}
+		if got := rg.gate.Log.Spent(hexKey(ck)); got != want {
+			t.Errorf("%s: spent %d, want %d", c.name, got, want)
+		}
+	}
 	ck := key(t)
-	rg := newRig(t, policyFor(ck, pol{allow: []string{"wallet:createAction"}, perCall: 10_000, perDay: 100_000}))
-	w := rg.client(hexKey(ck))
-	rg.wallet.fail.Store(true)
-	if err := createAction(w, 100); err == nil {
-		t.Fatal("the wallet's error was not passed on")
-	}
-	if got := rg.gate.Log.Spent(hexKey(ck)); got != 0 {
-		t.Fatalf("a wallet error kept its spend: %d", got)
-	}
-	rg.wallet.fail.Store(false)
+	rg := newRig(t, policyFor(ck, pl))
 	rg.wallet.hang.Store(true)
-	_ = createAction(w, 100)
+	_ = createAction(rg.client(hexKey(ck)), 100)
 	if got := rg.gate.Log.Spent(hexKey(ck)); got != 100+actionFee {
 		t.Fatalf("a timed-out call gave its spend back: %d", got)
 	}
 	rs := rg.receipts(t)
 	if d := rs[len(rs)-1]; d.Event != EventDone || d.Refund || d.OK == nil || *d.OK {
 		t.Fatalf("the timed-out done line: %+v", d)
+	}
+}
+
+func TestFlushKeepsCountsItCouldNotWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.log")
+	l, err := OpenLog(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Count(ReasonUnauthenticated, "")
+	l.Count(ReasonUnknownCaller, strings.Repeat("ab", 33))
+	f := l.f
+	l.f, _ = os.Open(path) // read-only: the append fails
+	if err := l.Flush(); err == nil {
+		t.Fatal("a flush to a log that cannot be written")
+	}
+	_ = l.f.Close()
+	l.f, l.broken = f, nil
+	if err := l.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Close()
+	rs := readReceipts(t, path)
+	if len(rs) != 1 || rs[0].Counts[ReasonUnauthenticated] != 1 || rs[0].Counts[ReasonUnknownCaller] != 1 || len(rs[0].Prefixes) != 1 {
+		t.Fatalf("receipts: %+v", rs)
 	}
 }
 
@@ -543,6 +630,9 @@ func TestGateFailsClosedWhenLogCannotBeWritten(t *testing.T) {
 	}
 }
 
+// anyCalls allows any number of calls that spend nothing.
+var anyCalls = Limits{CallsPerDay: 1 << 40}
+
 func writeLines(t *testing.T, path string, n int) {
 	t.Helper()
 	l, err := OpenLog(path, nil)
@@ -550,7 +640,7 @@ func writeLines(t *testing.T, path string, n int) {
 		t.Fatal(err)
 	}
 	for i := 0; i < n; i++ {
-		if _, err := l.Decide(Receipt{Call: "getHeight", Allow: true}, Limits{}); err != nil {
+		if _, err := l.Decide(Receipt{Call: "getHeight", Allow: true}, anyCalls); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -585,7 +675,7 @@ func TestLogChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc, err := l.Decide(Receipt{Call: "getHeight", Allow: true}, Limits{})
+	rc, err := l.Decide(Receipt{Call: "getHeight", Allow: true}, anyCalls)
 	if err != nil || rc.Seq != 4 {
 		t.Fatalf("seq %d %v", rc.Seq, err)
 	}
@@ -598,7 +688,7 @@ func TestLogRecoversACutLastLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Decide(Receipt{Call: "createAction", Caller: "c", Allow: true, Spend: 500}, Limits{SpendPerDay: 1000}); err != nil {
+	if _, err := l.Decide(Receipt{Call: "createAction", Caller: "c", Allow: true, Spend: 500}, Limits{SpendPerDay: 1000, CallsPerDay: 1 << 40}); err != nil {
 		t.Fatal(err)
 	}
 	_ = l.Close()
@@ -677,27 +767,201 @@ func TestLogRotationCarriesTheChainAndTheDay(t *testing.T) {
 	}
 }
 
+// keySet lists callers by key, with no limits.
+type keySet map[string]bool
+
+func (k keySet) Known(c *ec.PublicKey) bool          { return c != nil && k[hex.EncodeToString(c.Compressed())] }
+func (keySet) Limits(*ec.PublicKey) Limits           { return Limits{} }
+func (k keySet) add(c *ec.PrivateKey) *ec.PrivateKey { k[hexKey(c)] = true; return c }
+
 func TestSessionsBoundAndExpire(t *testing.T) {
-	s := NewSessions(2, time.Minute)
-	add := func(n string) error {
-		p := &auth.PeerSession{SessionNonce: n, PeerIdentityKey: key(t).PubKey()}
+	listed := keySet{}
+	var keys []*ec.PrivateKey
+	for i := 0; i < 3; i++ {
+		keys = append(keys, listed.add(key(t)))
+	}
+	s := NewSessions(listed, 2, time.Minute)
+	add := func(n string, k *ec.PrivateKey) error {
+		p := &auth.PeerSession{SessionNonce: n, PeerIdentityKey: k.PubKey()}
 		p.TouchLastUpdate()
 		return s.AddSession(p)
 	}
-	if add("a") != nil || add("b") != nil {
+	if add("a", keys[0]) != nil || add("b", keys[1]) != nil {
 		t.Fatal("within the bound")
 	}
-	if err := add("c"); !errors.Is(err, ErrSessionsFull) {
+	if err := add("c", keys[2]); !errors.Is(err, ErrSessionsFull) {
 		t.Fatalf("past the bound: %v", err)
 	}
 	s.Sweep(time.Now().Add(2 * time.Minute))
 	if s.Len() != 0 || s.HasSession("a") {
 		t.Fatal("idle sessions kept")
 	}
-	if add("c") != nil {
+	if add("c", keys[2]) != nil {
 		t.Fatal("after the sweep")
 	}
 	if !s.ClaimMessageNonce("c", "n1") || s.ClaimMessageNonce("c", "n1") {
 		t.Fatal("a message nonce claimed twice")
+	}
+}
+
+func TestSessionsOnlyForListedCallers(t *testing.T) {
+	listed := keySet{}
+	caller, stranger := listed.add(key(t)), key(t)
+	s := NewSessions(listed, 1000, time.Minute)
+	p := &auth.PeerSession{SessionNonce: "x", PeerIdentityKey: stranger.PubKey()}
+	if err := s.AddSession(p); !errors.Is(err, ErrSessionCaller) {
+		t.Fatalf("a stranger's session: %v", err)
+	}
+	if s.ClaimInitialRequestNonce(stranger.PubKey().ToDERHex(), "n") {
+		t.Fatal("a stranger's handshake nonce was kept")
+	}
+	if !s.ClaimInitialRequestNonce(caller.PubKey().ToDERHex(), "n") || s.ClaimInitialRequestNonce(caller.PubKey().ToDERHex(), "n") {
+		t.Fatal("a listed caller's handshake nonce")
+	}
+	// One caller holds at most MaxSessionsPerIdentity; a new one ends its
+	// least recently used.
+	for i := 0; i < MaxSessionsPerIdentity+3; i++ {
+		q := &auth.PeerSession{SessionNonce: fmt.Sprint("s", i), PeerIdentityKey: caller.PubKey(), LastUpdate: int64(i + 1)}
+		if err := s.AddSession(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.Len() != MaxSessionsPerIdentity || s.HasSession("s0") || !s.HasSession(fmt.Sprint("s", MaxSessionsPerIdentity+2)) {
+		t.Fatalf("sessions held %d", s.Len())
+	}
+}
+
+// readChain reads the rotated files in order and then the log, as one.
+func readChain(t *testing.T, path string) []byte {
+	t.Helper()
+	rotated, _ := filepath.Glob(path + ".[0-9]*")
+	var all []byte
+	for _, r := range append(rotated, path) {
+		b, err := os.ReadFile(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, b...)
+	}
+	return all
+}
+
+func TestLogRotationSurvivesACrashAtEachStep(t *testing.T) {
+	lim := Limits{SpendPerDay: 1000, CallsPerDay: 1 << 40}
+	for step := stepTmpWritten; step <= stepDirSynced; step++ {
+		path := filepath.Join(t.TempDir(), "r.log")
+		l, err := OpenLog(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.Decide(Receipt{Call: "createAction", Caller: "c", Allow: true, Spend: 600}, lim); err != nil {
+			t.Fatal(err)
+		}
+		crash := errors.New("crash")
+		rotateStep = func(n int) error {
+			if n == step {
+				return crash
+			}
+			return nil
+		}
+		err = l.Rotate()
+		rotateStep = nil
+		if !errors.Is(err, crash) {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		// After the first rename the log takes nothing more.
+		if _, err := l.Decide(Receipt{Call: "getHeight", Caller: "c", Allow: true}, lim); (err != nil) != (step >= stepOldAside) {
+			t.Fatalf("step %d: appending after the crash: %v", step, err)
+		}
+		_ = l.f.Close()
+		l, err = OpenLog(path, nil)
+		if err != nil {
+			t.Fatalf("step %d: reopen: %v", step, err)
+		}
+		if got := l.Spent("c"); got != 600 {
+			t.Fatalf("step %d: spend after the crash %d, want 600", step, got)
+		}
+		if _, err := l.Decide(Receipt{Call: "getHeight", Caller: "c", Allow: true}, lim); err != nil {
+			t.Fatalf("step %d: append after reopen: %v", step, err)
+		}
+		_ = l.Close()
+		if _, err := os.Stat(path + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("step %d: path.tmp left", step)
+		}
+		if _, err := VerifyLog(bytes.NewReader(readChain(t, path))); err != nil {
+			t.Fatalf("step %d: the chain: %v", step, err)
+		}
+	}
+}
+
+func TestLogRefusesAMissingLogBesideRotatedFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.log")
+	writeLines(t, path, 2)
+	l, err := OpenLog(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Close()
+	for name, damage := range map[string]func() error{
+		"missing": func() error { return os.Remove(path) },
+		"empty":   func() error { return os.WriteFile(path, nil, 0o600) },
+	} {
+		saved, _ := os.ReadFile(path)
+		if err := damage(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenLog(path, nil); !errors.Is(err, ErrRotation) {
+			t.Errorf("%s: %v, want ErrRotation", name, err)
+		}
+		_ = os.WriteFile(path, saved, 0o600)
+	}
+}
+
+func TestLogRotationRefusesAnOversizeCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.log")
+	l, err := OpenLog(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	l.mu.Lock()
+	l.rollDay(time.Now().UTC())
+	for i := 0; i < 20000; i++ {
+		l.spent[fmt.Sprintf("%066d", i)] = 1
+	}
+	l.mu.Unlock()
+	if err := l.Rotate(); err == nil {
+		t.Fatal("an oversize checkpoint was written")
+	}
+	if _, err := l.Decide(Receipt{Call: "getHeight", Caller: "c", Allow: true}, anyCalls); err != nil {
+		t.Fatalf("the log after a refused rotation: %v", err)
+	}
+	if rotated, _ := filepath.Glob(path + ".*"); len(rotated) != 0 {
+		t.Fatalf("files left: %v", rotated)
+	}
+}
+
+func TestLogRotationDropsEarlierDaysPending(t *testing.T) {
+	day := time.Now().UTC()
+	clock := func() time.Time { return day }
+	path := filepath.Join(t.TempDir(), "r.log")
+	l, err := OpenLog(path, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Decide(Receipt{Call: "createAction", Caller: "c", Allow: true, Spend: 100}, Limits{SpendPerDay: 1000, CallsPerDay: 1 << 40}); err != nil {
+		t.Fatal(err)
+	}
+	day = day.Add(48 * time.Hour)
+	if err := l.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Close()
+	rs := readReceipts(t, path)
+	if len(rs) != 1 || rs[0].Checkpoint == nil || len(rs[0].Checkpoint.Pending) != 0 {
+		t.Fatalf("checkpoint: %+v", rs[0].Checkpoint)
 	}
 }
