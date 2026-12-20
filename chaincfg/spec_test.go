@@ -93,3 +93,35 @@ func TestFees(t *testing.T) {
 		t.Fatalf("live policy %+v", v.FeeSource)
 	}
 }
+
+// R203: a source that serves header fields is held to the configuration's
+// network, not the mainnet its kind implies, so a regtest or testnet chain
+// does not meet the mainnet proof-of-work floor. A bridge's /v1 checks each
+// header against its own target and carries no network; WhatsOnChain names
+// its own and must agree.
+func TestHeadersHeldToTheNetwork(t *testing.T) {
+	for _, n := range []string{"main", "test", "regtest"} {
+		for _, h := range []string{"chaintracks:http://h:8090/chaintracks/v2", "arcade:http://h:3011", "bhs:http://h:8080", "wallet:http://h:3321"} {
+			v, err := Open(Spec{Network: n, Chain: "asset:http://n", Settle: "rpc:http://n", Headers: h})
+			if err != nil {
+				t.Fatalf("%s %s: %v", n, h, err)
+			}
+			if v.Headers.Network != n {
+				t.Errorf("%s %s: header client on network %q", n, h, v.Headers.Network)
+			}
+		}
+		v, err := Open(Spec{Network: n, Chain: "asset:http://n", Settle: "rpc:http://n", Headers: "http://h:8090"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.Headers.Network != "" {
+			t.Errorf("%s: a bridge's /v1 took network %q", n, v.Headers.Network)
+		}
+	}
+	if _, err := Open(Spec{Network: "test", Headers: "woc:test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Spec{Network: "test", Headers: "woc:main"}).Check(); err == nil {
+		t.Error("woc:main headers on testnet accepted")
+	}
+}

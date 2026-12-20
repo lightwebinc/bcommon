@@ -173,8 +173,12 @@ func (s Spec) Check() error {
 	if err != nil {
 		return err
 	}
-	if _, err := headers.NewSource(hs); err != nil {
+	hc, err := headers.NewSource(hs)
+	if err != nil {
 		return fmt.Errorf("headers: %w", err)
+	}
+	if hc.Kind == headers.WhatsOnChain && hc.Network != s.Network {
+		return fmt.Errorf("%w: headers %s on network %s: WhatsOnChain's network must be the configuration's", ErrSpec, hs, s.Network)
 	}
 	_, err = s.feeSource(ss)
 	return err
@@ -266,6 +270,14 @@ func Open(s Spec) (*View, error) {
 	hc, err := headers.NewSource(hs)
 	if err != nil {
 		return nil, fmt.Errorf("headers: %w", err)
+	}
+	// A source that serves header fields is held to the configuration's
+	// network: chaintracks, bhs, arcade and wallet imply mainnet, so a test
+	// or regtest chain would otherwise meet the mainnet proof-of-work floor
+	// and every proof would be refused. A bridge's /v1 (Native) checks each
+	// header against its own target and needs no network.
+	if hc.Kind != headers.Native {
+		hc.Network = s.Network
 	}
 	hc.Token = s.HeadersToken
 	if s.Client != nil {
