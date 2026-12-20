@@ -33,8 +33,8 @@ unit answers a name from anyone reading the zone.
 
 A label keeps its row once an application has published a binding of it on
 a chain that is kept. A change of fields is a new version: a new row, never
-an edit. A label is lower-case letters and digits, a letter first, at most
-15. Registering one is a change to this table and to `binding.go` in one
+an edit. A label is 1 to 15 lower-case letters, no digit, so the version
+after it reads one way. Registering one is a change to this table and to `binding.go` in one
 pull request, checked against every row.
 
 | Label | Version | Fields, in order | Renders to | Owner |
