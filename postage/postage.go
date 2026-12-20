@@ -63,7 +63,9 @@ type Seen interface {
 	// Lookup reports the carrier recorded on a stamp, if any.
 	Lookup(o Outpoint) (carrier [32]byte, ok bool)
 	// Add records a carrier accepted on a stamp whose sheet was mined at
-	// height.
+	// height. It refuses, with ErrBelowFloor, a height below the floor at
+	// the moment of the record, so a prune between the Verifier's floor
+	// check and its record cannot admit a stamp it has forgotten.
 	Add(o Outpoint, carrier [32]byte, height uint32) error
 	// Sync makes every record added so far durable.
 	Sync() error
@@ -388,7 +390,10 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 		v.mu.Lock()
 		code, why := v.used(op, txid, height, where, true)
 		if code == "" {
-			if err := v.Policy.Seen.Add(op, txid, height); err != nil {
+			switch err := v.Policy.Seen.Add(op, txid, height); {
+			case errors.Is(err, ErrBelowFloor):
+				code, why = verify.RefusedStale, fmt.Sprintf("the sheet was mined at height %d, below the floor this door's record of stamps used was just cleared to", height)
+			case err != nil:
 				code, why = verify.Error, fmt.Sprintf("the record of stamps used could not take %s: %v", where, err)
 			}
 		}
