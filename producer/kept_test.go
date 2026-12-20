@@ -13,8 +13,8 @@ import (
 )
 
 // Every use of a kept transaction gets the same object, rebuilt once; a
-// proof collected during the run reaches that object; a failed load is not
-// remembered.
+// proof collected during the run reaches every later use, and the copy
+// already handed out is not written; a failed load is not remembered.
 func TestKeptHandsOutOneCopy(t *testing.T) {
 	parent := coinFor(&script.Script{script.OpTRUE}, 10, 0x71)
 	tx := transaction.NewTransaction()
@@ -55,8 +55,15 @@ func TestKeptHandsOutOneCopy(t *testing.T) {
 
 	mp := proofAt(tx.TxID(), 95)
 	k.Prove(id, mp)
-	if a.MerklePath != mp {
-		t.Fatal("the proof did not reach the copy handed out")
+	if a.MerklePath != nil {
+		t.Fatal("Prove wrote the copy already handed out")
+	}
+	c, err := k.Tx(id)
+	if err != nil || c.MerklePath != mp || c.TxID().String() != id || loads != 3 {
+		t.Fatalf("the proof did not reach the next use: proof %v, loads %d, %v", c.MerklePath == mp, loads, err)
+	}
+	if d, _ := k.Tx(id); d != c {
+		t.Fatal("two copies after the proof")
 	}
 	k.Prove("never loaded", mp) // nothing to reach, and no load
 	if loads != 3 {
@@ -78,8 +85,10 @@ func TestKeptHandsOutOneCopy(t *testing.T) {
 }
 
 // Kept is asked by several spends at once (an application's tree kinds
-// each spend under a lock of their own): every caller gets the one copy,
-// and the race detector finds no unguarded access.
+// each spend under a lock of their own), and proofs land while copies are
+// read: every caller gets the one copy until a proof, every copy ends
+// proven, and the race detector finds no unguarded access, in Kept or in a
+// copy handed out.
 func TestKeptConcurrent(t *testing.T) {
 	var txs []*transaction.Transaction
 	byID := map[string][2]string{}
@@ -102,6 +111,7 @@ func TestKeptConcurrent(t *testing.T) {
 		}
 		return funding.Rebuild(b[0], "", b[1])
 	}}
+	// Every caller first takes every copy: one copy each.
 	got := make([][]*transaction.Transaction, 16)
 	var wg sync.WaitGroup
 	for g := range got {
@@ -112,7 +122,6 @@ func TestKeptConcurrent(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				k.Prove(tx.TxID().String(), nil)
 				got[g] = append(got[g], c)
 			}
 		})
@@ -123,6 +132,34 @@ func TestKeptConcurrent(t *testing.T) {
 			if got[g][i] != got[0][i] {
 				t.Fatalf("caller %d got another copy of transaction %d", g, i)
 			}
+		}
+	}
+	// Then readers walk the copies they hold, and ask again, while the
+	// proofs land.
+	for g := range 8 {
+		wg.Go(func() {
+			for i, tx := range txs {
+				held := got[g][i]
+				_ = held.MerklePath
+				_ = held.Hex()
+				c, err := k.Tx(tx.TxID().String())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = c.MerklePath
+				_ = c.TxID()
+			}
+		})
+	}
+	for _, tx := range txs {
+		wg.Go(func() { k.Prove(tx.TxID().String(), proofAt(tx.TxID(), 95)) })
+	}
+	wg.Wait()
+	for i, tx := range txs {
+		c, err := k.Tx(tx.TxID().String())
+		if err != nil || c.MerklePath == nil || got[0][i].MerklePath != nil {
+			t.Fatalf("transaction %d: proven %v, held copy written %v, %v", i, c != nil && c.MerklePath != nil, got[0][i].MerklePath != nil, err)
 		}
 	}
 }
