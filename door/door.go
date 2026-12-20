@@ -153,7 +153,7 @@ type Door struct {
 	perKey  map[string]int
 	grants  map[grantKey]grant
 	pending map[[32]byte]pending
-	saveErr error // the last save of Config.Grants, nil once one works
+	saveErr error  // the last save of Config.Grants, nil once one works
 	gen     uint64 // grants changed: a save of an older one is skipped
 
 	saveMu sync.Mutex // one save at a time, outside mu
