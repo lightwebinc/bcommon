@@ -69,8 +69,9 @@ type Config struct {
 	// set: it is what makes a stamp single use. For a door that must not
 	// let a stamp be used twice across a restart, it is a postage.Log,
 	// synced by Sync. Any other Seen must refuse, inside Add, a height below
-	// its floor (postage.ErrBelowFloor), or a prune can admit a stamp twice. Admit is called with the receiver's lock held, so its
-	// header source should answer the tip from memory.
+	// its floor (postage.ErrBelowFloor), or a prune can admit a stamp
+	// twice. Admit is called with the receiver's lock held, so its header
+	// source should answer the tip from memory.
 	Verifier *postage.Verifier
 	// Door is the door's identity key, D.
 	Door *ec.PublicKey
@@ -92,6 +93,12 @@ type Config struct {
 	// Sync, when set, makes the record of stamps used durable before a
 	// stamp is granted (postage.Log.Sync).
 	Sync func() error
+	// Grants, when set, is a file that keeps the grants across a restart:
+	// rewritten whole, and replaced, on each new grant, and read by New,
+	// which keeps the grants whose period has not ended. Without it a
+	// restart forgets the grants, and a sender pays a fresh stamp for each
+	// topic it bought, since its carrier's stamp is recorded as used.
+	Grants string
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 }
@@ -124,9 +131,10 @@ type pending struct {
 
 // Door holds a hop's sheets and grants. It is safe for concurrent use.
 //
-// Grants are held in memory only: after a restart a sender presents a
-// fresh stamp for each topic it buys, since the record of stamps used
-// survives (a postage.Log) and the grants do not.
+// Grants are held in memory, and in Config.Grants when set. Without that
+// file, after a restart a sender presents a fresh stamp for each topic it
+// buys, since the record of stamps used survives (a postage.Log) and the
+// grants do not.
 type Door struct {
 	cfg     Config
 	profile postage.Profile
@@ -138,6 +146,7 @@ type Door struct {
 	perKey  map[string]int
 	grants  map[grantKey]grant
 	pending map[[32]byte]pending
+	saveErr error // the last save of Config.Grants, nil once one works
 }
 
 // New is a door under cfg.
@@ -169,6 +178,13 @@ func New(cfg Config) (*Door, error) {
 	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
 		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{}}
 	copy(d.door[:], cfg.Door.Compressed())
+	if cfg.Grants != "" {
+		gs, err := loadGrants(cfg.Grants, cfg.Now())
+		if err != nil {
+			return nil, err
+		}
+		d.grants = gs
+	}
 	t := cfg.Terms
 	if t.Door == ([33]byte{}) {
 		t.Door = d.door
@@ -373,6 +389,7 @@ func (d *Door) Admit(principal string, key []byte, topic [32]byte, proof []byte)
 	}
 	d.mu.Lock()
 	d.grants[gk] = ng
+	d.save()
 	d.mu.Unlock()
 	return d.standing(ng, now)
 }
@@ -399,6 +416,7 @@ func (d *Door) retry(gk grantKey, txid [32]byte, key string, now time.Time) (Sta
 	d.mu.Lock()
 	delete(d.pending, txid)
 	d.grants[gk] = p.g
+	d.save()
 	d.mu.Unlock()
 	return d.standing(p.g, now), true
 }
