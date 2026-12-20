@@ -77,6 +77,10 @@ an edit.
   that is asked for permissions registers its label here with its other
   names, and its own specification fixes the actions and resources it reads
   under that label.
+- **Binding labels** are the `_<label>` a service is bound under in a
+  zone's record set (`_bweb.www TXT "v=bweb1 site=..."`). Their own
+  registry, with each label's fields, is [bindings.md](bindings.md) and
+  package `binding`: a label is registered there, never only here.
 - **Borrowed protocols** are protocols another specification defines and an
   application uses as written, such as a BRC's own derivation. They are not
   the application's and are not registered to it; a note under the
@@ -448,11 +452,11 @@ outcome records on carriers.
 | Protocol | `[1, "bweb origin"]` | Every bweb derivation (counterparty anyone) and a host's fund key |
 | Key ids | `site`, `site-chain`, `terms`, `hosting`, `serve`, `outcome`, `fund` | The site token, the tree that pays for a chain's first token, a server's terms, a hosting offer, a serving advertisement, an outcome record, the fund key |
 | Tags | `bw` `0x01` to `0x05` | Site token, funding-tree output, hosting output, serving advertisement, terms |
-| Record magic | `bws` `0x01`, `bwt` `0x01`, `bwa` `0x01`, `bwo` `0x01` | Site record, terms, advertisement, outcome |
+| Record magic | `bws` `0x01`, `bws` `0x02`, `bwt` `0x01`, `bwa` `0x01`, `bwo` `0x01` | Site record (version 2: names as hashes, redirect rules), terms, advertisement, outcome |
 | Topics | `tm_bweb_<id>` | One site's topic; `<id>` is the first 56 lowercase hex digits of the site id |
 | Lookup service | `ls_bweb` | Lookup service for every site on a host |
 | Basket | `bweb fund` | A host's wallet basket |
-| Domain strings | `bweb site id v1`, `bweb terms v1`, `bweb abuse report v1`, `bweb abuse action v1` | Hashed into a site id and into a race's commitment; signed in an abuse report and in a desk's action |
+| Domain strings | `bweb site id v1`, `bweb terms v1`, `bweb abuse report v1`, `bweb abuse action v1`, `bweb site name v1` | Hashed into a site id and into a race's commitment; signed in an abuse report and in a desk's action; `bweb site name v1` hashed with the site id and a host name into the name hashes of a version 2 site record |
 | Permission service label | `bweb` | `bweb/write/<site id>`: publish to the site (borg policy) |
 
 The prefix `bw` is registered to bweb. `0x61`, `0x6f`, `0x73` and `0x74` are
