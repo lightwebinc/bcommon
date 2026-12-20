@@ -413,8 +413,8 @@ so a test of that case does not call `Mine` afterwards.
 ### `bwallet.Profile`
 
 Required, with no default. `Profile.Validate` names the first field missing
-or unusable, and `Create`, `Open`, `OpenIdentity` and `OpenPool` call it
-before touching the disk.
+or unusable, and `Create`, `Open`, `OpenIdentity`, `FromKey` and `OpenPool`
+call it before touching the disk.
 
 | Field | |
 |---|---|
@@ -432,7 +432,10 @@ empty. The directory is mode 0700 and holds `identity.json` (the root key as
 WIF) and `wallet.json` (the spendable outputs), both 0600 and both written
 atomically. `OpenIdentity(path, pool, profile)` opens a second identity
 file that shares the primary's pool, for a key rotation; pass the primary's
-profile. `OpenPool(dir, profile)` opens the coin without an identity, for a
+profile. `FromKey(key, pool, profile)` is the same over a key the caller
+holds in memory and never writes (a context key from `contextkey`): it
+takes a payment to that key into the shared pool, and spends what it took.
+`OpenPool(dir, profile)` opens the coin without an identity, for a
 directory whose key lives in a wire wallet.
 
 ### `bwallet.Embedded` and `bwallet.Signer`
