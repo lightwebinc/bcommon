@@ -66,6 +66,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
@@ -192,16 +193,27 @@ func (p Proofs) spends() nodeapi.SpendSource {
 // next fee) can be needed in more than one place in one run. Two copies of
 // it, one that carries its ancestry and one that does not, would leave a
 // BEEF built from both depending on which copy it merged first. Every place
-// asks Kept, so every place gets the same object, and a proof collected
-// during the run reaches that object too.
+// asks Kept, so every place gets the same object. A proof collected during
+// the run is carried by the copy every later call gets.
 //
-// The zero value is usable once Load is set.
+// A copy handed out is never written again: a caller may be reading it (a
+// BEEF being built under the caller's own lock) while another proves it,
+// so Prove swaps in a shallow copy carrying the proof. A transaction built
+// from the copy handed out before the proof carries the ancestry instead,
+// which is valid and larger.
+//
+// The zero value is usable once Load is set. It is safe for concurrent
+// use: an application spends trees of several kinds at once (each under a
+// lock of its own) and every spend asks the one Kept.
 type Kept struct {
 	// Load rebuilds a transaction the application keeps from its own state,
 	// usually with funding.Rebuild. Its error is returned as it is, so it is
-	// also how the application words "not one of mine".
+	// also how the application words "not one of mine". It is called
+	// without Kept's lock held, and may be called for one txid by two
+	// callers at once: the first copy stored is the one both get.
 	Load func(txid string) (*transaction.Transaction, error)
 
+	mu  sync.Mutex
 	txs map[string]*transaction.Transaction
 }
 
@@ -212,7 +224,10 @@ func (k *Kept) Tx(txid string) (*transaction.Transaction, error) {
 	if k == nil {
 		return nil, fmt.Errorf("producer: no kept transactions, so none is %s", txid)
 	}
-	if tx, ok := k.txs[txid]; ok {
+	k.mu.Lock()
+	tx, ok := k.txs[txid]
+	k.mu.Unlock()
+	if ok {
 		return tx, nil
 	}
 	if k.Load == nil {
@@ -229,6 +244,12 @@ func (k *Kept) Tx(txid string) (*transaction.Transaction, error) {
 	// a sibling leaf as a transaction id too: the copy handed out carries
 	// the minimal path, as the hosts take it.
 	tx.MerklePath = minimalProof(tx.MerklePath, tx)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if had, ok := k.txs[txid]; ok {
+		// Another caller loaded it meanwhile: its copy is the one.
+		return had, nil
+	}
 	if k.txs == nil {
 		k.txs = map[string]*transaction.Transaction{}
 	}
@@ -236,14 +257,20 @@ func (k *Kept) Tx(txid string) (*transaction.Transaction, error) {
 	return tx, nil
 }
 
-// Prove gives the copy of txid already handed out, if there is one, its
-// proof, so a transaction being built that holds it stops its BEEF at the
-// proof rather than carrying the ancestry. A nil Kept holds nothing.
+// Prove gives txid, if a copy of it was handed out, its proof: every later
+// Tx gets a shallow copy that carries it, so a transaction built from then
+// on stops its BEEF at the proof rather than carrying the ancestry. The
+// copy already handed out is left as it is (see Kept). A nil Kept holds
+// nothing.
 func (k *Kept) Prove(txid string, mp *transaction.MerklePath) {
 	if k == nil {
 		return
 	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if tx, ok := k.txs[txid]; ok {
-		tx.MerklePath = minimalProof(mp, tx)
+		proven := *tx
+		proven.MerklePath = minimalProof(mp, &proven)
+		k.txs[txid] = &proven
 	}
 }

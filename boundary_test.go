@@ -513,8 +513,10 @@ func TestTermsafeImportsOnlyTheStandardLibrary(t *testing.T) {
 // wallet's loopback rule; homelock is two files in a directory and the
 // standard library; groupseal is one ECDH, one HKDF and one GCM;
 // interestsig is one BRC-77 signature over the SDK alone, which the edge and
-// the relay link and nothing else of this module; bstoreclient is one
-// signed HTTP request to a bstore gateway over the standard library alone.
+// the relay link and nothing else of this module; walletgate is the wallet
+// gate's decision and receipt, over the wire's call names and nothing else;
+// bstoreclient is one signed HTTP request to a bstore gateway over the
+// standard library alone.
 var layers = map[string]struct {
 	module []string
 	tests  []string
@@ -544,6 +546,7 @@ var layers = map[string]struct {
 	"jsonwallet":   {module: []string{"wirewallet"}, tests: []string{"contextkey"}, sdk: true},
 	"homelock":     {},
 	"interestsig":  {sdk: true},
+	"walletgate":   {module: []string{"wirewallet"}, sdk: true},
 }
 
 // testOnly are the packages that exist for tests and local trials. No

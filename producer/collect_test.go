@@ -104,8 +104,11 @@ func TestCollectRecordsAndRepublishesAProof(t *testing.T) {
 	if proven != 1 || saves != 1 || p.st.cur.Height != 701 || p.st.cur.BeefHex != "" {
 		t.Fatalf("proven %d saves %d state %+v", proven, saves, p.st.cur)
 	}
-	if handedOut.MerklePath == nil || handedOut.MerklePath.BlockHeight != 701 {
-		t.Fatal("the copy handed out did not get the proof")
+	if handedOut.MerklePath != nil {
+		t.Fatal("the proof was written into the copy already handed out")
+	}
+	if next, err := p.tr.Payer.Kept.Tx(treeID); err != nil || next.MerklePath == nil || next.MerklePath.BlockHeight != 701 {
+		t.Fatalf("the next use did not get the proof: %v", err)
 	}
 	want := []string{
 		"funding tree " + treeID + ": mined at height 701",

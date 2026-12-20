@@ -5,6 +5,11 @@
 // The wire is what a service wallet serves: one serializer on both ends.
 // The JSON form of the same interface, which a desktop wallet application
 // serves, is package jsonwallet.
+//
+// The plain wire is loopback only (Dial). A wallet on another machine is
+// reached through its gate (DialAuth): TLS with a pinned P-384 key, and
+// BRC-103 mutual authentication inside it, so each call is signed by a
+// caller key the gate's policy names and each answer by the wallet.
 package wirewallet
 
 import (
@@ -26,7 +31,7 @@ import (
 // ErrNotLoopback refuses a wallet that is not on this machine. The wire
 // carries no authentication and no confidentiality, so a wallet reachable
 // over a network is a key-use oracle for anyone who can reach it.
-var ErrNotLoopback = errors.New("wirewallet: the wallet URL must be loopback; tunnel a remote wallet rather than exposing it")
+var ErrNotLoopback = errors.New("wirewallet: the wallet URL must be loopback; reach a remote wallet through its gate (auth+https) or a tunnel")
 
 // CheckURL accepts an http URL whose host is a loopback address or
 // "localhost". Anything else is ErrNotLoopback.
@@ -55,7 +60,12 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 	if err := CheckURL(base); err != nil {
 		return nil, err
 	}
-	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{Timeout: timeout})
+	// A redirect is not followed: a 307 or 308 would send the call's
+	// arguments on to wherever the answer pointed.
+	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{
+		Timeout: timeout, Transport: NewTransport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	})
 	return &substrates.WalletWireTransceiver{Wire: wire}, nil
 }
 
@@ -104,6 +114,12 @@ var callByName = map[string]substrates.Call{
 	"getHeaderForHeight":           substrates.CallGetHeaderForHeight,
 	"getNetwork":                   substrates.CallGetNetwork,
 	"getVersion":                   substrates.CallGetVersion,
+}
+
+// CallNamed answers the call code of a call's HTTP wire name.
+func CallNamed(name string) (substrates.Call, bool) {
+	c, ok := callByName[name]
+	return c, ok
 }
 
 // Serve is the other end of the wire: an HTTP handler that routes the SDK
