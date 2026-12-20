@@ -157,6 +157,7 @@ assigned here).
 | Topics | `tm_log_<name>_<suffix>` | One topic per log stream; `<suffix>` is 10 random lowercase letters chosen when the stream is created |
 | Lookup service | `ls_log` | Lookup service for log streams |
 | Baskets | `blogs fund`, `blogs batch funding`, `blogs anchor`, `blogs kill tombstone` | Wallet baskets |
+| Context label | `blogs/stream/<stream>` | The context key ([context-keys.md](context-keys.md)) a stream made from blogs v0.10.0 on is produced under: its records, trees, anchors and sweeps (blogs `docs/spec.md` section 6.1) |
 
 blogs owns the `tm_log_` topic namespace: no other application names a
 topic that starts with it. A stream's topic carries entropy under the rule
@@ -183,6 +184,7 @@ assigned here).
 | Lookup service | `ls_bbox` | Lookup service for every office on a host |
 | Host route | `<base>/ls_bbox/terms` | The host terms document for priced questions |
 | Basket | `bbox fund` | Wallet basket (the only one bbox uses) |
+| Context labels | `bbox/office/<office>`, `bbox/from/<recipient key, compressed, hex>` | The context keys ([context-keys.md](context-keys.md)) of an office, which its owner receives and acknowledges as, and of a relationship, which a sender writes to one recipient from (bbox `docs/spec.md` section 6.5) |
 
 The Go form of these values and of bbox's records is bcommon's `boxrec`
 package, so that another application writes to an office with the same
