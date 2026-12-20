@@ -32,11 +32,19 @@ func (d *Door) GrantsErr() error {
 	return d.saveErr
 }
 
-// save writes the grants to Config.Grants. The caller holds d.mu.
-func (d *Door) save() {
+// grantsSnap is the grants at one change, to be saved outside d.mu.
+type grantsSnap struct {
+	gen  uint64
+	recs []grantRecord
+}
+
+// snapshot copies the grants that have not ended, for save. The caller
+// holds d.mu.
+func (d *Door) snapshot() *grantsSnap {
 	if d.cfg.Grants == "" {
-		return
+		return nil
 	}
+	d.gen++
 	now := d.cfg.Now()
 	recs := make([]grantRecord, 0, len(d.grants))
 	for gk, g := range d.grants {
@@ -49,7 +57,30 @@ func (d *Door) save() {
 			Sheet: g.sheet.String(), Until: g.until.UnixNano(),
 		})
 	}
-	d.saveErr = writeGrants(d.cfg.Grants, recs)
+	return &grantsSnap{gen: d.gen, recs: recs}
+}
+
+// save writes a snapshot to Config.Grants, unless a later one is already
+// written, and reports a failure to OnGrantsError.
+func (d *Door) save(s *grantsSnap) {
+	if s == nil {
+		return
+	}
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+	if s.gen <= d.saved {
+		return
+	}
+	err := writeGrants(d.cfg.Grants, s.recs)
+	if err == nil {
+		d.saved = s.gen
+	}
+	d.mu.Lock()
+	d.saveErr = err
+	d.mu.Unlock()
+	if err != nil && d.cfg.OnGrantsError != nil {
+		d.cfg.OnGrantsError(err)
+	}
 }
 
 func writeGrants(path string, recs []grantRecord) error {
@@ -63,7 +94,11 @@ func writeGrants(path string, recs []grantRecord) error {
 		return err
 	}
 	tmp := f.Name()
-	defer func() { _ = os.Remove(tmp) }()
+	defer func() {
+		if tmp != "" {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
 		return err
@@ -78,6 +113,7 @@ func writeGrants(path string, recs []grantRecord) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
+	tmp = ""
 	if d, err := os.Open(dir); err == nil {
 		err = d.Sync()
 		_ = d.Close()
@@ -87,8 +123,9 @@ func writeGrants(path string, recs []grantRecord) error {
 }
 
 // loadGrants reads Config.Grants: the grants whose period has not ended
-// at now. A file that is not there holds none.
-func loadGrants(path string, now time.Time) (map[grantKey]grant, error) {
+// at now, none longer than period from now. A file that is not there
+// holds none.
+func loadGrants(path string, now time.Time, period time.Duration) (map[grantKey]grant, error) {
 	out := map[grantKey]grant{}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -105,6 +142,9 @@ func loadGrants(path string, now time.Time) (map[grantKey]grant, error) {
 		until := time.Unix(0, r.Until)
 		if !now.Before(until) {
 			continue
+		}
+		if limit := now.Add(period); until.After(limit) {
+			until = limit
 		}
 		topic, e1 := hex.DecodeString(r.Topic)
 		key, e2 := hex.DecodeString(r.Key)

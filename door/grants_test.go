@@ -61,6 +61,12 @@ func TestGrantsAcrossRestart(t *testing.T) {
 		if got := d2.Admit("p", kb, A, nil); got != door.StatusOK || d2.Live("p") != 1 {
 			t.Fatalf("a refresh after a restart: %#x, live %d", got, d2.Live("p"))
 		}
+		if got := d2.Admit("p", key(0x50).PubKey().Compressed(), A, nil); got != door.StatusProofRequired {
+			t.Fatalf("a refresh under another key after a restart: %#x", got)
+		}
+		if got := d2.Admit("q", kb, A, pa); got != door.StatusProofRefused {
+			t.Fatalf("the same carrier for another principal after a restart: %#x", got)
+		}
 
 		// Past the period, a restart loads nothing.
 		r.clock = r.clock.Add(time.Hour)
@@ -78,5 +84,26 @@ func TestGrantsAcrossRestart(t *testing.T) {
 		if _, err := door.New(cfg); err == nil {
 			t.Fatal("a grants file that does not parse was taken")
 		}
+	}
+}
+
+// TestGrantsSaveFailure: a grant that cannot be saved still holds, and the
+// failure is heard.
+func TestGrantsSaveFailure(t *testing.T) {
+	var heard []error
+	r := newRig(t, 0, func(c *door.Config) {
+		c.Grants = filepath.Join(t.TempDir(), "no such dir", "grants")
+		c.OnGrantsError = func(err error) { heard = append(heard, err) }
+	})
+	sheet, proof, kid := r.sheet(1, 1, 290)
+	k := r.minter.PubKey()
+	if got := r.d.Object("p", k.Compressed(), door.ObjectSheet, proof); got != door.StatusOK {
+		t.Fatalf("Object: %#x", got)
+	}
+	if got := r.d.Admit("p", k.Compressed(), topicOf(0xa), r.stamp(sheet, kid, 0, 0xa, r.doorKey.PubKey(), k, 0)); got != door.StatusOK {
+		t.Fatalf("stamp: %#x", got)
+	}
+	if len(heard) != 1 || r.d.GrantsErr() == nil || r.d.Live("p") != 1 {
+		t.Fatalf("heard %v, GrantsErr %v, live %d", heard, r.d.GrantsErr(), r.d.Live("p"))
 	}
 }

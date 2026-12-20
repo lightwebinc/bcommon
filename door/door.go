@@ -98,7 +98,14 @@ type Config struct {
 	// which keeps the grants whose period has not ended. Without it a
 	// restart forgets the grants, and a sender pays a fresh stamp for each
 	// topic it bought, since its carrier's stamp is recorded as used.
+	// Each door needs its own file. A file that does not parse stops New:
+	// an operator looks, rather than every sender paying again. A save
+	// costs a rewrite and two fsyncs per new grant, on the Admit call,
+	// as Sync does.
 	Grants string
+	// OnGrantsError, when set, hears each failed save of Grants: the grant
+	// holds, but a restart would forget it and its sender would pay again.
+	OnGrantsError func(error)
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 }
@@ -147,6 +154,10 @@ type Door struct {
 	grants  map[grantKey]grant
 	pending map[[32]byte]pending
 	saveErr error // the last save of Config.Grants, nil once one works
+	gen     uint64 // grants changed: a save of an older one is skipped
+
+	saveMu sync.Mutex // one save at a time, outside mu
+	saved  uint64     // the gen last written
 }
 
 // New is a door under cfg.
@@ -179,7 +190,7 @@ func New(cfg Config) (*Door, error) {
 		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{}}
 	copy(d.door[:], cfg.Door.Compressed())
 	if cfg.Grants != "" {
-		gs, err := loadGrants(cfg.Grants, cfg.Now())
+		gs, err := loadGrants(cfg.Grants, cfg.Now(), cfg.Period)
 		if err != nil {
 			return nil, err
 		}
@@ -389,8 +400,9 @@ func (d *Door) Admit(principal string, key []byte, topic [32]byte, proof []byte)
 	}
 	d.mu.Lock()
 	d.grants[gk] = ng
-	d.save()
+	snap := d.snapshot()
 	d.mu.Unlock()
+	d.save(snap)
 	return d.standing(ng, now)
 }
 
@@ -416,8 +428,9 @@ func (d *Door) retry(gk grantKey, txid [32]byte, key string, now time.Time) (Sta
 	d.mu.Lock()
 	delete(d.pending, txid)
 	d.grants[gk] = p.g
-	d.save()
+	snap := d.snapshot()
 	d.mu.Unlock()
+	d.save(snap)
 	return d.standing(p.g, now), true
 }
 
