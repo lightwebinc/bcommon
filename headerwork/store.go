@@ -98,8 +98,8 @@ var maxHeadersFile int64 = 256 << 20
 // of chainhash) or "HEIGHT HEADER" lines (the whole 80-byte header in wire
 // order, 160 hex characters, which also registers its root) into a header
 // store. Blank lines and lines starting with # are skipped. A second line
-// for a height is refused: the store would keep the last root but, after a
-// root line, the earlier whole header, trusting two blocks at one height.
+// for a height is refused: a file names one block at a height. A file over
+// the size bound is refused whole.
 func Load(path string) (*Store, error) {
 	f, err := os.Open(path)
 	if err != nil {

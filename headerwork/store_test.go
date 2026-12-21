@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/block"
@@ -164,6 +165,28 @@ func TestLoad(t *testing.T) {
 	maxHeadersFile = int64(len(good)) - 1
 	if st, err := Load(write(good)); err == nil || st != nil {
 		t.Fatalf("a file past the bound loaded: %v", err)
+	}
+	// A stream has no size to read first: it is refused once it runs past
+	// the bound, and taken when it ends on it.
+	pipe := func(body string) string {
+		p := filepath.Join(t.TempDir(), "fifo")
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Skip(err)
+		}
+		go func() {
+			if f, err := os.OpenFile(p, os.O_WRONLY, 0); err == nil {
+				_, _ = f.WriteString(body)
+				_ = f.Close()
+			}
+		}()
+		return p
+	}
+	if st, err := Load(pipe(good)); err == nil || st != nil {
+		t.Fatalf("a stream past the bound loaded: %v", err)
+	}
+	maxHeadersFile = int64(len(good))
+	if _, err := Load(pipe(good)); err != nil {
+		t.Fatalf("a stream of exactly the bound: %v", err)
 	}
 	maxHeadersFile = 1 << 20
 	long := "# " + strings.Repeat("x", 70<<10) + "\n10 " + root.String() + "\n"

@@ -118,6 +118,10 @@ func TestGrindTargetCancelled(t *testing.T) {
 	if _, err := GrindTarget(context.Background(), nil, zeroBitsTarget(1), 1); err == nil {
 		t.Fatal("nil header accepted")
 	}
+	//nolint:staticcheck // a nil context is the case under test
+	if _, err := GrindTarget(nil, h, zeroBitsTarget(1), 1); err == nil {
+		t.Fatal("nil context accepted")
+	}
 	if _, err := Grind(nil, 1); err == nil {
 		t.Fatal("Grind took a nil header")
 	}
