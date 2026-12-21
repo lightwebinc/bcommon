@@ -167,8 +167,8 @@ func hosts(t hostKit) (*hostVector, error) {
 			pol: postagePolicy{MinValue: postageStampSats, MaxAge: 100, Seen: &postageSeen{Entries: []postageSeenEntry{}}}},
 		{name: "pass with an end", code: "VERIFIED", vout: 2, payload: payload(minter.PubKey().Compressed(), kid, 1, 4102444799)},
 
-		{name: "payload one byte long", step: 4, code: "REFUSED-DECODE", vout: 0, payload: append(bytes.Clone(mine0), 0)},
-		{name: "payload version 2", step: 4, code: "REFUSED-DECODE", vout: 0, payload: payload(minter.PubKey().Compressed(), kid, 2, 0)},
+		{name: "payload one byte long", step: 1, code: "REFUSED-DECODE", vout: 0, payload: append(bytes.Clone(mine0), 0)},
+		{name: "payload version 2", step: 1, code: "REFUSED-DECODE", vout: 0, payload: payload(minter.PubKey().Compressed(), kid, 2, 0)},
 		{name: "identity is not a key", step: 4, code: "REFUSED-DECODE", vout: 0, payload: payload(notKey, kid, 1, 0)},
 		{name: "sequence not zero", step: 2, code: "REFUSED-MINEABLE", vout: 0, payload: mine0, seq: 1},
 		{name: "high S", step: 3, code: "REFUSED-UNLOCKING", vout: 0, payload: mine0, after: highS},
@@ -232,7 +232,7 @@ func hosts(t hostKit) (*hostVector, error) {
 	if err != nil {
 		return nil, err
 	}
-	hv.Cases = append(hv.Cases, hostCase{Name: "a paid topic interest carrier is not evidence", Step: 4, ProofHex: paid, Code: "REFUSED-DECODE"})
+	hv.Cases = append(hv.Cases, hostCase{Name: "a paid topic interest carrier is not evidence", Step: 1, ProofHex: paid, Code: "REFUSED-DECODE"})
 	raw, _ := hex.DecodeString(hv.Cases[0].ProofHex)
 	hv.Cases = append(hv.Cases, hostCase{Name: "truncated", Step: 1, ProofHex: hex.EncodeToString(raw[:len(raw)-10]), Code: "REFUSED-DECODE"})
 	return hv, nil

@@ -26,32 +26,42 @@ type evKey struct {
 	topic     [32]byte
 }
 
-// hostEvidence is a host's carrier the door checked.
+// hostEvidence is a host's carrier the door checked. It lives until the
+// carrier's own NotAfter, which the door held to at most one period ahead
+// when it first checked it. So the same carrier, sent again after a
+// restart, a reorg or from a second path at once, is taken again (its
+// stamp is recorded as used by this very carrier) and still ends when it
+// would have: no state need outlive the door, and one stamp never buys
+// more than one period.
 type hostEvidence struct {
-	host  string // the host's identity key
-	topic [32]byte
-	sheet chainhash.Hash
-	until time.Time
-	raw   []byte
-	refs  int // the senders' topics that hold it
+	host   string // the host's identity key
+	topic  [32]byte
+	sheet  chainhash.Hash
+	root   chainhash.Hash
+	height uint32
+	until  time.Time
+	raw    []byte
+	refs   int // the senders' topics that hold it; at 0 it is let go
 }
-
-// A checked carrier is kept until its time ends, held or not: its stamp is
-// recorded as used here, so the same carrier sent again, after a refusal
-// for room or from another sender, is taken without a check.
 
 // Evidence takes a host's evidence for topic from the sender whose key is
 // key: a raw carrier of postage.HostProfile on a stamp of a sheet the door
 // holds (Object, ObjectSheet). The host it names need not be the sender:
-// a relay passes its hosts' evidence upward. A carrier the door already
-// checked, from this sender or another, is taken with no check, so the
-// same host's evidence that reaches the door by two paths stands on both.
-// A newer carrier of a host replaces its older one for the sender's topic.
+// a relay passes its hosts' evidence upward. The carrier must name an end
+// (NotAfter) after now and no more than one period and the renewal window
+// ahead. The same carrier from another sender, or again, is taken with no
+// second check, so a host's evidence that reaches the door by two paths
+// stands on both. Of two carriers of one host for the sender's topic, the
+// one that ends later is held.
 //
-// The answers: OK, held; PROOF-UNKNOWN, the sheet is not held (hand it
-// over), the header source could not answer, or the sender's topic or the
-// door is full; PROOF-REFUSED, the carrier does not admit the topic;
+// The answers: OK, held; PROOF-ENDING, held and ending within the renewal
+// window; PROOF-UNKNOWN, the sheet is not held (hand it over), the header
+// source could not answer, or the sender's topic, the sender or the door
+// is full; PROOF-REFUSED, the carrier does not admit the topic;
 // UNSUPPORTED, the door takes no host evidence (Config.Hosts nil).
+//
+// Evidence may be called concurrently. A carrier costs one script check
+// (postage.Verifier.CheckOn); a carrier already held costs a map lookup.
 func (d *Door) Evidence(principal string, key []byte, topic [32]byte, raw []byte) Status {
 	v := d.cfg.Hosts
 	if v == nil {
@@ -66,11 +76,10 @@ func (d *Door) Evidence(principal string, key []byte, topic [32]byte, raw []byte
 
 	d.mu.Lock()
 	if e := d.carriers[txid]; e != nil && now.Before(e.until) {
-		if e.topic != topic {
-			d.mu.Unlock()
-			return StatusProofRefused
+		st := StatusProofRefused
+		if e.topic == topic {
+			st = d.holdLocked(k, txid, e, now)
 		}
-		st := d.holdLocked(k, txid, e, now)
 		d.mu.Unlock()
 		return st
 	}
@@ -81,69 +90,72 @@ func (d *Door) Evidence(principal string, key []byte, topic [32]byte, raw []byte
 		return StatusProofRefused
 	}
 	h, err := postage.ParseHost(pk.Payload)
-	if err != nil || h.Topic != topic {
+	if err != nil || h.Topic != topic || h.NotAfter == 0 {
 		return StatusProofRefused
 	}
-	until := now.Add(d.cfg.Period)
-	if h.NotAfter != 0 {
-		end := time.Unix(int64(h.NotAfter), 0)
-		if !now.Before(end) {
-			return StatusProofRefused
-		}
-		if end.Before(until) {
-			until = end
-		}
+	until := time.Unix(int64(h.NotAfter), 0)
+	if !now.Before(until) || until.After(now.Add(d.cfg.Period+d.cfg.Renew)) {
+		return StatusProofRefused
 	}
+	host := string(h.Identity[:])
 	d.mu.Lock()
 	held := d.sheets[pk.Sheet]
-	full := !d.roomLocked(k, string(h.Identity[:]), txid, now)
+	room := d.roomLocked(k, host, txid, now)
 	d.mu.Unlock()
 	if held == nil {
 		return StatusProofUnknown
 	}
-	if full {
-		// Refused for now, before the stamp is recorded as used.
+	if !room {
 		return StatusProofUnknown
 	}
-	st, code, _ := v.CheckOn(context.Background(), held.s, raw, postage.HostProfile())
-	switch {
-	case code == verify.Error:
+	_, code, _ := v.CheckOn(context.Background(), held.s, raw, postage.HostProfile())
+	switch code {
+	case verify.Verified:
+	case verify.RefusedReplay:
+		// This very carrier passed here before, under the rule above, and
+		// its bytes are the ones checked then: it is taken again until its
+		// own end. A restart, a reorg or a second path brings it back.
+	case verify.Error:
 		return StatusProofUnknown
-	case code != verify.Verified:
+	default:
 		return StatusProofRefused
 	}
-	if !bytes.Equal(st.Payload, pk.Payload) {
-		return StatusProofRefused
-	}
-	e := &hostEvidence{host: string(h.Identity[:]), topic: topic, sheet: st.Outpoint.Txid, until: until, raw: bytes.Clone(raw)}
+	e := &hostEvidence{host: host, topic: topic, sheet: pk.Sheet, root: held.s.Root(), height: held.s.Height(),
+		until: until, raw: bytes.Clone(raw)}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if prior := d.carriers[txid]; prior != nil {
-		// Another call checked it first.
-		e = prior
-	} else {
-		d.carriers[txid] = e
+		// Another call took it first.
+		return d.holdLocked(k, txid, prior, now)
 	}
-	if !d.roomLocked(k, e.host, txid, now) {
+	if !d.roomLocked(k, host, txid, now) {
 		return StatusProofUnknown
 	}
-	return d.holdLocked(k, txid, e, now)
+	d.carriers[txid] = e
+	st := d.holdLocked(k, txid, e, now)
+	if e.refs == 0 {
+		delete(d.carriers, txid)
+	}
+	return st
 }
 
-// roomLocked reports whether the sender's topic and the door have room for
-// the host's evidence on carrier txid, after dropping what has ended. A
-// carrier the door keeps already takes no more room. The caller holds d.mu.
+// roomLocked reports whether the sender's topic, the sender and the door
+// have room for the host's evidence on carrier txid, after dropping what
+// has ended. A carrier the door holds already takes no more of the door's
+// room. The caller holds d.mu.
 func (d *Door) roomLocked(k evKey, host string, txid [32]byte, now time.Time) bool {
 	d.expireEvidence(now)
-	hosts := d.evidence[k]
-	if _, ok := hosts[host]; !ok && len(hosts) >= d.cfg.MaxHosts {
-		return false
+	if _, ok := d.evidence[k][host]; !ok {
+		if len(d.evidence[k]) >= d.cfg.MaxHosts || d.bySender[k.principal] >= d.cfg.MaxSenderEvidence {
+			return false
+		}
 	}
 	return d.carriers[txid] != nil || len(d.carriers) < d.cfg.MaxEvidence
 }
 
-// holdLocked holds the checked carrier txid as the host's evidence for the
-// sender's topic. The caller holds d.mu.
+// holdLocked holds carrier txid as the host's evidence for the sender's
+// topic, unless the sender's topic holds a carrier of the host that ends
+// later. The caller holds d.mu.
 func (d *Door) holdLocked(k evKey, txid [32]byte, e *hostEvidence, now time.Time) Status {
 	hosts := d.evidence[k]
 	if hosts == nil {
@@ -154,9 +166,18 @@ func (d *Door) holdLocked(k evKey, txid [32]byte, e *hostEvidence, now time.Time
 		if old == txid {
 			return d.standingUntil(e.until, now)
 		}
+		if o := d.carriers[old]; o != nil && !o.until.Before(e.until) {
+			return d.standingUntil(o.until, now)
+		}
 		d.release(old)
-	} else if len(hosts) >= d.cfg.MaxHosts {
-		return StatusProofUnknown
+	} else {
+		if len(hosts) >= d.cfg.MaxHosts || d.bySender[k.principal] >= d.cfg.MaxSenderEvidence {
+			if len(hosts) == 0 {
+				delete(d.evidence, k)
+			}
+			return StatusProofUnknown
+		}
+		d.bySender[k.principal]++
 	}
 	hosts[e.host] = txid
 	e.refs++
@@ -170,32 +191,44 @@ func (d *Door) standingUntil(until, now time.Time) Status {
 	return StatusOK
 }
 
-// release drops one hold of a carrier; the carrier is kept until its time
-// ends. The caller holds d.mu.
+// release drops one hold of a carrier, and the carrier when nothing holds
+// it: sent again, it is taken again until its own end. The caller holds
+// d.mu.
 func (d *Door) release(txid [32]byte) {
-	if e := d.carriers[txid]; e != nil && e.refs > 0 {
-		e.refs--
+	e := d.carriers[txid]
+	if e == nil {
+		return
 	}
+	if e.refs--; e.refs <= 0 {
+		delete(d.carriers, txid)
+	}
+}
+
+// unhold drops the sender's hold of a host. The caller holds d.mu.
+func (d *Door) unhold(k evKey, host string) {
+	hosts := d.evidence[k]
+	txid, ok := hosts[host]
+	if !ok {
+		return
+	}
+	delete(hosts, host)
+	if len(hosts) == 0 {
+		delete(d.evidence, k)
+	}
+	if d.bySender[k.principal]--; d.bySender[k.principal] <= 0 {
+		delete(d.bySender, k.principal)
+	}
+	d.release(txid)
 }
 
 // expireEvidence drops the evidence whose time has ended. The caller holds
 // d.mu.
 func (d *Door) expireEvidence(now time.Time) {
-	for k, hosts := range d.evidence {
-		for host, txid := range hosts {
-			if e := d.carriers[txid]; e == nil || !now.Before(e.until) {
-				delete(hosts, host)
-				d.release(txid)
-			}
-		}
-		if len(hosts) == 0 {
-			delete(d.evidence, k)
-		}
-	}
 	for txid, e := range d.carriers {
-		if !now.Before(e.until) {
-			delete(d.carriers, txid)
+		if now.Before(e.until) {
+			continue
 		}
+		d.dropCarrierLocked(txid)
 	}
 }
 
@@ -261,15 +294,10 @@ func (d *Door) Forget(principal string, topic [32]byte, host []byte) {
 	k := evKey{principal: principal, topic: topic}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	hosts := d.evidence[k]
-	for h, txid := range hosts {
+	for h := range d.evidence[k] {
 		if host == nil || h == string(host) {
-			delete(hosts, h)
-			d.release(txid)
+			d.unhold(k, h)
 		}
-	}
-	if len(hosts) == 0 {
-		delete(d.evidence, k)
 	}
 }
 
@@ -277,10 +305,11 @@ func (d *Door) Forget(principal string, topic [32]byte, host []byte) {
 // what it could not ask about is kept.
 var ErrRecheck = errors.New("door: the header source could not answer for every block held")
 
-// Recheck asks the header source about the block of every sheet and every
-// ownership the door holds, and drops those a reorg took, with the host
-// evidence that rests on a dropped sheet. A hop calls it when its header
-// source reports a reorg. Grants are kept: a stamp bought a period, and
+// Recheck asks the header source (the Verifier's) about the block of every
+// sheet, ownership and host evidence the door holds, and drops those a
+// reorg took. A hop calls it when its header source reports a reorg. Host
+// evidence dropped is taken again, the same carrier, once its sheet is
+// mined again and handed over. Grants are kept: a stamp bought a period, and
 // its sheet is mined again in most reorgs. The header source is asked
 // once per block, outside the door's lock.
 func (d *Door) Recheck(ctx context.Context) (int, error) {
@@ -295,6 +324,9 @@ func (d *Door) Recheck(ctx context.Context) (int, error) {
 	}
 	for _, o := range d.owned {
 		blocks[block{o.root, o.height}] = true
+	}
+	for _, e := range d.carriers {
+		blocks[block{e.root, e.height}] = true
 	}
 	d.mu.Unlock()
 
@@ -320,10 +352,10 @@ func (d *Door) Recheck(ctx context.Context) (int, error) {
 		}
 		d.drop(id)
 		dropped++
-		for txid, e := range d.carriers {
-			if e.sheet == id {
-				d.dropCarrierLocked(txid)
-			}
+	}
+	for txid, e := range d.carriers {
+		if gone[block{e.root, e.height}] {
+			d.dropCarrierLocked(txid)
 		}
 	}
 	for k, o := range d.owned {
@@ -346,14 +378,13 @@ func (d *Door) Recheck(ctx context.Context) (int, error) {
 // dropCarrierLocked drops a carrier and every hold of it. The caller holds
 // d.mu.
 func (d *Door) dropCarrierLocked(txid [32]byte) {
+	e := d.carriers[txid]
+	if e == nil {
+		return
+	}
 	for k, hosts := range d.evidence {
-		for h, t := range hosts {
-			if t == txid {
-				delete(hosts, h)
-			}
-		}
-		if len(hosts) == 0 {
-			delete(d.evidence, k)
+		if k.topic == e.topic && hosts[e.host] == txid {
+			d.unhold(k, e.host)
 		}
 	}
 	delete(d.carriers, txid)

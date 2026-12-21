@@ -68,11 +68,12 @@ const (
 	DefaultMaxSheetsTotal = 4096
 	// DefaultMaxObject is the largest proof object the terms offer: the
 	// receiver's own bound on a PROOF object.
-	DefaultMaxObject      = 64 << 10
-	DefaultMaxTopics      = 64
-	DefaultMaxTopicsTotal = 4096
-	DefaultMaxHosts       = 16
-	DefaultMaxEvidence    = 16384
+	DefaultMaxObject         = 64 << 10
+	DefaultMaxTopics         = 64
+	DefaultMaxTopicsTotal    = 4096
+	DefaultMaxHosts          = 16
+	DefaultMaxEvidence       = 16384
+	DefaultMaxSenderEvidence = 1024
 	// proveWait bounds the header query of an ownership proof.
 	proveWait = 10 * time.Second
 )
@@ -137,8 +138,13 @@ type Config struct {
 	// evidence that it tied coin to a topic it wants, checked from headers
 	// and held per sender, topic and host (Evidence). Its Policy.To must be
 	// nil, since a host stamp is made out to no door, and its Policy.Seen
-	// set: one carrier per stamp here. It may share the Verifier's Seen.
-	// Nil takes none.
+	// set: one carrier per stamp here. Its Seen may be the Verifier's when
+	// that record does its own locking, as postage.Log does. Its policy
+	// (floor, age) also admits a host's sheet the Verifier's would refuse.
+	// The record is synced with the next grant's Sync, not on each
+	// carrier: a carrier taken again after a restart ends when it would
+	// have (Evidence). Its header source should be the Verifier's, which
+	// Recheck asks. Nil takes none.
 	Hosts *postage.Verifier
 	// MaxHosts is how many hosts' evidence the door holds for one sender
 	// and topic; 0 is DefaultMaxHosts.
@@ -146,6 +152,10 @@ type Config struct {
 	// MaxEvidence is how many carriers of host evidence the door holds in
 	// all; 0 is DefaultMaxEvidence.
 	MaxEvidence int
+	// MaxSenderEvidence is how many hosts' evidence the door holds for one
+	// sender over all its topics, so no sender fills the door; 0 is
+	// DefaultMaxSenderEvidence.
+	MaxSenderEvidence int
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 }
@@ -213,8 +223,9 @@ type Door struct {
 	// door holds, by carrier; carriers is each carrier checked.
 	evidence map[evKey]map[string][32]byte
 	carriers map[[32]byte]*hostEvidence
-	saveErr  error  // the last save of Config.Grants, nil once one works
-	gen      uint64 // grants changed: a save of an older one is skipped
+	bySender map[string]int // hosts held per sender, over all its topics
+	saveErr  error          // the last save of Config.Grants, nil once one works
+	gen      uint64         // grants changed: a save of an older one is skipped
 
 	saveMu sync.Mutex // one save at a time, outside mu
 	saved  uint64     // the gen last written
@@ -240,6 +251,9 @@ func New(cfg Config) (*Door, error) {
 	if cfg.MaxEvidence <= 0 {
 		cfg.MaxEvidence = DefaultMaxEvidence
 	}
+	if cfg.MaxSenderEvidence <= 0 {
+		cfg.MaxSenderEvidence = DefaultMaxSenderEvidence
+	}
 	if cfg.Period <= 0 {
 		cfg.Period = DefaultPeriod
 	}
@@ -264,7 +278,7 @@ func New(cfg Config) (*Door, error) {
 	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
 		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
 		owned: map[ownKey]ownHeld{}, ownedBy: map[string]int{},
-		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}}
+		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{}}
 	copy(d.door[:], cfg.Door.Compressed())
 	if cfg.Grants != "" {
 		gs, err := loadGrants(cfg.Grants, cfg.Now(), cfg.Period)
@@ -326,6 +340,10 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 		return StatusProofRefused
 	}
 	s, code, _ := d.cfg.Verifier.AddSheet(context.Background(), object, d.profile)
+	if h := d.cfg.Hosts; h != nil && code != verify.Verified && code != verify.Error {
+		// A host's sheet, under the host policy's own floor and age.
+		s, code, _ = h.AddSheet(context.Background(), object, d.profile)
+	}
 	switch {
 	case code == verify.Error:
 		return StatusProofUnknown

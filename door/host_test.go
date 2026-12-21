@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,9 +50,19 @@ func (r *rig) hostSheet(w wallet.Interface, id byte, n int, height uint32) (*tra
 	return tx, b, kid
 }
 
-// hostCarrier is host evidence on stamp vout of sheet for topic.
+// noEnd mints a carrier that names no end.
+const noEnd = ^uint32(0)
+
+// hostCarrier is host evidence on stamp vout of sheet for topic, ending at
+// notAfter: 0 is 50 minutes from the rig's clock, noEnd names no end.
 func (r *rig) hostCarrier(w wallet.Interface, identity *ec.PublicKey, sheet *transaction.Transaction, kid [16]byte, vout uint32, topic [32]byte, notAfter uint32) []byte {
 	r.t.Helper()
+	switch notAfter {
+	case 0:
+		notAfter = uint32(r.clock.Add(50 * time.Minute).Unix()) //nolint:gosec // a test clock
+	case noEnd:
+		notAfter = 0
+	}
 	h := postage.Host{Topic: topic, SheetKeyID: kid, NotAfter: notAfter}
 	copy(h.Identity[:], identity.Compressed())
 	c, err := carrier.Mint(r.ctx, w, orig, postage.HostParams(kid), h.Bytes(), sheet, vout)
@@ -164,13 +175,14 @@ func TestEvidence(t *testing.T) {
 		t.Fatalf("host 1 back: %#x", got)
 	}
 	// Another carrier on the same stamp is a fork.
-	fork := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 0, T, 1)
+	fork := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 0, T, uint32(r.clock.Add(55*time.Minute).Unix())) //nolint:gosec // a test clock
 	if got := r.d.Evidence("p", h1b, T, fork); got != door.StatusProofRefused {
 		t.Fatalf("a second carrier on one stamp: %#x", got)
 	}
-	// A newer carrier of host 1 on another stamp replaces its older one.
-	e1b := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 2, T, 0)
+	// A newer carrier of host 1 on another stamp replaces its older one;
+	// an older one does not replace a newer.
 	r.clock = r.clock.Add(time.Minute)
+	e1b := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 2, T, 0)
 	if got := r.d.Evidence("p", h1b, T, e1b); got != door.StatusOK {
 		t.Fatalf("host 1 renewed: %#x", got)
 	}
@@ -184,9 +196,22 @@ func TestEvidence(t *testing.T) {
 	if !found {
 		t.Fatal("the newer carrier is not presented")
 	}
+	older := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 1, T, uint32(r.clock.Add(10*time.Minute).Unix())) //nolint:gosec // a test clock
+	r.d.Evidence("p", h1b, T, older)
+	for _, b := range r.d.Hosts(T, 0) {
+		if bytes.Equal(b, older) {
+			t.Fatal("an older carrier replaced a newer one")
+		}
+	}
+	// No end, or an end past one period and the renewal window: refused.
+	for name, end := range map[string]uint32{"no end": noEnd, "too far": uint32(r.clock.Add(66 * time.Minute).Unix())} { //nolint:gosec // a test clock
+		if got := r.d.Evidence("p", h1b, topicOf(0xa), r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 3, topicOf(0xa), end)); got != door.StatusProofRefused {
+			t.Fatalf("%s: %#x", name, got)
+		}
+	}
 
 	// Not after its end, and the period ends it.
-	ended := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 3, topicOf(0x9), uint32(r.clock.Unix())) //nolint:gosec // a test clock
+	ended := r.hostCarrier(h1, h1k.PubKey(), s1, kid1, 3, topicOf(0x9), uint32(r.clock.Add(-time.Second).Unix())) //nolint:gosec // a test clock
 	if got := r.d.Evidence("p", h1b, topicOf(0x9), ended); got != door.StatusProofRefused {
 		t.Fatalf("ended: %#x", got)
 	}
@@ -314,10 +339,148 @@ func TestEvidenceTotal(t *testing.T) {
 	if got := r.d.Evidence("q", h2k.PubKey().Compressed(), T, e2); got != door.StatusProofUnknown {
 		t.Fatalf("the door is full: %#x", got)
 	}
-	// Refused for room before its stamp was recorded: it is taken once
-	// there is room.
-	r.clock = r.clock.Add(2 * time.Hour)
+	// Refused for room: it is taken once there is room.
+	r.d.Forget("p", T, nil)
 	if got := r.d.Evidence("q", h2k.PubKey().Compressed(), T, e2); got != door.StatusOK {
 		t.Fatalf("room again: %#x", got)
+	}
+}
+
+// The same carrier comes back after a restart, from a second path at once,
+// and after Forget: taken again, until its own end.
+func TestEvidenceAgain(t *testing.T) {
+	seen := memSeen{}
+	var mu sync.Mutex
+	hostsOn := func(c *door.Config) {
+		c.Hosts = &postage.Verifier{Headers: c.Verifier.Headers, Policy: postage.Policy{MinValue: 100, Seen: lockedSeen{seen, &mu}}}
+	}
+	r := newRig(t, 0, hostsOn)
+	hk := key(0x61)
+	hw := walletOf(t, hk)
+	hb := hk.PubKey().Compressed()
+	T := topicOf(0x7)
+	s1, p1, kid := r.hostSheet(hw, 1, 2, 290)
+	r.d.Object("p", hb, door.ObjectSheet, p1)
+	e := r.hostCarrier(hw, hk.PubKey(), s1, kid, 0, T, 0)
+	if got := r.d.Evidence("p", hb, T, e); got != door.StatusOK {
+		t.Fatalf("first: %#x", got)
+	}
+	r.d.Forget("p", T, nil)
+	if got := r.d.Evidence("p", hb, T, e); got != door.StatusOK {
+		t.Fatalf("after Forget: %#x", got)
+	}
+
+	// A restart: a new door, the record of stamps used kept.
+	r2 := newRig(t, 0, hostsOn)
+	r2.tracker.Roots[290] = r.tracker.Roots[290]
+	r2.d.Object("p", hb, door.ObjectSheet, p1)
+	if got := r2.d.Evidence("p", hb, T, e); got != door.StatusOK {
+		t.Fatalf("after a restart: %#x", got)
+	}
+	// Its end holds: past it, refused.
+	r2.clock = r2.clock.Add(51 * time.Minute)
+	if got := r2.d.Evidence("q", hb, T, e); got != door.StatusProofRefused {
+		t.Fatalf("past its end: %#x", got)
+	}
+
+	// Two paths at once, on a door that has not seen it.
+	r3 := newRig(t, 0, withHosts)
+	r3.tracker.Roots[290] = r.tracker.Roots[290]
+	r3.d.Object("p", hb, door.ObjectSheet, p1)
+	e2 := r.hostCarrier(hw, hk.PubKey(), s1, kid, 1, T, 0)
+	var wg sync.WaitGroup
+	got := make([]door.Status, 8)
+	for i := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got[i] = r3.d.Evidence(string(rune('a'+i)), key(byte(0x70+i)).PubKey().Compressed(), T, e2)
+		}()
+	}
+	wg.Wait()
+	for i, st := range got {
+		if st != door.StatusOK {
+			t.Fatalf("path %d: %#x", i, st)
+		}
+	}
+	if n := len(r3.d.Hosts(T, 0)); n != 1 {
+		t.Fatalf("one host on eight paths: %d", n)
+	}
+}
+
+type lockedSeen struct {
+	s  memSeen
+	mu *sync.Mutex
+}
+
+func (l lockedSeen) Lookup(o postage.Outpoint) ([32]byte, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.s.Lookup(o)
+}
+func (l lockedSeen) Add(o postage.Outpoint, c [32]byte, h uint32) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.s.Add(o, c, h)
+}
+func (lockedSeen) Sync() error   { return nil }
+func (lockedSeen) Floor() uint32 { return 0 }
+
+func TestEvidencePerSender(t *testing.T) {
+	r := newRig(t, 0, withHosts, func(c *door.Config) { c.MaxSenderEvidence = 1 })
+	hk := key(0x61)
+	hw := walletOf(t, hk)
+	hb := hk.PubKey().Compressed()
+	s1, p1, kid := r.hostSheet(hw, 1, 2, 290)
+	r.d.Object("x", hb, door.ObjectSheet, p1)
+	if got := r.d.Evidence("x", hb, topicOf(1), r.hostCarrier(hw, hk.PubKey(), s1, kid, 0, topicOf(1), 0)); got != door.StatusOK {
+		t.Fatalf("first: %#x", got)
+	}
+	e2 := r.hostCarrier(hw, hk.PubKey(), s1, kid, 1, topicOf(2), 0)
+	if got := r.d.Evidence("x", hb, topicOf(2), e2); got != door.StatusProofUnknown {
+		t.Fatalf("the sender is full: %#x", got)
+	}
+	if got := r.d.Evidence("y", hb, topicOf(2), e2); got != door.StatusOK {
+		t.Fatalf("another sender: %#x", got)
+	}
+	r.d.Forget("x", topicOf(1), nil)
+	if got := r.d.Evidence("x", hb, topicOf(2), e2); got != door.StatusOK {
+		t.Fatalf("room again: %#x", got)
+	}
+}
+
+// A host's sheet under the paid floor is taken under the host policy's.
+func TestHostSheetUnderPaidFloor(t *testing.T) {
+	r := newRig(t, 0, withHosts, func(c *door.Config) { c.Verifier.Policy.MinValue = 1000 })
+	hk := key(0x61)
+	hw := walletOf(t, hk)
+	hb := hk.PubKey().Compressed()
+	s1, p1, kid := r.hostSheet(hw, 1, 1, 290)
+	if got := r.d.Object("p", hb, door.ObjectSheet, p1); got != door.StatusOK {
+		t.Fatalf("host sheet: %#x", got)
+	}
+	if got := r.d.Evidence("p", hb, topicOf(1), r.hostCarrier(hw, hk.PubKey(), s1, kid, 0, topicOf(1), 0)); got != door.StatusOK {
+		t.Fatalf("evidence: %#x", got)
+	}
+}
+
+// Evidence whose sheet the door let go is still asked after by Recheck.
+func TestRecheckEvidenceOnSheetLetGo(t *testing.T) {
+	r := newRig(t, 1, withHosts)
+	hk := key(0x61)
+	hw := walletOf(t, hk)
+	hb := hk.PubKey().Compressed()
+	T := topicOf(0x7)
+	s1, p1, kid := r.hostSheet(hw, 1, 1, 290)
+	_, p2, _ := r.hostSheet(hw, 2, 1, 291)
+	r.d.Object("p", hb, door.ObjectSheet, p1)
+	if got := r.d.Evidence("p", hb, T, r.hostCarrier(hw, hk.PubKey(), s1, kid, 0, T, 0)); got != door.StatusOK {
+		t.Fatalf("evidence: %#x", got)
+	}
+	// One sheet per key: the second lets the first go.
+	r.d.Object("p", hb, door.ObjectSheet, p2)
+	r.tracker.Roots[290] = chainhash.Hash{1}.String()
+	if n, err := r.d.Recheck(r.ctx); err != nil || r.d.HasHost("p", T) {
+		t.Fatalf("evidence on a block a reorg took is held: %d, %v", n, err)
 	}
 }
