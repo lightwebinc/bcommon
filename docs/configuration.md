@@ -514,6 +514,17 @@ carries no authentication. A remote wallet is reached through its gate
 is not followed, so a call's arguments go nowhere but `base`. `Serve(w)`
 returns the handler for the other end.
 
+A refusal keeps its reason. `Serve` answers an error the wallet itself
+returned (a refusal by its own policy included) as the wire's error frame
+with the wallet's words, which the caller reads as the wallet's error; only
+a request it cannot read (arguments that do not decode, an unknown call) is
+an HTTP 400, with the reason in the body. On the client, through `Dial` or
+the gate's `DialAuth`, any status other than 200 is a `*CallError` (call,
+status, the body's reason): `errors.Is(err, ErrPolicy)` for 401 or 403, a
+policy refusal that asking again will not change, and
+`errors.Is(err, ErrBadRequest)` for 400, 404, 405 or 413. Through a gate the
+error still wraps `ErrRefused` as well. The wire itself is unchanged.
+
 ### A wallet past loopback: the gate
 
 `DialAuth(originator, AuthConfig)` and `DialAuthURL(originator, url,

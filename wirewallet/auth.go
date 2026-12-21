@@ -358,10 +358,7 @@ func (w *authWire) TransmitToWallet(ctx context.Context, message []byte) ([]byte
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		if len(body) > maxRefusal {
-			body = body[:maxRefusal]
-		}
-		return nil, fmt.Errorf("%w: %s: %d %s", ErrRefused, name, resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("%w: %w", ErrRefused, callError(name, resp.StatusCode, body))
 	}
 	return body, nil
 }

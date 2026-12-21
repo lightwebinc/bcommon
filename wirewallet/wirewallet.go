@@ -62,10 +62,12 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 	}
 	// A redirect is not followed: a 307 or 308 would send the call's
 	// arguments on to wherever the answer pointed.
-	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{
+	// A status other than 200 keeps its reason: a *CallError, errors.Is
+	// ErrPolicy or ErrBadRequest.
+	wire := &plainWire{base: strings.TrimRight(base, "/"), client: &http.Client{
 		Timeout: timeout, Transport: NewTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	})
+	}}
 	return &substrates.WalletWireTransceiver{Wire: wire}, nil
 }
 
@@ -148,10 +150,32 @@ func Serve(w wallet.Interface) http.Handler {
 		})
 		out, err := proc.TransmitToWallet(r.Context(), frame)
 		if err != nil {
-			http.Error(rw, err.Error(), http.StatusBadRequest)
-			return
+			if unreadable(err) {
+				http.Error(rw, "wallet wire: bad request: "+clipped(err.Error()), http.StatusBadRequest)
+				return
+			}
+			// The wallet's own answer, a refusal included, goes back as
+			// the wire's error frame with its words, not as a bare
+			// status: the caller's transceiver reads it as the wallet's
+			// error.
+			out = serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: clipped(err.Error())})
 		}
 		rw.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = rw.Write(out)
 	})
+}
+
+// unreadable reports a processor error that is about the request, not the
+// wallet's answer: a frame or arguments that do not decode, or an unknown
+// call. The pinned SDK's processor says so in these words.
+func unreadable(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "failed to deserialize") || strings.Contains(s, "unknown call type") || s == "empty message"
+}
+
+func clipped(s string) string {
+	if len(s) > maxRefusal {
+		return s[:maxRefusal]
+	}
+	return s
 }
