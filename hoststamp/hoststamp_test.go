@@ -3,6 +3,7 @@ package hoststamp
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/door"
+	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/nodeapi"
 	"github.com/lightwebinc/bcommon/postage"
 	"github.com/lightwebinc/bcommon/publish"
@@ -578,16 +580,30 @@ func TestNoSwitchBeforeMinConf(t *testing.T) {
 	if n != 1 {
 		t.Fatal("not switched once the next sheet has MinConf")
 	}
+	if h.rotateWait != 0 || !h.rotateAfter.IsZero() {
+		t.Fatalf("the wait between tries was not reset by the switch: %v", h.rotateWait)
+	}
 }
 
 // failLeg refuses every transaction while fail is set.
 type failLeg struct {
 	publish.Settler
-	fail atomic.Bool
+	fail  atomic.Bool
+	tries atomic.Int32
+	// pending, when set, is asked at each refused try; most is the most
+	// it answered.
+	pending func() int
+	most    atomic.Int32
 }
 
 func (l *failLeg) Submit(ctx context.Context, tx *transaction.Transaction) error {
 	if l.fail.Load() {
+		l.tries.Add(1)
+		if l.pending != nil {
+			if n := int32(l.pending()); n > l.most.Load() { //nolint:gosec // a few records
+				l.most.Store(n)
+			}
+		}
 		return errors.New("leg down")
 	}
 	return l.Settler.Submit(ctx, tx)
@@ -626,7 +642,7 @@ func TestNoLapseAfterFailedMintAhead(t *testing.T) {
 		}
 		leg.fail.Store(false)
 	}
-	if !failed || r.said("HOSTSTAMP: sheet") == 0 {
+	if !failed || r.said("HOSTSTAMP: the next sheet of host stamps was not minted ahead") == 0 || len(r.notesWith("past the hard age")) != 0 {
 		t.Fatalf("no failed mint ahead was met: failed %v, notes %q", failed, r.notes)
 	}
 }
@@ -657,7 +673,10 @@ func TestHeldTooOldIsNotReady(t *testing.T) {
 		t.Fatalf("held sheet age %d, want over the hard age", age)
 	}
 	h.Step(r.ctx)
-	if r.said("HOSTSTAMP: sheet "+b.Txid) != 1 || len(r.notesWith("ready: true")) != 0 {
+	h.state.mu.Lock()
+	_, retired := h.state.Retired[b.Txid]
+	h.state.mu.Unlock()
+	if retired || len(r.notesWith("ready: true")) != 0 {
 		t.Fatalf("a held sheet too old was taken as ready: %q", r.notes)
 	}
 }
@@ -672,4 +691,81 @@ func (r *rig) notesWith(sub string) []string {
 		}
 	}
 	return out
+}
+
+// While the next sheet cannot be minted, it is tried one at a time, and
+// longer apart each time.
+func TestRotationBackoff(t *testing.T) {
+	r := newRig(t)
+	leg := &failLeg{Settler: &publish.RPCSettler{RPC: r.rpc}}
+	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 60; c.Settler = leg })
+	h.Want([][32]byte{topic(1)})
+	h.Step(r.ctx)
+	r.mine(50) // past the early age (47), short of the hard age (52)
+	leg.pending = func() int { return len(h.state.pending()) }
+	leg.fail.Store(true)
+	for range 60 {
+		h.Step(r.ctx)
+		_ = h.trees.Wait(r.ctx)
+		r.clock.add(31 * time.Second)
+	}
+	// 30 s, then doubling to 10 min: tries at 0, 30, 90, 210, 450, 930 and
+	// 1530 s.
+	if n := leg.tries.Load(); n != 7 {
+		t.Fatalf("%d tries in 31 minutes, want 7", n)
+	}
+	if m := leg.most.Load(); m != 1 {
+		t.Fatalf("%d sheets pending at a try, want only the one tried", m)
+	}
+	// Past the hard age with nothing ready, the topics whose renewals wait
+	// are named.
+	r.mine(3)
+	h.Step(r.ctx)
+	T := topic(1)
+	if l := r.notesWith("past the hard age"); len(l) != 1 || !strings.Contains(l[0], hex.EncodeToString(T[:])) {
+		t.Fatalf("hard age notes: %q", l)
+	}
+}
+
+// A held sheet not yet mined is on its way: no other is started.
+func TestUnprovenHeldIsComing(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 20 })
+	h.Want([][32]byte{topic(1)})
+	h.Step(r.ctx)
+	a := *h.state.Current()
+	atx, err := h.trees.Payer.Kept.Tx(a.Txid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.state.retire(a.Txid, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.trees.Spend(r.ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	unmined := atx.ShallowClone()
+	unmined.MerklePath = nil
+	for _, in := range unmined.Inputs {
+		parent := r.chain.Tx(in.SourceTXID.String()).ShallowClone()
+		mp, _, ok := r.chain.Proof(in.SourceTXID.String())
+		if !ok {
+			t.Fatal("no proof of the parent")
+		}
+		parent.MerklePath = mp
+		in.SourceTransaction = parent
+	}
+	beef, err := funding.KeepBEEF(unmined, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.BumpHex, a.Height, a.BeefHex = "", 0, beef
+	if err := h.trees.Hold(a); err != nil {
+		t.Fatal(err)
+	}
+	r.mine(8) // past the early age (7)
+	h.Step(r.ctx)
+	if h.rotateWait != 0 {
+		t.Fatal("another sheet was started while one held was on its way")
+	}
 }

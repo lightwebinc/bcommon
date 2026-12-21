@@ -814,6 +814,16 @@ func (t *Trees) lost(ctx context.Context, cur funding.Tree, tx *transaction.Tran
 // collected (see Inbox.Busy). Call it on the run's goroutine.
 func (t *Trees) Minting() bool { return t.inFlight > 0 }
 
+// RetryAhead lets the next spend mint ahead again from the current tree,
+// after a mint ahead failed: a failure is otherwise not tried again for
+// the same tree. An application that needs the next tree by a deadline
+// calls it, with a wait of its own between tries.
+func (t *Trees) RetryAhead() {
+	t.relock()
+	defer t.unlock()
+	t.aheadFor = ""
+}
+
 // recordingSettler records whether a transaction reached the leg, so a fee
 // coin is put back only when it did not.
 type recordingSettler struct {

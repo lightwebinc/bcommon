@@ -311,18 +311,3 @@ func (s *state) retire(txid string, at int64) error {
 	}
 	return s.save()
 }
-
-// unretire takes back the retirement of the current sheet, when the sheet
-// to follow it could not be minted.
-func (s *state) unretire(txid string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.Cur == nil || s.Cur.Txid != txid {
-		return nil
-	}
-	if _, ok := s.Retired[txid]; !ok {
-		return nil
-	}
-	delete(s.Retired, txid)
-	return s.save()
-}

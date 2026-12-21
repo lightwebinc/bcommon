@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,6 +162,7 @@ type Host struct {
 	settled     bool
 	overBudget  bool
 	rotateAfter time.Time
+	rotateWait  time.Duration
 }
 
 // SheetKeyID is what a host's stamp keys derive from: the first 16 bytes of
@@ -406,11 +408,8 @@ func (h *Host) Step(ctx context.Context) {
 	}
 	// A rotation that fails does not hold off renewals: the current sheet
 	// is still young enough for them. It is tried again after a wait.
-	if !now.Before(h.rotateAfter) {
-		if err := h.rotate(ctx); err != nil {
-			h.rotateAfter = now.Add(retryFirst)
-			h.note("HOSTSTAMP: cannot start the next sheet of host stamps, tried again in %v: %v", retryFirst, err)
-		}
+	if err := h.rotate(ctx); err != nil {
+		h.note("HOSTSTAMP: cannot start the next sheet of host stamps: %v", err)
 	}
 	for _, t := range h.due(now) {
 		if ctx.Err() != nil {
@@ -631,64 +630,86 @@ func (h *Host) rotate(ctx context.Context) error {
 	if !ok || age <= h.cfg.MaxAge-h.cfg.earlyBlocks() {
 		return nil
 	}
-	// A spend of no stamp starts the mint ahead, with Ahead raised to what
-	// the current sheet has left, and takes in mints that are done. Ahead
-	// is read only inside Spend, under the Trees' lock, and only Step's one
-	// goroutine spends: so raising it here, around one Spend, races with
-	// nothing. Run and Step must not be mixed for that reason too.
-	ahead := h.trees.Ahead
-	h.trees.Ahead = max(ahead, cur.Remaining())
-	_, _, err := h.trees.Spend(ctx, 0)
-	h.trees.Ahead = ahead
-	if err != nil {
-		return fmt.Errorf("the next sheet of host stamps: %w", err)
-	}
+	now := h.cfg.Now()
 	// Whether a mint is in flight, asked first: the wait takes in mints
 	// that are done, so Held below answers them.
 	inFlight := minting(ctx, h.trees)
-	ready, coming := false, false
+	ready, coming := h.nextSheet()
+	if !ready && !coming && !inFlight && !now.Before(h.rotateAfter) && len(h.state.pending()) == 0 {
+		if h.rotateWait > 0 {
+			h.note("HOSTSTAMP: the next sheet of host stamps was not minted ahead from sheet %s; it is tried again", cur.Txid)
+		}
+		// One try at a time, longer apart each time, until a sheet is
+		// ready. A failed mint ahead is not tried again by Trees itself.
+		h.rotateWait = min(max(2*h.rotateWait, retryFirst), retryLast)
+		h.rotateAfter = now.Add(h.rotateWait)
+		h.trees.RetryAhead()
+		// A spend of no stamp starts the mint ahead in the background, with
+		// Ahead raised to what the current sheet has left. Ahead is read
+		// only inside Spend, under the Trees' lock, and only Step's one
+		// goroutine spends: so raising it here, around one Spend, races
+		// with nothing. Run and Step must not be mixed for that reason too.
+		ahead := h.trees.Ahead
+		h.trees.Ahead = max(ahead, cur.Remaining())
+		_, _, err := h.trees.Spend(ctx, 0)
+		h.trees.Ahead = ahead
+		if err != nil {
+			return fmt.Errorf("the next sheet of host stamps: %w", err)
+		}
+		ready, _ = h.nextSheet()
+	}
+	switch {
+	case ready:
+		if err := h.state.retire(cur.Txid, now.Unix()); err != nil {
+			return err
+		}
+		h.rotateWait, h.rotateAfter = 0, time.Time{}
+		h.note("hoststamp: sheet %s, %d blocks old, retired with %d stamp(s) unused (next sheet ready: true)", cur.Txid, age, cur.Remaining())
+	case age > h.hardAge():
+		// Nothing worked in time: no carrier may land on the sheet. Each
+		// renewal mints the next sheet itself, and waits for its block.
+		if err := h.state.retire(cur.Txid, now.Unix()); err != nil {
+			return err
+		}
+		h.note("HOSTSTAMP: sheet %s, %d blocks old, retired past the hard age with no next sheet ready: renewals of %s wait for a new sheet to be mined", cur.Txid, age, h.wantedHex())
+	}
+	return nil
+}
+
+// nextSheet reports whether a held sheet is ready to switch to (mined, with
+// MinConf, young enough), and whether one is coming (held, mined or not,
+// and not too old).
+func (h *Host) nextSheet() (ready, coming bool) {
 	for _, t := range h.trees.Held() {
 		if t.Remaining() == 0 {
 			continue
 		}
+		if t.BumpHex == "" {
+			coming = true
+			continue
+		}
 		a, _ := h.age(t.Height)
-		if t.BumpHex == "" || a > h.hardAge() {
+		if a > h.hardAge() {
 			continue
 		}
 		coming = true
 		if h.cfg.MinConf <= 1 || a+1 >= h.cfg.MinConf {
-			ready = true
-			break
+			return true, true
 		}
 	}
-	// A mint ahead that failed is never tried again for this sheet
-	// (producer.Trees): with nothing held and nothing in flight, the next
-	// sheet is minted now, in the foreground, while the hard age is still
-	// blocks away.
-	failed := !coming && !inFlight
-	if !ready && !failed && age <= h.hardAge() {
-		return nil
+	return false, coming
+}
+
+// wantedHex names the wanted topics, for a note.
+func (h *Host) wantedHex() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for t := range h.want {
+		out = append(out, hex.EncodeToString(t[:]))
 	}
-	if err := h.state.retire(cur.Txid, h.cfg.Now().Unix()); err != nil {
-		return err
-	}
-	if !failed {
-		h.note("hoststamp: sheet %s, %d blocks old, retired with %d stamp(s) unused (next sheet ready: %v)", cur.Txid, age, cur.Remaining(), ready)
-		return nil
-	}
-	h.note("HOSTSTAMP: sheet %s, %d blocks old, retired with %d stamp(s) unused: the next sheet was not minted ahead, so it is minted now", cur.Txid, age, cur.Remaining())
-	// A spend of one stamp, not claimed, switches to a new sheet: the
-	// stamp stays unused.
-	if _, _, err := h.trees.Spend(ctx, 1); err != nil {
-		if age <= h.hardAge() {
-			// The current sheet still serves until a later try.
-			if uerr := h.state.unretire(cur.Txid); uerr != nil {
-				return errors.Join(err, uerr)
-			}
-		}
-		return fmt.Errorf("the next sheet of host stamps: %w", err)
-	}
-	return nil
+	slices.Sort(out)
+	return strings.Join(out, ", ")
 }
 
 // wanting reports whether any topic is wanted.

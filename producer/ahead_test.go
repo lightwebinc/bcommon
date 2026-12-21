@@ -215,6 +215,28 @@ func TestAheadFailureFallsBackToMintOnDemand(t *testing.T) {
 	}
 }
 
+// RetryAhead lets a failed mint ahead be tried again from the same tree.
+func TestRetryAhead(t *testing.T) {
+	tr, l, st, n := aheadFor(t)
+	spend(t, tr, st, 1)
+	leg := &failingLeg{Settler: tr.Payer.Settler}
+	leg.fails.Store(1)
+	tr.Payer.Settler = leg
+	spend(t, tr, st, 1) // minted ahead; the leg refuses it
+	if err := tr.Wait(context.Background()); err == nil {
+		t.Fatal("the mint ahead did not fail")
+	}
+	before := settled(l)
+	tr.RetryAhead()
+	spend(t, tr, st, 0)
+	if err := tr.Wait(context.Background()); err != nil {
+		t.Fatalf("%v\n%s", err, n)
+	}
+	if settled(l) != before+1 || tr.Prepared() == nil {
+		t.Fatalf("not minted ahead again: settled %d, was %d\n%s", settled(l), before, n)
+	}
+}
+
 // A dry run never mints ahead: nothing is taken, settled or started.
 func TestAheadDryRun(t *testing.T) {
 	tr, l, st, _ := aheadFor(t)
