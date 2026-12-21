@@ -256,7 +256,9 @@ func (v *Verifier) broadcast(ctx context.Context, tx *transaction.Transaction) e
 	for _, anc := range unmined(tx) {
 		_ = v.Settler.Submit(ctx, anc)
 	}
-	if err := v.Settler.Submit(ctx, tx); err != nil && !alreadyKnown(err) {
+	// No verdict from the leg is not a refusal: the evidence that follows
+	// decides, as it does for any payment the leg took.
+	if err := v.Settler.Submit(ctx, tx); err != nil && !alreadyKnown(err) && !errors.Is(err, publish.ErrUnresolved) {
 		return err
 	}
 	return nil

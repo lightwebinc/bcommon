@@ -819,7 +819,8 @@ type recordingSettler struct {
 
 func (s *recordingSettler) Submit(ctx context.Context, tx *transaction.Transaction) error {
 	err := s.Settler.Submit(ctx, tx)
-	s.submitted = err == nil
+	// A leg holding tx without a verdict has it: its coin is spent.
+	s.submitted = err == nil || errors.Is(err, publish.ErrUnresolved)
 	return err
 }
 

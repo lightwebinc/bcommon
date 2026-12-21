@@ -146,9 +146,10 @@ func (a *Arcade) note(format string, args ...any) {
 // network's to judge, so RECEIVED alone is not yet acceptance. Submit waits
 // up to Verdict for the network to accept or refuse. A refusal is an error,
 // which keeps a transaction the network will not mine from being published
-// to anyone. No verdict inside the bound is not an error: the transaction is
-// in arcade's hands and its later status will say, and a publisher that
-// waited for it would be back to waiting for a block.
+// to anyone. No verdict inside the bound is an *UnresolvedError (errors.Is
+// ErrUnresolved): arcade holds the transaction and it may yet mine, or may
+// not, so a caller must neither count it sent nor build on its coins as if
+// refused. Its later status, or a Merkle proof, resolves it.
 //
 // With Asset set, acceptance is not taken at arcade's word: an input the node
 // shows spent by another transaction is the network's refusal, an error that
@@ -273,8 +274,28 @@ func (a *Arcade) awaitVerdict(ctx context.Context, tx *transaction.Transaction) 
 		}
 	}
 	a.note("arcade holds %s as %s; the network's verdict had not arrived after %s", txid, last, bound)
-	return nil
+	return &UnresolvedError{TxID: txid, Status: last, After: bound}
 }
+
+// ErrUnresolved is a transaction arcade took whose network verdict did not
+// arrive inside Arcade.Verdict: neither accepted nor refused. It is not
+// success and not a refusal.
+var ErrUnresolved = errors.New("publish: no network verdict")
+
+// UnresolvedError is a Submit that ended without a verdict. errors.Is
+// ErrUnresolved.
+type UnresolvedError struct {
+	TxID   string
+	Status string // arcade's last status, RECEIVED when none was read
+	After  time.Duration
+}
+
+func (e *UnresolvedError) Error() string {
+	return fmt.Sprintf("publish: arcade holds %s as %s; no network verdict after %s", e.TxID, e.Status, e.After)
+}
+
+// Is makes errors.Is(err, ErrUnresolved) true.
+func (e *UnresolvedError) Is(target error) bool { return target == ErrUnresolved }
 
 // Status is GET /tx/{txid}.
 func (a *Arcade) Status(ctx context.Context, txid string) (*ArcadeStatus, error) {

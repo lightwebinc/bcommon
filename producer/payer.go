@@ -407,6 +407,18 @@ func (p *Payer) dropSpent(ctx context.Context, what string, tx *transaction.Tran
 	}
 }
 
+// releaseSpentBy forgets, without returning, each reserved coin tx spends.
+func (p *Payer) releaseSpentBy(tx *transaction.Transaction) {
+	for _, o := range slices.Clone(p.spent) {
+		for _, in := range tx.Inputs {
+			if in.SourceTXID != nil && in.SourceTxOutIndex == o.Vout && strings.EqualFold(in.SourceTXID.String(), o.TxID) {
+				p.release(o)
+				break
+			}
+		}
+	}
+}
+
 // GiveBack returns every coin Take reserved to the pool, except one that
 // paid for a funding tree Trees put on the settlement leg, which is spent,
 // and one that a refusal at Settle, SettleAndWait or Await showed spent by
@@ -602,7 +614,10 @@ func (p *Payer) change(tx *transaction.Transaction, height uint32, mp *transacti
 
 // Settle hands tx to the settlement leg. It waits for the proof, as
 // SettleAndWait does, unless Async is set; then it returns once the leg has
-// accepted tx, with no proof, and the proof is collected later. what names
+// accepted tx, with no proof, and the proof is collected later. A leg that
+// took tx but gave no verdict (publish.ErrUnresolved) is an error wrapping
+// it: tx is not counted sent, and the coins it spends are released, not
+// given back, since it may still mine. what names
 // tx in the notes and errors ("funding tree").
 //
 // With Asset set, a transaction one of whose inputs the node shows spent by
@@ -631,6 +646,13 @@ func (p *Payer) Settle(ctx context.Context, what string, tx *transaction.Transac
 	}
 	p.note("%s %s: broadcasting via %s (%d bytes)", what, tx.TxID(), p.Settler.Name(), tx.Size())
 	if err := p.Settler.Submit(ctx, tx); err != nil {
+		if errors.Is(err, publish.ErrUnresolved) {
+			// The leg holds tx and it may yet mine: not sent, not
+			// refused. Its coins must not go back to the pool, where a
+			// second spend of them would race it.
+			p.releaseSpentBy(tx)
+			return nil, 0, fmt.Errorf("%s: settle: %w", what, err)
+		}
 		p.dropSpent(ctx, what, tx, err)
 		return nil, 0, fmt.Errorf("%s: settle: %w", what, err)
 	}
@@ -653,7 +675,9 @@ func (p *Payer) SettleAndWait(ctx context.Context, what string, tx *transaction.
 		return nil, 0, fmt.Errorf("%s: settle: no settlement leg", what)
 	}
 	p.note("%s %s: settling via %s (%d bytes)", what, tx.TxID(), p.Settler.Name(), tx.Size())
-	if err := p.Settler.Submit(ctx, tx); err != nil {
+	// No verdict from the leg is not a failure here: the proof this waits
+	// for is the verdict.
+	if err := p.Settler.Submit(ctx, tx); err != nil && !errors.Is(err, publish.ErrUnresolved) {
 		p.dropSpent(ctx, what, tx, err)
 		return nil, 0, fmt.Errorf("%s: settle: %w", what, err)
 	}
