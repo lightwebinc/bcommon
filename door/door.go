@@ -224,8 +224,14 @@ type Door struct {
 	evidence map[evKey]map[string][32]byte
 	carriers map[[32]byte]*hostEvidence
 	bySender map[string]int // hosts held per sender, over all its topics
-	saveErr  error          // the last save of Config.Grants, nil once one works
-	gen      uint64         // grants changed: a save of an older one is skipped
+	// waiting is host evidence on a sheet not yet held, by sheet: it is
+	// taken when the sheet is handed over (Object), since a relay may pass
+	// the evidence up before the sheet.
+	waiting   map[chainhash.Hash][]waitingEvidence
+	nWaiting  int
+	waitingBy map[string]int
+	saveErr   error  // the last save of Config.Grants, nil once one works
+	gen       uint64 // grants changed: a save of an older one is skipped
 
 	saveMu sync.Mutex // one save at a time, outside mu
 	saved  uint64     // the gen last written
@@ -278,7 +284,8 @@ func New(cfg Config) (*Door, error) {
 	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
 		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
 		owned: map[ownKey]ownHeld{}, ownedBy: map[string]int{},
-		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{}}
+		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{},
+		waiting: map[chainhash.Hash][]waitingEvidence{}, waitingBy: map[string]int{}}
 	copy(d.door[:], cfg.Door.Compressed())
 	if cfg.Grants != "" {
 		gs, err := loadGrants(cfg.Grants, cfg.Now(), cfg.Period)
@@ -350,12 +357,20 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 	case code != verify.Verified:
 		return StatusProofRefused
 	}
-	k := string(key)
+	st, ws := d.holdSheet(s, string(key))
+	for _, w := range ws {
+		d.Evidence(w.principal, w.key, w.topic, w.raw)
+	}
+	return st
+}
+
+// holdSheet holds a checked sheet and returns the evidence waiting on it.
+func (d *Door) holdSheet(s *postage.Sheet, k string) (Status, []waitingEvidence) {
 	now := d.cfg.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, ok := d.sheets[s.ID()]; ok {
-		return StatusOK
+		return StatusOK, d.takeWaitingLocked(s.ID())
 	}
 	if d.perKey[k] >= d.cfg.MaxSheets {
 		d.dropOldest(func(h *heldSheet) bool { return h.key == k }, nil)
@@ -363,12 +378,12 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 	if len(d.sheets) >= d.cfg.MaxSheetsTotal {
 		used := d.usedSheets(now)
 		if !d.dropOldest(func(*heldSheet) bool { return true }, used) {
-			return StatusProofUnknown
+			return StatusProofUnknown, nil
 		}
 	}
 	d.sheets[s.ID()] = &heldSheet{s: s, key: k, added: now}
 	d.perKey[k]++
-	return StatusOK
+	return StatusOK, d.takeWaitingLocked(s.ID())
 }
 
 // ownTopic takes an ownership proof from the sender whose key is key.

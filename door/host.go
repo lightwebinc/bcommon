@@ -55,7 +55,8 @@ type hostEvidence struct {
 // one that ends later is held.
 //
 // The answers: OK, held; PROOF-ENDING, held and ending within the renewal
-// window; PROOF-UNKNOWN, the sheet is not held (hand it over), the header
+// window; PROOF-UNKNOWN, the sheet is not held (hand it over: the carrier
+// waits for it, bounded, and is taken when it comes), the header
 // source could not answer, or the sender's topic, the sender or the door
 // is full; PROOF-REFUSED, the carrier does not admit the topic;
 // UNSUPPORTED, the door takes no host evidence (Config.Hosts nil).
@@ -103,6 +104,11 @@ func (d *Door) Evidence(principal string, key []byte, topic [32]byte, raw []byte
 	room := d.roomLocked(k, host, txid, now)
 	d.mu.Unlock()
 	if held == nil {
+		if d.wait(waitingEvidence{principal: principal, key: key, topic: topic, raw: raw,
+			until: until, txid: txid, host: host}, pk.Sheet, now) {
+			// The sheet came between the two looks: start again with it.
+			return d.Evidence(principal, key, topic, raw)
+		}
 		return StatusProofUnknown
 	}
 	if !room {
@@ -299,6 +305,23 @@ func (d *Door) Forget(principal string, topic [32]byte, host []byte) {
 			d.unhold(k, h)
 		}
 	}
+	// And what waits for its sheet, so a sheet handed over later does not
+	// bring back what was forgotten.
+	for sh, ws := range d.waiting {
+		kept := ws[:0]
+		for _, w := range ws {
+			if w.principal == principal && w.topic == topic && (host == nil || w.host == string(host)) {
+				d.unwaitLocked(w)
+			} else {
+				kept = append(kept, w)
+			}
+		}
+		if len(kept) == 0 {
+			delete(d.waiting, sh)
+		} else {
+			d.waiting[sh] = kept
+		}
+	}
 }
 
 // ErrRecheck is Recheck that could not ask about every block it holds:
@@ -388,4 +411,94 @@ func (d *Door) dropCarrierLocked(txid [32]byte) {
 		}
 	}
 	delete(d.carriers, txid)
+}
+
+// Bounds on host evidence waiting for its sheet.
+const (
+	maxWaiting       = 1024
+	maxWaitingSender = 64
+	// maxWaitingBytes is the largest carrier kept waiting. A host carrier
+	// is a small transaction; a larger one is answered as before, and its
+	// sender hands it over again with its sheet.
+	maxWaitingBytes = 16 << 10
+)
+
+// waitingEvidence is a carrier whose sheet the door does not hold yet.
+type waitingEvidence struct {
+	principal string
+	key       []byte
+	topic     [32]byte
+	raw       []byte
+	until     time.Time
+	txid      [32]byte
+	host      string
+}
+
+// wait holds a carrier until its sheet is handed over, or its end, and
+// reports whether the sheet is held after all (it came since the caller
+// looked). Past the bounds, what has ended is let go first; a carrier with
+// no room, or too large, is not held, and its sender hears PROOF-UNKNOWN as
+// it would anyway.
+func (d *Door) wait(w waitingEvidence, sheet chainhash.Hash, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sheets[sheet] != nil {
+		return true
+	}
+	if len(w.raw) > maxWaitingBytes {
+		return false
+	}
+	for _, x := range d.waiting[sheet] {
+		if x.txid == w.txid && x.principal == w.principal {
+			return false
+		}
+	}
+	if d.nWaiting >= maxWaiting || d.waitingBy[w.principal] >= maxWaitingSender {
+		d.expireWaitingLocked(now)
+	}
+	if d.nWaiting >= maxWaiting || d.waitingBy[w.principal] >= maxWaitingSender {
+		return false
+	}
+	w.key, w.raw = bytes.Clone(w.key), bytes.Clone(w.raw)
+	d.waiting[sheet] = append(d.waiting[sheet], w)
+	d.nWaiting++
+	d.waitingBy[w.principal]++
+	return false
+}
+
+func (d *Door) expireWaitingLocked(now time.Time) {
+	for sh, ws := range d.waiting {
+		kept := ws[:0]
+		for _, w := range ws {
+			if now.Before(w.until) {
+				kept = append(kept, w)
+			} else {
+				d.unwaitLocked(w)
+			}
+		}
+		if len(kept) == 0 {
+			delete(d.waiting, sh)
+		} else {
+			d.waiting[sh] = kept
+		}
+	}
+}
+
+func (d *Door) unwaitLocked(w waitingEvidence) {
+	d.nWaiting--
+	if n := d.waitingBy[w.principal] - 1; n > 0 {
+		d.waitingBy[w.principal] = n
+	} else {
+		delete(d.waitingBy, w.principal)
+	}
+}
+
+// takeWaitingLocked removes and returns the evidence waiting on sheet.
+func (d *Door) takeWaitingLocked(sheet chainhash.Hash) []waitingEvidence {
+	ws := d.waiting[sheet]
+	delete(d.waiting, sheet)
+	for _, w := range ws {
+		d.unwaitLocked(w)
+	}
+	return ws
 }
