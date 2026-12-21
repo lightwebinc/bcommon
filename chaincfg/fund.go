@@ -14,6 +14,7 @@ import (
 
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/nodeapi"
+	bpub "github.com/lightwebinc/bcommon/publish"
 )
 
 // Funded is what an import of a payment took into a pool.
@@ -78,7 +79,9 @@ func (v *View) FundBEEF(ctx context.Context, s *bwallet.Signer, pool *bwallet.Po
 		return Funded{}, err
 	}
 	if !im.Mined && v.Settler != nil {
-		if err := v.Settler.Submit(ctx, im.Tx); err != nil && !strings.Contains(strings.ToLower(err.Error()), "already") {
+		// No verdict yet is in flight: the outputs are taken Unproven,
+		// unspendable until the proof is collected.
+		if err := v.Settler.Submit(ctx, im.Tx); err != nil && !strings.Contains(strings.ToLower(err.Error()), "already") && !errors.Is(err, bpub.ErrUnresolved) {
 			return Funded{}, fmt.Errorf("payment %s: the settlement leg did not take it: %w", im.Txid, err)
 		}
 	}

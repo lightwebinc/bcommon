@@ -168,13 +168,11 @@ func TestArcadeTextsAreFrozen(t *testing.T) {
 	a, _ := arcadeFor(t, &fakeArcade{post: []func(http.ResponseWriter, string){accepted("RECEIVED")}, statuses: []string{"DOUBLE_SPEND_ATTEMPTED"}, extra: "competing spend"}, tx)
 	add("the network refused", a.Submit(ctx, tx), "publish: the network refused "+txid+": DOUBLE_SPEND_ATTEMPTED: competing spend")
 
-	// No verdict inside the bound is a note, not an error.
+	// No verdict inside the bound is a note and an unresolved error.
 	tx = efTx(t)
 	txid = tx.TxID().String()
 	a, notes := arcadeFor(t, &fakeArcade{post: []func(http.ResponseWriter, string){accepted("RECEIVED")}, statuses: []string{"SENT_TO_NETWORK"}}, tx)
-	if err := a.Submit(ctx, tx); err != nil {
-		t.Fatal(err)
-	}
+	add("no verdict", a.Submit(ctx, tx), "publish: arcade holds "+txid+" as SENT_TO_NETWORK; no network verdict after 300ms")
 	if want := "arcade holds " + txid + " as SENT_TO_NETWORK; the network's verdict had not arrived after 300ms"; len(*notes) != 1 || (*notes)[0] != want {
 		t.Errorf("verdict note %q, frozen as %q", *notes, want)
 	}
@@ -198,8 +196,8 @@ func TestArcadeTextsAreFrozen(t *testing.T) {
 		var held []string
 		a := &Arcade{Base: blind.URL, Verdict: 300 * time.Millisecond, Poll: 20 * time.Millisecond,
 			Note: func(format string, args ...any) { held = append(held, fmt.Sprintf(format, args...)) }}
-		if err := a.Submit(ctx, tx); err != nil {
-			t.Errorf("posted %s, no status read: %v, want nil", posted, err)
+		if err := a.Submit(ctx, tx); !errors.Is(err, ErrUnresolved) {
+			t.Errorf("posted %s, no status read: %v, want unresolved", posted, err)
 		}
 		if gets.Load() == 0 {
 			t.Errorf("posted %s: the status endpoint was never asked", posted)

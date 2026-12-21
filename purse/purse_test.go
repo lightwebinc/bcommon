@@ -309,11 +309,14 @@ func TestWhatAnApplicationWords(t *testing.T) {
 	if err := payee.Broadcast(ctx, in); !errors.Is(err, ErrNoSettler) {
 		t.Errorf("no leg: %v", err)
 	}
-	payee.Settler = settler
+	// A leg that takes the payment but gives no verdict has it in flight:
+	// not an error, the proof wait decides.
+	payee.Settler = unresolvedLeg{settler}
 	r.chain.SetHold(true)
 	if err := payee.Broadcast(ctx, in); err != nil {
 		t.Fatal(err)
 	}
+	payee.Settler = settler
 	payee.Wait = 50 * time.Millisecond
 	err = payee.Await(ctx, in)
 	var refused *RefusedError
@@ -331,4 +334,15 @@ func TestWhatAnApplicationWords(t *testing.T) {
 	if err := payee.Take(in); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// unresolvedLeg submits through its leg, then answers as arcade does when no
+// verdict arrives.
+type unresolvedLeg struct{ publish.Settler }
+
+func (u unresolvedLeg) Submit(ctx context.Context, tx *transaction.Transaction) error {
+	if err := u.Settler.Submit(ctx, tx); err != nil {
+		return err
+	}
+	return &publish.UnresolvedError{TxID: tx.TxID().String(), Status: "SENT_TO_NETWORK"}
 }

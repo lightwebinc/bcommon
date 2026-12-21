@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/lightwebinc/bcommon/chainview"
 	"github.com/lightwebinc/bcommon/nodeapi"
 )
 
@@ -181,9 +182,8 @@ func TestArcadeSubmitRetriesBackpressureOnly(t *testing.T) {
 	}
 }
 
-// No verdict inside the bound is not a failure: the transaction is in
-// arcade's hands. Waiting on would put a publisher back to waiting for a
-// block, which is what this settler exists to avoid.
+// A negative Verdict is the caller's choice to wait for none: arcade taking
+// the transaction is all Submit reports, and the caller watches for its proof.
 func TestArcadeSubmitWaitsForNoVerdictWhenToldNotTo(t *testing.T) {
 	tx := efTx(t)
 	f := &fakeArcade{post: []func(http.ResponseWriter, string){accepted("RECEIVED")}, statuses: []string{"SENT_TO_NETWORK"}}
@@ -209,8 +209,13 @@ func TestArcadeSubmitDoesNotWaitPastTheBound(t *testing.T) {
 	f := &fakeArcade{post: []func(http.ResponseWriter, string){accepted("RECEIVED")}, statuses: []string{"SENT_TO_NETWORK"}}
 	a, notes := arcadeFor(t, f, tx)
 	start := time.Now()
-	if err := a.Submit(context.Background(), tx); err != nil {
-		t.Fatal(err)
+	err := a.Submit(context.Background(), tx)
+	var ue *UnresolvedError
+	if !errors.Is(err, ErrUnresolved) || !errors.As(err, &ue) || ue.Status != "SENT_TO_NETWORK" {
+		t.Fatalf("no verdict inside the bound: want an unresolved error, got %v", err)
+	}
+	if _, refused := chainview.RefusedAnswer(err); refused {
+		t.Fatalf("an unresolved transaction reads as refused: %v", err)
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("waited %s past a 300ms bound", time.Since(start))
@@ -312,5 +317,20 @@ func TestArcadeSubmitHeldToTheNodePassesOverNoEvidence(t *testing.T) {
 		if err := a.Submit(context.Background(), tx); err != nil {
 			t.Fatalf("%s: %v", status, err)
 		}
+	}
+}
+
+// A wait cut short by the caller after arcade took the transaction is
+// unresolved, not a plain context error: the transaction may still mine.
+func TestArcadeSubmitCancelledWaitIsUnresolved(t *testing.T) {
+	tx := efTx(t)
+	f := &fakeArcade{post: []func(http.ResponseWriter, string){accepted("RECEIVED")}, statuses: []string{"SENT_TO_NETWORK"}}
+	a, _ := arcadeFor(t, f, tx)
+	a.Verdict = 10 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err := a.Submit(ctx, tx)
+	if !errors.Is(err, ErrUnresolved) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled wait: %v", err)
 	}
 }

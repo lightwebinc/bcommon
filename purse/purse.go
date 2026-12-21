@@ -298,7 +298,9 @@ func (p *Purse) Broadcast(ctx context.Context, in *Incoming) error {
 	for _, anc := range Unmined(in.Tx) {
 		_ = p.Settler.Submit(ctx, anc)
 	}
-	if err := p.Settler.Submit(ctx, in.Tx); err != nil && !alreadyKnown(err) {
+	// A leg that holds the payment with no verdict yet has it in flight:
+	// the node's view of its inputs, then the proof wait, decide.
+	if err := p.Settler.Submit(ctx, in.Tx); err != nil && !alreadyKnown(err) && !errors.Is(err, publish.ErrUnresolved) {
 		if why, ok := chainview.RefusedAnswer(err); ok {
 			return &RefusedError{Txid: in.Txid, Why: why}
 		}

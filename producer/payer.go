@@ -602,7 +602,10 @@ func (p *Payer) change(tx *transaction.Transaction, height uint32, mp *transacti
 
 // Settle hands tx to the settlement leg. It waits for the proof, as
 // SettleAndWait does, unless Async is set; then it returns once the leg has
-// accepted tx, with no proof, and the proof is collected later. what names
+// accepted tx, with no proof, and the proof is collected later. A leg that
+// took tx but gave no verdict (publish.ErrUnresolved) is in flight the same
+// way: nil, with a note, and the proof or refusal collected later decides;
+// its coins are not given back, since it may still mine. what names
 // tx in the notes and errors ("funding tree").
 //
 // With Asset set, a transaction one of whose inputs the node shows spent by
@@ -631,8 +634,20 @@ func (p *Payer) Settle(ctx context.Context, what string, tx *transaction.Transac
 	}
 	p.note("%s %s: broadcasting via %s (%d bytes)", what, tx.TxID(), p.Settler.Name(), tx.Size())
 	if err := p.Settler.Submit(ctx, tx); err != nil {
-		p.dropSpent(ctx, what, tx, err)
-		return nil, 0, fmt.Errorf("%s: settle: %w", what, err)
+		if !errors.Is(err, publish.ErrUnresolved) {
+			p.dropSpent(ctx, what, tx, err)
+			return nil, 0, fmt.Errorf("%s: settle: %w", what, err)
+		}
+		// The leg holds tx with no verdict yet: it is in flight, as an
+		// accepted one is, and its proof (or a refusal) is collected
+		// later from the record the caller keeps, which adopts its
+		// change or returns its coins. Not counted as accepted.
+		p.note("%s %s: the leg holds it with no network verdict yet; its proof or refusal is collected later", what, tx.TxID())
+		if err := nodeapi.SpentElsewhereIn(ctx, p.chain(), tx); err != nil {
+			p.dropSpent(ctx, what, tx, err)
+			return nil, 0, fmt.Errorf("%s: settle: %w: %w", what, ErrRefused, err)
+		}
+		return nil, 0, nil
 	}
 	// The leg's acceptance is not the node's view: arcade has accepted a
 	// transaction whose input was already spent and mined, and the tcp
@@ -653,7 +668,9 @@ func (p *Payer) SettleAndWait(ctx context.Context, what string, tx *transaction.
 		return nil, 0, fmt.Errorf("%s: settle: no settlement leg", what)
 	}
 	p.note("%s %s: settling via %s (%d bytes)", what, tx.TxID(), p.Settler.Name(), tx.Size())
-	if err := p.Settler.Submit(ctx, tx); err != nil {
+	// No verdict from the leg is not a failure here: the proof this waits
+	// for is the verdict.
+	if err := p.Settler.Submit(ctx, tx); err != nil && !errors.Is(err, publish.ErrUnresolved) {
 		p.dropSpent(ctx, what, tx, err)
 		return nil, 0, fmt.Errorf("%s: settle: %w", what, err)
 	}
