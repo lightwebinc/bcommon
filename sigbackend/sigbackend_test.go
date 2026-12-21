@@ -14,29 +14,32 @@ import (
 
 func TestParse(t *testing.T) {
 	for s, want := range map[string]Backend{
-		"go": Go, "default": Go, "native": Native, "bdk": Native,
+		"go": Go, "native": Native,
 	} {
 		if b, err := Parse(s); err != nil || b != want {
 			t.Fatalf("Parse(%q) = %q, %v", s, b, err)
 		}
 	}
-	for _, s := range []string{"", "Go", "BDK", "decred"} {
+	for _, s := range []string{"", "Go", "default", "bdk", "decred"} {
 		if _, err := Parse(s); err == nil {
 			t.Fatalf("Parse(%q) accepted", s)
 		}
 	}
 }
 
-// TestBackends signs under each backend compiled in and verifies every
-// signature under every backend: all are low-S and cross-verify.
+// TestBackends signs under Go and, when compiled in, Native, and verifies
+// every signature under each: they cross-verify.
 func TestBackends(t *testing.T) {
 	defer func() { _ = Install(Go) }()
 	priv, _ := ec.PrivateKeyFromBytes([]byte("bcommon sigbackend test key 0001"))
 	digest := sha256.Sum256([]byte("bcommon"))
 	wrong := sha256.Sum256([]byte("other"))
-	backends := Available()
-	if NativeAvailable() != slices.Contains(backends, Native) {
-		t.Fatalf("Available() = %v with native %v", backends, NativeAvailable())
+	if NativeAvailable() != slices.Contains(Available(), Native) {
+		t.Fatalf("Available() = %v with native %v", Available(), NativeAvailable())
+	}
+	backends := []Backend{Go}
+	if NativeAvailable() {
+		backends = append(backends, Native)
 	}
 	if !NativeAvailable() {
 		if err := Install(Native); err == nil {
@@ -74,11 +77,15 @@ func TestBackends(t *testing.T) {
 			}
 		}
 	}
-	if got := InstallDefault(); NativeAvailable() != (got == Native) || Name() != got {
-		t.Fatalf("InstallDefault chose %q, installed %q", got, Name())
+	got := InstallBest()
+	if NativeAvailable() != (got == Native) || Name() != got {
+		t.Fatalf("InstallBest chose %q, installed %q", got, Name())
 	}
-	if err := Install("x"); err == nil {
-		t.Fatal("unknown backend installed")
+	if err := Install("x"); err == nil || Name() != got {
+		t.Fatalf("unknown backend: %v, installed %q", err, Name())
+	}
+	if !sigs[0].Verify(digest[:], priv.PubKey()) {
+		t.Fatal("a refused install changed the verifier")
 	}
 }
 
@@ -95,7 +102,13 @@ func TestRegister(t *testing.T) {
 	}
 	called := false
 	refuse := func(_, _, _ []byte) bool { called = true; return false }
-	for _, name := range []Backend{"", Go, Native, "default", "bdk"} {
+	t.Cleanup(func() { // the registry is the process's: leave it as found
+		mu.Lock()
+		defer mu.Unlock()
+		delete(extra, "refuser")
+		order = slices.DeleteFunc(order, func(b Backend) bool { return b == "refuser" })
+	})
+	for _, name := range []Backend{"", Go, Native} {
 		if err := Register(name, refuse); err == nil {
 			t.Fatalf("the name %q was registered", name)
 		}
@@ -112,8 +125,16 @@ func TestRegister(t *testing.T) {
 	if b, err := Parse("refuser"); err != nil || b != "refuser" || !slices.Contains(Available(), b) {
 		t.Fatalf("Parse and Available after Register: %q %v %v", b, err, Available())
 	}
+	if NativeAvailable() { // from Native, so its signer must be taken out too
+		if err := Install(Native); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := Install("refuser"); err != nil || Name() != "refuser" {
-		t.Fatal(err)
+		t.Fatalf("install: %v, installed %q", err, Name())
+	}
+	if _, err := priv.Sign(d[:]); err != nil {
+		t.Fatalf("signing under a registered verifier: %v", err)
 	}
 	if sig.Verify(d[:], priv.PubKey()) || !called {
 		t.Fatalf("the registered verifier is not consulted (called %v)", called)

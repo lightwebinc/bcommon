@@ -36,6 +36,10 @@ jobs:
         run: go build ./...
       - name: test
         run: go test -race ./...
+      # The native signature backend is behind a build tag, so the run above
+      # compiles only its stand-in.
+      - name: test, native signature backend
+        run: go vet -tags bdk ./sigbackend && go test -race -tags bdk ./sigbackend
       # int is 32 bits on a 32-bit target, so an index check that converts a
       # uint32 to int wraps there from 1<<31 up and passes what it must
       # refuse. The race detector does not run on 386, so this leg is plain.

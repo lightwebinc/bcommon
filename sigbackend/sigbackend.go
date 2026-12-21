@@ -30,11 +30,9 @@ import (
 type Backend string
 
 const (
-	// Go is go-sdk's built-in pure-Go signer and verifier. Parse also
-	// takes "default" for it.
+	// Go is go-sdk's built-in pure-Go signer and verifier.
 	Go Backend = "go"
-	// Native is GoBDK's libsecp256k1 (build tag bdk, cgo). Parse also
-	// takes "bdk" for it.
+	// Native is GoBDK's libsecp256k1 (build tag bdk, cgo).
 	Native Backend = "native"
 )
 
@@ -52,16 +50,20 @@ var (
 // Register adds a verifier under a name, for Parse, Available and Install.
 // Installed, it serves both of go-sdk's verification hooks, and signing
 // stays on go-sdk's built-in signer. The name must be new and v not nil.
-// Call it at startup, before any Install.
+// Call it at startup, before flags are parsed (Parse knows a name only once
+// it is registered).
 func Register(name Backend, v Verifier) error {
 	mu.Lock()
 	defer mu.Unlock()
 	switch name {
-	case "", Go, Native, "default", "bdk":
+	case "", Go, Native:
 		return fmt.Errorf("sigbackend: the name %q is taken", name)
 	}
-	if _, ok := extra[name]; ok || v == nil {
-		return fmt.Errorf("sigbackend: %q is registered already, or its verifier is nil", name)
+	if v == nil {
+		return fmt.Errorf("sigbackend: the verifier for %q is nil", name)
+	}
+	if _, ok := extra[name]; ok {
+		return fmt.Errorf("sigbackend: %q is registered already", name)
 	}
 	extra[name] = v
 	order = append(order, name)
@@ -72,10 +74,15 @@ func Register(name Backend, v Verifier) error {
 // binary.
 func NativeAvailable() bool { return nativeAvailable }
 
-// Available lists the backends compiled into this binary.
+// Available lists the backends this binary can install: Go, those
+// registered, and Native when it is compiled in.
 func Available() []Backend {
 	mu.Lock()
 	defer mu.Unlock()
+	return availableLocked()
+}
+
+func availableLocked() []Backend {
 	bs := append([]Backend{Go}, order...)
 	if nativeAvailable {
 		bs = append(bs, Native)
@@ -83,22 +90,16 @@ func Available() []Backend {
 	return bs
 }
 
-// Parse reads a flag value: a backend's name, or one of the two older
-// spellings ("default" for Go, "bdk" for Native). It does not say whether
-// the native backend is compiled in; Install does.
+// Parse reads a flag value: exactly a backend's name. It does not say
+// whether the native backend is compiled in; Install does.
 func Parse(s string) (Backend, error) {
-	switch s {
-	case string(Go), "default":
-		return Go, nil
-	case string(Native), "bdk":
-		return Native, nil
-	}
 	mu.Lock()
 	defer mu.Unlock()
-	if _, ok := extra[Backend(s)]; ok {
-		return Backend(s), nil
+	b := Backend(s)
+	if _, ok := extra[b]; ok || b == Go || b == Native {
+		return b, nil
 	}
-	return "", fmt.Errorf("sigbackend: unknown backend %q (want %q or %q)", s, Go, Native)
+	return "", fmt.Errorf("sigbackend: unknown backend %q (this binary has %v)", s, availableLocked())
 }
 
 // Install selects b. Asking for Native in a binary built without it is an
@@ -129,9 +130,10 @@ func Install(b Backend) error {
 	return nil
 }
 
-// InstallDefault installs Native when it is compiled in and Go otherwise,
-// and returns the choice.
-func InstallDefault() Backend {
+// InstallBest installs Native when it is compiled in and Go otherwise, and
+// returns the choice. It is not a reset: Install(Go) puts go-sdk's own path
+// back.
+func InstallBest() Backend {
 	b := Go
 	if nativeAvailable {
 		b = Native
