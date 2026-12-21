@@ -204,50 +204,69 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	}
 
 	// 1. Bounds and shape.
+	tx, txid, sheet, code, why := v.parse(proof)
+	if code != "" {
+		return refuse(code, "%s", why)
+	}
+	return v.check(ctx, tx, txid, sheet, p, true, nil)
+}
+
+// parse is step 1 of the order: a stamp proof's bounds and shape. It
+// returns the carrier with its sheet attached, or the refusal.
+func (v *Verifier) parse(proof []byte) (*transaction.Transaction, chainhash.Hash, *transaction.Transaction, verify.Code, string) {
+	var none chainhash.Hash
+	no := func(c verify.Code, format string, args ...any) (*transaction.Transaction, chainhash.Hash, *transaction.Transaction, verify.Code, string) {
+		return nil, none, nil, c, fmt.Sprintf(format, args...)
+	}
 	bound := v.bound()
 	if len(proof) > bound {
-		return refuse(verify.RefusedDecode, "the proof is %d bytes, over %d", len(proof), bound)
+		return no(verify.RefusedDecode, "the proof is %d bytes, over %d", len(proof), bound)
 	}
 	if len(proof) < 4 || binary.LittleEndian.Uint32(proof) != atomicVersion {
-		return refuse(verify.RefusedDecode, "the proof is not Atomic BEEF")
+		return no(verify.RefusedDecode, "the proof is not Atomic BEEF")
 	}
 	beef, tx, txid, err := guard.ParseBEEFWithin(proof, bound, proofLimits)
 	if err != nil || tx == nil || txid == nil {
-		return refuse(verify.RefusedDecode, "the proof does not parse: %v", err)
+		return no(verify.RefusedDecode, "the proof does not parse: %v", err)
 	}
 	if tx.MerklePath != nil {
-		return refuse(verify.RefusedBump, "the carrier comes with a Merkle path: a carrier is never mined, so the path is forged")
+		return no(verify.RefusedBump, "the carrier comes with a Merkle path: a carrier is never mined, so the path is forged")
 	}
 	if len(tx.Inputs) != 1 || tx.Inputs[0] == nil {
-		return refuse(verify.RefusedDecode, "the carrier has %d inputs, not one", len(tx.Inputs))
+		return no(verify.RefusedDecode, "the carrier has %d inputs, not one", len(tx.Inputs))
 	}
 	if len(tx.Outputs) != 1 {
-		return refuse(verify.RefusedDecode, "the carrier has %d outputs, not one", len(tx.Outputs))
+		return no(verify.RefusedDecode, "the carrier has %d outputs, not one", len(tx.Outputs))
 	}
 	in := tx.Inputs[0]
 	sheet := in.SourceTransaction
 	if sheet == nil {
-		return refuse(verify.RefusedBump, "the sheet is not in the proof")
+		return no(verify.RefusedBump, "the sheet is not in the proof")
 	}
 	if sheet.MerklePath == nil {
-		return refuse(verify.RefusedBump, "the sheet %s carries no Merkle path of its own: it was never mined, or its proof was left out", sheet.TxID())
+		return no(verify.RefusedBump, "the sheet %s carries no Merkle path of its own: it was never mined, or its proof was left out", sheet.TxID())
 	}
 	if n, b := len(beef.Transactions), len(beef.BUMPs); n != 2 || b != 1 {
-		return refuse(verify.RefusedDecode, "the proof holds %d transactions and %d Merkle paths, not two and one", n, b)
+		return no(verify.RefusedDecode, "the proof holds %d transactions and %d Merkle paths, not two and one", n, b)
 	}
 	for _, bt := range beef.Transactions {
 		if bt == nil || bt.Transaction == nil {
-			return refuse(verify.RefusedDecode, "the proof names a transaction it does not hold")
+			return no(verify.RefusedDecode, "the proof names a transaction it does not hold")
 		}
 	}
-	return v.check(ctx, tx, *txid, sheet, p, true)
+	return tx, *txid, sheet, "", ""
 }
 
 // check runs the rest of the order on a carrier whose one input has its
 // sheet attached. prove is false for a sheet AddSheet proved: step 8 then
 // runs the carrier's script alone, with no question to the header source.
+//
+// owner, when set, makes it an ownership check (ProveTopic): at step 6 the
+// stamp needs only the profile's tag, its key being tied to its minter by
+// the script at step 8; owner then judges the payload against the sheet;
+// steps 7, 9 and 10 and the record of stamps used are skipped.
 func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid chainhash.Hash, sheet *transaction.Transaction,
-	p Profile, prove bool) (*Stamp, verify.Code, string) {
+	p Profile, prove bool, owner func(payload []byte, sheet chainhash.Hash) (verify.Code, string)) (*Stamp, verify.Code, string) {
 	in := tx.Inputs[0]
 	vout := in.SourceTxOutIndex
 	if uint64(vout) >= uint64(len(sheet.Outputs)) || sheet.Outputs[vout] == nil {
@@ -308,6 +327,27 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 	stampKey, ok := carrier.DecodeFunding(stampOut.LockingScript, p.Carrier.FundingTag)
 	if !ok {
 		return refuse(verify.RefusedDecode, "the carrier does not spend a stamp of this profile")
+	}
+	if owner != nil {
+		if code, why := owner(car.Payload, *sheet.TxID()); code != "" {
+			return refuse(code, "%s", why)
+		}
+		if prove {
+			if code, why := v.prove(ctx, tx, sheet, sheet.MerklePath.BlockHeight); code != "" {
+				return refuse(code, "%s", why)
+			}
+		} else if ok, err := spv.VerifyScripts(ctx, tx); err != nil || !ok {
+			return refuse(verify.RefusedSig, "the carrier's input does not satisfy the stamp: %v", err)
+		}
+		s := &Stamp{
+			Outpoint: transaction.Outpoint{Txid: *sheet.TxID(), Index: in.SourceTxOutIndex},
+			Value:    stampOut.Satoshis,
+			Height:   sheet.MerklePath.BlockHeight,
+			Payload:  bytes.Clone(car.Payload),
+			Carrier:  txid,
+		}
+		copy(s.Minter[:], identity.Compressed())
+		return s, verify.Verified, ""
 	}
 	fd := p.Carrier.FundingDerivation()
 	if p.StampKeyID != nil {

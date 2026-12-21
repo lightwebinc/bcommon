@@ -269,7 +269,7 @@ func highS(tx *transaction.Transaction) error {
 	return nil
 }
 
-func postages() (*postageVector, error) {
+func postages() (*postageVector, *topicVector, error) {
 	ctx := context.Background()
 	key := func(b byte) *ec.PrivateKey {
 		k, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{b}, 32))
@@ -278,7 +278,7 @@ func postages() (*postageVector, error) {
 	minter, door, away, otherMinter := key(0x42), key(0x43), key(0x44), key(0x45)
 	w, err := wallet.NewCompletedProtoWallet(minter)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	k := &postageKit{ctx: ctx, pd: &pushdrop.PushDrop{Wallet: w, Originator: originator},
 		minter: minter, other: otherMinter, door: door, away: away, vouts: map[string]uint32{}}
@@ -286,15 +286,15 @@ func postages() (*postageVector, error) {
 	// The coin: mined, two outputs to the minter, one for each sheet.
 	addr, err := script.NewAddressFromPublicKey(minter.PubKey(), true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	pay, err := p2pkh.Lock(addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	payer, err := p2pkh.Unlock(minter, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	coin := transaction.NewTransaction()
 	nowhere := chainhash.Hash(bytes.Repeat([]byte{0x12}, 32))
@@ -304,7 +304,7 @@ func postages() (*postageVector, error) {
 	coin.AddOutput(&transaction.TransactionOutput{Satoshis: 20000, LockingScript: pay})
 	coinRoot, err := mine(coin, postageCoinHeight, 0x23, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	k.tracker = roots{postageCoinHeight: coinRoot}
 
@@ -348,39 +348,39 @@ func postages() (*postageVector, error) {
 		})
 	}
 	if k.sheet, err = buildSheet(0); err != nil {
-		return nil, fmt.Errorf("sheet: %w", err)
+		return nil, nil, fmt.Errorf("sheet: %w", err)
 	}
 	// The unmined twin: the same sheet with no path, its coin in the proof.
 	if k.unmined, err = transaction.NewTransactionFromBytes(k.sheet.Bytes()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	k.unmined.Inputs[0].SourceTransaction = coin
 	sheetRoot, err := mine(k.sheet, postageSheetHeight, 0x34, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	k.tracker[postageSheetHeight] = sheetRoot
 	// The lone sheet: mined in a block no header source holds.
 	if k.lone, err = buildSheet(1); err != nil {
-		return nil, fmt.Errorf("lone sheet: %w", err)
+		return nil, nil, fmt.Errorf("lone sheet: %w", err)
 	}
 	if _, err := mine(k.lone, postageLoneHeight, 0x35, true); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// The door recomputes the key of a stamp made out to it, from its own
 	// key alone; the generator holds the minter to that before writing.
 	dw, err := wallet.NewCompletedProtoWallet(door)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	got, err := dw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
 		ProtocolID: protocol, KeyID: postageStampKeyID, Counterparty: other(minter)}}, originator)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if d := pushdrop.Decode(k.sheet.Outputs[k.vouts["madeOut"]].LockingScript); d == nil || !d.LockingPublicKey.IsEqual(got.PublicKey) {
-		return nil, fmt.Errorf("the door does not recompute the key of the stamp made out to it")
+		return nil, nil, fmt.Errorf("the door does not recompute the key of the stamp made out to it")
 	}
 
 	v := &postageVector{
@@ -596,7 +596,7 @@ func postages() (*postageVector, error) {
 	}
 	for _, c := range cases {
 		if _, err := one(c.name, c.kind, c.step, c.pol, c.code, c.atLeast, c.stamp, c.edit); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -604,15 +604,15 @@ func postages() (*postageVector, error) {
 	// writes.
 	base, err := k.honest(k.vouts["open"], anyone(), "used before")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	used, err := k.carrier(base)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	usedProof, err := atomic(used)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stranger := chainhash.Hash(sha256.Sum256([]byte("another carrier")))
 	seenOn := func(carrier string) *postageSeen {
@@ -632,7 +632,7 @@ func postages() (*postageVector, error) {
 	// for the minter signing two.
 	forged, err := transaction.NewTransactionFromBytes(used.Bytes())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	forged.Inputs[0].SourceTransaction = k.sheet
 	us := append(script.Script{}, *forged.Inputs[0].UnlockingScript...)
@@ -640,20 +640,20 @@ func postages() (*postageVector, error) {
 	forged.Inputs[0].UnlockingScript = &us
 	fp, err := atomic(forged)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	add("forged carrier on a used stamp", "open", 8, postagePolicy{Seen: seenOn(used.TxID().String())}, "REFUSED-SIG", false, fp, nil)
 
 	// A carrier that spends an output the sheet does not have.
 	missing, err := transaction.NewTransactionFromBytes(used.Bytes())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	missing.Inputs[0].SourceTransaction = k.sheet
 	missing.Inputs[0].SourceTxOutIndex = 99
 	mp1, err := atomic(missing)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	add("spends an output the sheet does not have", "open", 1, postagePolicy{}, "REFUSED-DECODE", false, mp1, nil)
 
@@ -661,21 +661,21 @@ func postages() (*postageVector, error) {
 	add("truncated", "open", 1, postagePolicy{}, "REFUSED-DECODE", false, hex.EncodeToString(raw[:len(raw)-10]), nil)
 	plain, err := used.BEEF()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	add("not Atomic BEEF", "open", 1, postagePolicy{}, "REFUSED-DECODE", false, hex.EncodeToString(plain), nil)
 
 	// A carrier mined into a block of its own: its path is forged.
 	minedCarrier, err := k.carrier(base)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := mine(minedCarrier, postageLoneHeight+1, 0x36, true); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p, err := atomic(minedCarrier)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	add("carrier with a Merkle path", "open", 1, postagePolicy{}, "REFUSED-BUMP", false, p, nil)
 
@@ -684,31 +684,31 @@ func postages() (*postageVector, error) {
 	onUnmined.sheet = k.unmined
 	cu, err := k.carrier(onUnmined)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p, err = atomic(cu); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	add("sheet never mined", "open", 1, postagePolicy{}, "REFUSED-BUMP", false, p, nil)
 
 	// One transaction too many: the sheet's coin, with its own path.
 	extra := transaction.NewBeefV2()
 	if _, err := extra.MergeTransaction(used); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := extra.MergeTransaction(coin); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// go-sdk's AtomicBytes keeps the subject's ancestry alone, so the
 	// wrapper is written here around the whole BEEF.
 	whole, err := extra.Bytes()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	eb := append(binary.LittleEndian.AppendUint32(nil, transaction.ATOMIC_BEEF), used.TxID()[:]...)
 	eb = append(eb, whole...)
 	if back, _, _, err := transaction.ParseBeef(eb); err != nil || len(back.Transactions) != 3 {
-		return nil, fmt.Errorf("a third transaction: go-sdk does not read back three transactions: %v", err)
+		return nil, nil, fmt.Errorf("a third transaction: go-sdk does not read back three transactions: %v", err)
 	}
 	add("a third transaction", "open", 1, postagePolicy{}, "REFUSED-DECODE", false, hex.EncodeToString(eb), nil)
 
@@ -716,7 +716,7 @@ func postages() (*postageVector, error) {
 	// not this sheet's.
 	moved, err := transaction.NewTransactionFromBytes(k.sheet.Bytes())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	moved.Inputs[0].SourceTransaction = coin
 	mp := *k.sheet.MerklePath
@@ -726,10 +726,10 @@ func postages() (*postageVector, error) {
 	onMoved.sheet = moved
 	cm, err := k.carrier(onMoved)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p, err = atomic(cm); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	add("path at another block's height", "open", 8, postagePolicy{}, "REFUSED-BUMP", false, p, nil)
 
@@ -768,7 +768,7 @@ func postages() (*postageVector, error) {
 	for _, to := range []wallet.Counterparty{other(door), other(door), other(away)} {
 		l, err := tiStamp(to)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tiOuts = append(tiOuts, &transaction.TransactionOutput{Satoshis: postageStampSats, LockingScript: l})
 	}
@@ -785,12 +785,12 @@ func postages() (*postageVector, error) {
 		return tx, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("interest sheet: %w", err)
+		return nil, nil, fmt.Errorf("interest sheet: %w", err)
 	}
 	const tiHeight = postageSheetHeight + 2
 	tiRoot, err := mine(tiSheet, tiHeight, 0x37, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	k.tracker[tiHeight] = tiRoot
 	v.Blocks = append(v.Blocks, postageBlock{tiHeight, tiRoot.String()})
@@ -798,10 +798,10 @@ func postages() (*postageVector, error) {
 	gotTI, err := dw.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
 		ProtocolID: tiProto, KeyID: tiKeyID, Counterparty: other(minter)}}, originator)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if d := pushdrop.Decode(tiSheet.Outputs[0].LockingScript); d == nil || !d.LockingPublicKey.IsEqual(gotTI.PublicKey) {
-		return nil, fmt.Errorf("the door does not recompute the key of the interest stamp made out to it")
+		return nil, nil, fmt.Errorf("the door does not recompute the key of the interest stamp made out to it")
 	}
 	tiCarrier := func(vout uint32, to wallet.Counterparty, payload []byte) (*transaction.Transaction, error) {
 		rec, err := tiRecord(payload)
@@ -814,10 +814,10 @@ func postages() (*postageVector, error) {
 	doorID := door.PubKey().Compressed()
 	tiGood, err := tiCarrier(0, other(door), tiPayload(doorID, sheetKey, 1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if ok, err := overlaySPV(ctx, tiGood, k.tracker); err != nil || !ok {
-		return nil, fmt.Errorf("interest carrier does not verify: ok=%v err=%v", ok, err)
+		return nil, nil, fmt.Errorf("interest carrier does not verify: ok=%v err=%v", ok, err)
 	}
 	tiStampWant := &postageStamp{MinterHex: hex.EncodeToString(minter.PubKey().Compressed()), SheetTxid: tiSheet.TxID().String(),
 		Vout: 0, Value: postageStampSats, Height: tiHeight, PayloadHex: hex.EncodeToString(tiPayload(doorID, sheetKey, 1)),
@@ -832,35 +832,35 @@ func postages() (*postageVector, error) {
 		return nil
 	}
 	if err := addTI("interest: pass", 0, "VERIFIED", tiGood, tiStampWant); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	away1, err := tiCarrier(2, other(away), tiPayload(doorID, sheetKey, 1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := addTI("interest: stamp made out to another door", 6, "REFUSED-UNBOUND", away1, nil); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	otherKeyID, err := tiCarrier(1, other(door), tiPayload(doorID, bytes.Repeat([]byte{0x5a}, 16), 1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := addTI("interest: payload names another sheet key id", 6, "REFUSED-UNBOUND", otherKeyID, nil); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	badDoor, err := tiCarrier(1, other(door), tiPayload(append([]byte{0x04}, doorID[1:]...), sheetKey, 1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := addTI("interest: door is not a key", 4, "REFUSED-DECODE", badDoor, nil); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	v2, err := tiCarrier(1, other(door), tiPayload(doorID, sheetKey, 2))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := addTI("interest: payload version 2", 1, "REFUSED-DECODE", v2, nil); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Sheets handed over once. Each held sheet records its stamps of the
@@ -894,28 +894,28 @@ func postages() (*postageVector, error) {
 		{"interest sheet", "interest", postagePolicy{}, tiSheet, "VERIFIED", []uint32{0, 1, 2}},
 	} {
 		if err := addSheet(s.name, s.profile, s.pol, s.tx, s.code, s.stamps); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	// Raw carriers on a held sheet.
 	onLone, err := k.honest(vo["open"], anyone(), "on the lone sheet")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	onLone.sheet = k.lone
 	loneCarrier, err := k.carrier(onLone)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	wrongKey, err := k.honest(vo["open"], anyone(), "input does not satisfy the stamp")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	wrongKey.unlockID = postageOtherKeyID
 	wrongCarrier, err := k.carrier(wrongKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	usedStamp := &postageStamp{MinterHex: hex.EncodeToString(minter.PubKey().Compressed()), SheetTxid: sheetID, Vout: vo["open"],
 		Value: postageStampSats, Height: postageSheetHeight, PayloadHex: hex.EncodeToString(pushdrop.Decode(base.record).Fields[0]),
@@ -944,13 +944,18 @@ func postages() (*postageVector, error) {
 			CarrierHex: used.Hex(), Code: "REFUSED-STALE"},
 	}...)
 
-	return v, nil
+	tv, err := topics(topicKit{ctx: ctx, k: k, proto: tiProto, tag: tiTag, sheet: tiSheet, height: tiHeight, stampKeyID: tiKeyID,
+		door: door, away: away, interest: tiGood, blocks: append([]postageBlock(nil), v.Blocks...)})
+	if err != nil {
+		return nil, nil, fmt.Errorf("topics: %w", err)
+	}
+	return v, tv, nil
 }
 
 func postageFamilies() ([]family, error) {
-	v, err := postages()
+	v, tv, err := postages()
 	if err != nil {
 		return nil, fmt.Errorf("postage: %w", err)
 	}
-	return []family{{"postage-v1.json", v}}, nil
+	return []family{{"postage-v1.json", v}, {"topic-v1.json", tv}}, nil
 }
