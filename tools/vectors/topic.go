@@ -101,7 +101,9 @@ type topicKit struct {
 	blocks     []postageBlock
 }
 
-func topics(t topicKit) (*topicVector, error) {
+// topics also returns its second sheet, mined in a block no header source
+// holds, whose change the host family spends.
+func topics(t topicKit) (*topicVector, *transaction.Transaction, error) {
 	ctx, k := t.ctx, t.k
 	minter := k.minter
 	sheetID := *t.sheet.TxID()
@@ -183,7 +185,7 @@ func topics(t topicKit) (*topicVector, error) {
 	// a block no header source holds.
 	stamp2, err := k.pd.Lock(ctx, [][]byte{bytes.Clone(t.tag)}, t.proto, t.stampKeyID, other(t.door), true, false, pushdrop.LockBefore)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	change := uint32(len(t.sheet.Outputs) - 1)
 	sheet2, err := settle(func(fee uint64) (*transaction.Transaction, error) {
@@ -197,22 +199,22 @@ func topics(t topicKit) (*topicVector, error) {
 		return tx, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("second sheet: %w", err)
+		return nil, nil, fmt.Errorf("second sheet: %w", err)
 	}
 	if _, err := mine(sheet2, t.height+1, 0x38, true); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sheet2ID := *sheet2.TxID()
 	// A record under the right key whose field signature has one bit flipped.
 	goodRec, err := record("owner", mine0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sig := bytes.Clone(pushdrop.Decode(goodRec).Fields[1])
 	sig[len(sig)/2] ^= 0x01
 	badSig, err := k.pd.Lock(ctx, [][]byte{bytes.Clone(mine0), sig}, t.proto, "owner", anyone(), true, false, pushdrop.LockBefore)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	notKey := append([]byte{0x04}, minter.PubKey().Compressed()[1:]...)
 	used := everyPolicy
@@ -265,7 +267,7 @@ func topics(t topicKit) (*topicVector, error) {
 			}
 			var err error
 			if rec, err = record(keyID, s.payload); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		to := anyone()
@@ -282,11 +284,11 @@ func topics(t topicKit) (*topicVector, error) {
 		tx, err := k.carrier(carrierSpec{sheet: sh, vout: s.vout, to: to, unlockID: unlock, record: rec,
 			lockTime: carrierLockTime, sequence: carrierSequence + s.seq, proto: proto, after: s.after})
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", s.name, err)
+			return nil, nil, fmt.Errorf("%s: %w", s.name, err)
 		}
 		proof, err := atomic(tx)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", s.name, err)
+			return nil, nil, fmt.Errorf("%s: %w", s.name, err)
 		}
 		c := topicCase{Name: s.name, Step: s.step, Policy: s.pol, ProofHex: proof, Code: s.code}
 		if s.want != nil {
@@ -294,7 +296,7 @@ func topics(t topicKit) (*topicVector, error) {
 		}
 		if s.code == "VERIFIED" {
 			if ok, err := overlaySPV(ctx, tx, k.tracker); err != nil || !ok {
-				return nil, fmt.Errorf("%s: built to pass and does not verify: ok=%v err=%v", s.name, ok, err)
+				return nil, nil, fmt.Errorf("%s: built to pass and does not verify: ok=%v err=%v", s.name, ok, err)
 			}
 			id := ptID(sheetID, s.n)
 			c.Topic = &topicWant{Name: ptName(sheetID, s.n), TopicHex: hex.EncodeToString(id[:]), SheetTxid: sheetID.String(),
@@ -304,5 +306,5 @@ func topics(t topicKit) (*topicVector, error) {
 	}
 	raw, _ := hex.DecodeString(tv.Cases[0].ProofHex)
 	tv.Cases = append(tv.Cases, topicCase{Name: "truncated", Step: 1, ProofHex: hex.EncodeToString(raw[:len(raw)-10]), Code: "REFUSED-DECODE"})
-	return tv, nil
+	return tv, sheet2, nil
 }

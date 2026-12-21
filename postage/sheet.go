@@ -18,19 +18,25 @@ import (
 // its stamps is checked with no question to the header source (CheckOn).
 // It is safe for concurrent use.
 //
-// A held sheet is not proven again: a door that must follow a reorg drops
-// its sheets when its header source reports one, and asks for them again.
+// A held sheet is not proven again on each carrier: a door that must follow
+// a reorg asks Verifier.OnChain of its Root when its header source reports
+// one, and drops the sheets a reorg took.
 // Each CheckOn still hashes the sheet to run the carrier's script, so its
 // cost grows with the sheet; Verifier.MaxBytes bounds both.
 type Sheet struct {
 	tx     *transaction.Transaction
 	id     chainhash.Hash
 	height uint32
+	root   chainhash.Hash
 	stamps []uint32
 }
 
 // ID is the sheet's txid.
 func (s *Sheet) ID() chainhash.Hash { return s.id }
+
+// Root is the Merkle root the sheet was proven under: a door that follows
+// reorgs asks Verifier.OnChain of it.
+func (s *Sheet) Root() chainhash.Hash { return s.root }
 
 // Height is the block the sheet was proven in.
 func (s *Sheet) Height() uint32 { return s.height }
@@ -117,7 +123,11 @@ func (v *Verifier) AddSheet(ctx context.Context, proof []byte, p Profile) (*Shee
 	if code, why := v.age(ctx, height); code != "" {
 		return refuseSheet(code, "%s", why)
 	}
-	return &Sheet{tx: tx, id: *txid, height: height, stamps: stamps}, verify.Verified, ""
+	root, err := tx.MerklePath.ComputeRoot(txid)
+	if err != nil {
+		return refuseSheet(verify.RefusedBump, "the Merkle path does not lead from the sheet %s: %v", txid, err)
+	}
+	return &Sheet{tx: tx, id: *txid, height: height, root: *root, stamps: stamps}, verify.Verified, ""
 }
 
 // ErrNotCarrier is SheetOf handed bytes that are not one transaction of one
