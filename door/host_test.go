@@ -576,3 +576,48 @@ func TestHostSheetsPerKey(t *testing.T) {
 		t.Fatalf("buyer after host sheets of its own key: %#x", got)
 	}
 }
+
+// A host sheet handed over again once it passes the door's own policy
+// moves to the buyers' pool; with no room there it stays a host sheet.
+func TestHostSheetUpgrade(t *testing.T) {
+	var v *postage.Verifier
+	r := newRig(t, 0, withHosts, cheapHosts(t), func(c *door.Config) {
+		c.MaxSheetsTotal, c.MaxHostSheetsTotal = 1, 1
+		v = c.Verifier
+	})
+	hk := key(0x61)
+	hw := walletOf(t, hk)
+	hb := hk.PubKey().Compressed()
+	s1, p1, kid1 := r.hostSheet(hw, 30, 1, 291)
+	_, p2, _ := r.hostSheet(hw, 31, 1, 292)
+	if got := r.d.Object("h", hb, door.ObjectSheet, p1); got != door.StatusOK {
+		t.Fatalf("host sheet: %#x", got)
+	}
+	// Evidence rests on p1, so the host pool of one cannot let it go.
+	if got := r.d.Evidence("h", hb, topicOf(1), r.hostCarrier(hw, hk.PubKey(), s1, kid1, 0, topicOf(1), 0)); got != door.StatusOK {
+		t.Fatalf("evidence: %#x", got)
+	}
+	if got := r.d.Object("h", hb, door.ObjectSheet, p2); got != door.StatusProofUnknown {
+		t.Fatalf("full host pool in use: %#x", got)
+	}
+	// The door's floor drops under the host stamps': p1 resent moves to the
+	// buyers' pool, so p2 fits the host pool of one beside it.
+	v.Policy.MinValue = 1
+	if got := r.d.Object("h", hb, door.ObjectSheet, p1); got != door.StatusOK {
+		t.Fatalf("resent: %#x", got)
+	}
+	v.Policy.MinValue = 100
+	if got := r.d.Object("h", hb, door.ObjectSheet, p2); got != door.StatusOK {
+		t.Fatalf("host pool after the move: %#x", got)
+	}
+	// Both pools now hold one sheet each. p1, moved, holds evidence, so the
+	// buyers' pool of one refuses for now; p2 is never let go for it.
+	_, p3, _ := r.sheet(3, 1, 293)
+	if got := r.d.Object("p", r.minter.PubKey().Compressed(), door.ObjectSheet, p3); got != door.StatusProofUnknown {
+		t.Fatalf("buyer sheet beside a moved sheet in use: %#x", got)
+	}
+	_, p4, _ := r.hostSheet(hw, 32, 1, 294)
+	if got := r.d.Object("h", hb, door.ObjectSheet, p4); got != door.StatusOK {
+		t.Fatalf("host sheet in place of p2 (no evidence on it): %#x", got)
+	}
+}

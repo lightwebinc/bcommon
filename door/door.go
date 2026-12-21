@@ -402,12 +402,12 @@ func (d *Door) holdSheet(s *postage.Sheet, k string, host bool) (Status, []waiti
 		}
 		// It now passes the door's own policy: hold it as such, or keep it
 		// where it is when there is no room.
-		if st := d.sheetRoomLocked(k, false, now); st != StatusOK {
+		if st := d.sheetRoomLocked(h.key, false, now); st != StatusOK {
 			return StatusOK, d.takeWaitingLocked(s.ID())
 		}
-		added := h.added
+		added, first := h.added, h.key
 		d.drop(s.ID())
-		d.addLocked(s, k, false, added)
+		d.addLocked(s, first, false, added)
 		return StatusOK, d.takeWaitingLocked(s.ID())
 	}
 	if st := d.sheetRoomLocked(k, host, now); st != StatusOK {
