@@ -537,7 +537,17 @@ assigned here).
 | Tag | `ti` `0x02` | A stamp output (the funding-tree output of the family's rule) |
 | Record magic | `tir` `0x01` | The carrier's payload, version 1: 122 bytes, the magic then topic (32), identity (33), door (33), sheet key id (16), NotAfter (4, big-endian) |
 
-The prefix `ti` is registered to topic interest. `0x72` is never assigned as a tag type byte under it, because `ti` `0x72` is the start of the record magic `tir`.
+The prefix `ti` is registered to topic interest. `0x72` and `0x6f` are never assigned as tag type bytes under it, because `ti` `0x72` and `ti` `0x6f` are the starts of the record magics `tir` and `tio`.
+
+Provable topics are topic interest's own. Their ownership record is checked
+by `postage.ProveTopic`, never by `Check`: it pays for nothing.
+**Provisional** until its first use.
+
+| Kind | Value | Use |
+|---|---|---|
+| Topics | `tm_pt_<sheet txid>_<n>`: the txid of a sheet of topic interest stamps in lowercase hex as displayed, and `n` in decimal (0 to 4294967295, no leading zero) | A topic whose owner is proven from headers; its entropy is the sheet's txid |
+| Key id | `owner` | The ownership record and its field signature, under `[2, "topic interest"]`, counterparty anyone |
+| Record magic | `tio` `0x01` | The ownership payload, version 1: 73 bytes, the magic then the sheet's txid as hashed (32), `n` (4, big-endian), the owner's identity (33). It names the sheet the carrier's stamp is on |
 
 ### overlay-engine
 

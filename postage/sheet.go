@@ -201,5 +201,5 @@ func (v *Verifier) CheckOn(ctx context.Context, s *Sheet, carrierTx []byte, p Pr
 		return refuse(verify.RefusedDecode, "the carrier does not spend sheet %s", s.id)
 	}
 	in.SourceTransaction = s.tx
-	return v.check(ctx, tx, *tx.TxID(), s.tx, p, false)
+	return v.check(ctx, tx, *tx.TxID(), s.tx, p, false, nil)
 }

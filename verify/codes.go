@@ -72,6 +72,10 @@ const (
 	// RefusedRetracted is a stamp another transaction spent: its minter took
 	// the coin back.
 	RefusedRetracted Code = "REFUSED-RETRACTED"
+	// RefusedTopic is an ownership proof for another topic: its payload
+	// names a sheet other than the one its stamp is on, or a topic other
+	// than the one asked about (postage, provable topics).
+	RefusedTopic Code = "REFUSED-TOPIC"
 	// Error is not a verdict: the reader could not decide, typically because
 	// the header source did not answer. A caller reports it apart from every
 	// REFUSED-* code, so an outage is never read as a forgery.
