@@ -810,6 +810,10 @@ func (t *Trees) lost(ctx context.Context, cur funding.Tree, tx *transaction.Tran
 	return true
 }
 
+// Minting reports a tree minted ahead still in flight: a spend not yet
+// collected (see Inbox.Busy). Call it on the run's goroutine.
+func (t *Trees) Minting() bool { return t.inFlight > 0 }
+
 // recordingSettler records whether a transaction reached the leg, so a fee
 // coin is put back only when it did not.
 type recordingSettler struct {

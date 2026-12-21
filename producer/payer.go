@@ -407,6 +407,10 @@ func (p *Payer) dropSpent(ctx context.Context, what string, tx *transaction.Tran
 	}
 }
 
+// Holding is how many coins Take reserved that are neither given back nor
+// released: a spend in flight (see Inbox.Busy).
+func (p *Payer) Holding() int { return len(p.spent) }
+
 // GiveBack returns every coin Take reserved to the pool, except one that
 // paid for a funding tree Trees put on the settlement leg, which is spent,
 // and one that a refusal at Settle, SettleAndWait or Await showed spent by

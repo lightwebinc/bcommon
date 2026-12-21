@@ -489,6 +489,46 @@ Alternatively a BRC-100 wallet reached through
 tree through `producer.Trees.Fund`. Both are worked through in
 [examples.md](examples.md#fund-a-wallet-on-mainnet-or-testnet).
 
+### Funding a running producer: `producer.Inbox`
+
+A running producer holds its home's lock and its pool in memory, so a fund
+command must not import into that pool from a second process. When
+`homelock.Lock` answers `ErrInUse`, the fund command instead puts the
+payment's BEEF in the home's inbox (`Inbox{Dir}.Put(txid, beef)`, no lock
+needed; the BEEF must carry the txid; written whole and renamed into
+place), and the running producer calls `Inbox.Drain(ctx, take)` between
+spends, on the goroutine that owns the pool, with `take` its own import
+(`chaincfg.View.FundBEEF` and a save). With `Busy` set (for example
+`trees.Minting() || payer.Holding() > 0`) a drain during a spend does
+nothing and answers `ErrInboxBusy`.
+
+Drain first claims a payment (moves it to `Dir/taking`), then:
+
+| Outcome of `take` | What happens to the file |
+|---|---|
+| nil | moves to `Dir/taken`; the same txid put again is not imported again |
+| an error wrapping `producer.ErrInboxRefused` (does not pay this home, does not parse), or a BEEF that does not carry its txid | moves to `Dir/refused`, with the reason in `<txid>.why` |
+| any other error (a node that did not answer) | back to `Dir`, tried at the next drain; after `MaxInboxTries` (5) to `Dir/quarantine` with the reason |
+
+A payment that may have been imported already (a claim left in
+`Dir/taking` by a run that stopped mid-import, or one whose earlier import
+failed, perhaps after it added the outputs) may have had its outputs spent
+since, so it is imported again only when `Inbox.Unspent` says every output
+it pays is unspent; otherwise (no `Unspent`, or an output spent) it goes to
+`Dir/quarantine` for the operator. A take cut short by the caller's context
+is not counted as a try; a try that cannot be counted (`<txid>.tries` not
+written) quarantines the payment. A nil `Busy` is no guard: the caller then
+promises to drain only between spends. A payment is at most
+`MaxInboxBEEF` (16 MiB).
+
+A payment, tree or token settled through arcade with no network verdict
+(`publish.ErrUnresolved`) is held unproven like one accepted, and its fate
+comes later through `producer.Collector`. An application's `Pending.Refused`
+callback that gives coins back to the pool should do so only for a
+refusal that names a mined competing spend (`errors.Is`
+`nodeapi.ErrDoubleSpent` with a mined spender): a transaction only arcade
+called refused may still mine, and a coin given back would be spent twice.
+
 ### Coinbase funding (regtest only)
 
 Coinbase: only on a regtest chain you run (development and tests).
@@ -519,7 +559,9 @@ returned (a refusal by its own policy included) as the wire's error frame
 with the wallet's words, which the caller reads as the wallet's error. A
 failed `createAction` or `signAction` is a 502 with the reason instead,
 since the wallet may have spent before it failed, and a gate in front gives
-back the spend of an error frame. A request no wallet method was reached for
+back the spend of an error frame. That includes a wallet's honest decline
+(a spend its own policy refuses): the client sees a `*CallError` with status
+502, and the wallet's words in `CallError.Reason`. A request no wallet method was reached for
 (arguments that do not decode) is an HTTP 400 with the reason. On the
 client, through `Dial` or the gate's `DialAuth`, any status other than 200
 is a `*CallError` (call, status, the body's reason):
