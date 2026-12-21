@@ -37,15 +37,18 @@ const GrindChunkBits = 22
 // beyond any target worth asking for.
 const MaxGrindTimestamps = 1 << 16
 
+// MaxGrindWorkers bounds the goroutines of one GrindTarget search; a larger
+// request is cut to it.
+const MaxGrindWorkers = 1024
+
 // GrindResult reports a GrindTarget search.
 type GrindResult struct {
 	// Index is the position of the winning header in the search order,
 	// counting from 1: the hashes one sequential worker would have tried.
 	// It depends only on the header's fixed fields and the target.
 	Index uint64
-	// Hashes is the hashes the workers actually tried (at least Index minus
-	// the chunks nobody needed; more when workers had started chunks past
-	// the winner).
+	// Hashes is the hashes the workers actually tried: at least Index, and
+	// more when workers had started chunks past the winner.
 	Hashes uint64
 	// Workers is the number of goroutines that searched.
 	Workers int
@@ -94,7 +97,9 @@ func meets(h *chainhash.Hash, t *[32]byte) bool {
 // block's Merkle root.
 //
 // The search order is timestamp h.Timestamp with nonces 0 to 2^32-1, then
-// the next timestamp, and so on (at most MaxGrindTimestamps of them). It is
+// the next timestamp, and so on (at most MaxGrindTimestamps of them; a
+// timestamp past the largest wraps to zero). The header's own nonce is not
+// where the search starts: it starts at nonce 0. It is
 // cut into chunks of 2^GrindChunkBits nonces that workers goroutines (0
 // means GOMAXPROCS) take in order. A worker that finds a match stops every
 // chunk after its own; every chunk before it still runs to the end. The
@@ -121,9 +126,13 @@ func grindTarget(ctx context.Context, h *block.Header, target *big.Int, workers 
 	if target == nil || target.Sign() <= 0 || target.BitLen() > 256 {
 		return GrindResult{}, errors.New("headerwork: target outside (0, 2^256)")
 	}
+	if ctx == nil {
+		return GrindResult{}, errors.New("headerwork: nil context")
+	}
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
+	workers = min(workers, MaxGrindWorkers)
 	var tgt [32]byte
 	target.FillBytes(tgt[:])
 
@@ -282,8 +291,13 @@ const MaxGrindBits = 40
 
 // Grind increments h's nonce (and, when the nonce wraps, its timestamp) until
 // the double SHA-256 of the header has at least minBits leading zero bits. It
-// returns the number of hashes tried.
+// returns the number of hashes tried. It starts from the header's own nonce,
+// runs on the calling goroutine and cannot be canceled: it is for a few
+// bits. GrindTarget is the search for real work.
 func Grind(h *block.Header, minBits int) (uint64, error) {
+	if h == nil {
+		return 0, errors.New("headerwork: nil header")
+	}
 	if minBits < 0 || minBits > MaxGrindBits {
 		return 0, fmt.Errorf("headerwork: grind bits %d outside [0, %d]", minBits, MaxGrindBits)
 	}

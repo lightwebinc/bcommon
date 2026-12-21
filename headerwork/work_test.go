@@ -109,8 +109,26 @@ func TestGrindTargetCancelled(t *testing.T) {
 	if _, err := GrindTarget(ctx, h, zeroBitsTarget(64), 2); err == nil {
 		t.Fatal("canceled grind returned a header")
 	}
+	if h.Nonce != 0 || h.Timestamp != 0 {
+		t.Fatal("a canceled grind changed the header")
+	}
 	if _, err := GrindTarget(context.Background(), h, big.NewInt(0), 1); err == nil {
 		t.Fatal("zero target accepted")
+	}
+	if _, err := GrindTarget(context.Background(), nil, zeroBitsTarget(1), 1); err == nil {
+		t.Fatal("nil header accepted")
+	}
+	if _, err := Grind(nil, 1); err == nil {
+		t.Fatal("Grind took a nil header")
+	}
+	// More workers than the bound are cut to it, and the result is the same.
+	res, err := GrindTarget(context.Background(), h, zeroBitsTarget(4), MaxGrindWorkers+1000)
+	if err != nil || res.Workers != MaxGrindWorkers || res.Index == 0 {
+		t.Fatalf("workers past the bound: %+v %v", res, err)
+	}
+	g := NewHeader(chainhash.Hash{}, chainhash.Hash{}, 0)
+	if one, err := GrindTarget(context.Background(), g, zeroBitsTarget(4), 1); err != nil || one.Index != res.Index || g.Nonce != h.Nonce {
+		t.Fatalf("one worker found %+v, many found %+v", one, res)
 	}
 }
 
@@ -150,5 +168,3 @@ func BenchmarkGrindTarget(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(hashes), "ns/hash")
 }
-
-// MineTarget grinds the block's header to nBits' target over the block's

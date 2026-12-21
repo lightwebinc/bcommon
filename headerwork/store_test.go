@@ -90,6 +90,22 @@ func TestStore(t *testing.T) {
 	if _, ok := s.Header(7); ok {
 		t.Fatal("a root line gave a header")
 	}
+	// Another root at a height that held a header: the header goes, and the
+	// same root again keeps it.
+	s.Register(9, rootB)
+	if _, ok := s.Header(9); !ok {
+		t.Fatal("the header's own root dropped it")
+	}
+	s.Register(9, rootA)
+	if _, ok := s.Header(9); ok {
+		t.Fatal("a header stayed under another root")
+	}
+	if ok, _ := s.IsValidRootForHeight(ctx, &rootA, 9); !ok {
+		t.Fatal("the new root does not answer")
+	}
+	if tip, _ := s.CurrentHeight(ctx); tip != 9 {
+		t.Fatalf("tip %d after a lower height", tip)
+	}
 }
 
 // TestLoad: root lines and whole-header lines, comments and blanks; a bad
@@ -138,5 +154,20 @@ func TestLoad(t *testing.T) {
 	}
 	if _, err := Load(filepath.Join(t.TempDir(), "none")); err == nil {
 		t.Fatal("a missing file loaded")
+	}
+	// A file past the bound is refused whole: no height of it is trusted.
+	defer func(was int64) { maxHeadersFile = was }(maxHeadersFile)
+	maxHeadersFile = int64(len(good))
+	if _, err := Load(write(good)); err != nil {
+		t.Fatalf("a file of exactly the bound: %v", err)
+	}
+	maxHeadersFile = int64(len(good)) - 1
+	if st, err := Load(write(good)); err == nil || st != nil {
+		t.Fatalf("a file past the bound loaded: %v", err)
+	}
+	maxHeadersFile = 1 << 20
+	long := "# " + strings.Repeat("x", 70<<10) + "\n10 " + root.String() + "\n"
+	if _, err := Load(write(long)); err == nil || !strings.Contains(err.Error(), "headers.txt") {
+		t.Fatalf("a line past the scanner's bound: %v", err)
 	}
 }

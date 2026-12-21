@@ -32,11 +32,16 @@ func NewStore() *Store {
 	return &Store{roots: map[uint32]chainhash.Hash{}, headers: map[uint32]*block.Header{}}
 }
 
-// Register records root as the Merkle root at height.
+// Register records root as the Merkle root at height. A header held at that
+// height with another root is dropped: the store answers for one block at a
+// height.
 func (s *Store) Register(height uint32, root chainhash.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.roots[height] = root
+	if h, ok := s.headers[height]; ok && h.MerkleRoot != root {
+		delete(s.headers, height)
+	}
 	if height > s.tip {
 		s.tip = height
 	}
@@ -84,8 +89,10 @@ func (s *Store) CurrentHeight(context.Context) (uint32, error) {
 	return s.tip, nil
 }
 
-// maxHeadersFile bounds a headers file.
-const maxHeadersFile = 64 << 20
+// maxHeadersFile bounds a headers file: a file larger than this is refused
+// whole, never read in part. A root for every height of a long chain is
+// under 100 MiB. A variable so that a test can lower it.
+var maxHeadersFile int64 = 256 << 20
 
 // Load reads "HEIGHT ROOT" lines (the root in the usual reversed hex
 // of chainhash) or "HEIGHT HEADER" lines (the whole 80-byte header in wire
@@ -98,10 +105,18 @@ func Load(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if fi.Size() > maxHeadersFile {
+		return nil, fmt.Errorf("%s: %d bytes, more than the %d a headers file may hold", path, fi.Size(), maxHeadersFile)
+	}
 	st := NewStore()
 	seen := map[uint64]int{}
-	sc := bufio.NewScanner(io.LimitReader(f, maxHeadersFile))
+	// One byte past the bound, so that a file that grew since the size
+	// was read is caught below and not cut short.
+	lr := &io.LimitedReader{R: f, N: maxHeadersFile + 1}
+	sc := bufio.NewScanner(lr)
 	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -137,5 +152,11 @@ func Load(path string) (*Store, error) {
 		}
 		st.Register(uint32(h), *root)
 	}
-	return st, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if lr.N == 0 {
+		return nil, fmt.Errorf("%s: more than the %d bytes a headers file may hold", path, maxHeadersFile)
+	}
+	return st, nil
 }
