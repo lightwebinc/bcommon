@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bcommon/bwallet"
@@ -576,4 +578,98 @@ func TestNoSwitchBeforeMinConf(t *testing.T) {
 	if n != 1 {
 		t.Fatal("not switched once the next sheet has MinConf")
 	}
+}
+
+// failLeg refuses every transaction while fail is set.
+type failLeg struct {
+	publish.Settler
+	fail atomic.Bool
+}
+
+func (l *failLeg) Submit(ctx context.Context, tx *transaction.Transaction) error {
+	if l.fail.Load() {
+		return errors.New("leg down")
+	}
+	return l.Settler.Submit(ctx, tx)
+}
+
+// A mint ahead that fails, which Trees never tries again for the sheet,
+// still leads to no lapse: the next sheet is minted in the foreground.
+func TestNoLapseAfterFailedMintAhead(t *testing.T) {
+	r := newRig(t)
+	leg := &failLeg{Settler: &publish.RPCSettler{RPC: r.rpc}}
+	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 20; c.MinConf = 2; c.Settler = leg })
+	T := [][32]byte{topic(1), topic(2)}
+	h.Want(T)
+	h.Step(r.ctx)
+	r.mine(1)
+	r.clock.add(10 * time.Minute)
+	h.Step(r.ctx)
+	failed := false
+	for i := range 40 {
+		_, c := h.Evidence()
+		if len(c) != len(T) {
+			t.Fatalf("step %d: %d carriers\n%s", i, len(c), strings.Join(r.notes, "\n"))
+		}
+		r.present(r.newDoor(func(v *postage.Verifier) { v.Policy.MaxAge, v.Policy.MinConf = 20, 2 }), h)
+		r.mine(1)
+		r.clock.add(10 * time.Minute)
+		ahead := r.said("hoststamp: funding tree")
+		if !failed {
+			leg.fail.Store(true)
+		}
+		h.Step(r.ctx)
+		if !failed && r.said("hoststamp: funding tree") > ahead {
+			// The mint ahead started on this step, and its settlement fails.
+			_ = h.trees.Wait(r.ctx)
+			failed = true
+		}
+		leg.fail.Store(false)
+	}
+	if !failed || r.said("HOSTSTAMP: sheet") == 0 {
+		t.Fatalf("no failed mint ahead was met: failed %v, notes %q", failed, r.notes)
+	}
+}
+
+// A held sheet too old for MaxAge is not the next sheet: the next is
+// minted now.
+func TestHeldTooOldIsNotReady(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 20 })
+	h.Want([][32]byte{topic(1)})
+	h.Step(r.ctx)
+	a := h.state.Current()
+	if err := h.state.retire(a.Txid, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.trees.Spend(r.ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	b := h.state.Current()
+	if b.Txid == a.Txid {
+		t.Fatal("no second sheet")
+	}
+	if err := h.trees.Hold(*a); err != nil {
+		t.Fatal(err)
+	}
+	r.mine(int(12 - (r.chain.Height() - b.Height)))
+	if age := r.chain.Height() - a.Height; age <= 12 {
+		t.Fatalf("held sheet age %d, want over the hard age", age)
+	}
+	h.Step(r.ctx)
+	if r.said("HOSTSTAMP: sheet "+b.Txid) != 1 || len(r.notesWith("ready: true")) != 0 {
+		t.Fatalf("a held sheet too old was taken as ready: %q", r.notes)
+	}
+}
+
+func (r *rig) notesWith(sub string) []string {
+	r.nmu.Lock()
+	defer r.nmu.Unlock()
+	var out []string
+	for _, l := range r.notes {
+		if strings.Contains(l, sub) {
+			out = append(out, l)
+		}
+	}
+	return out
 }
