@@ -139,6 +139,11 @@ func TestRegister(t *testing.T) {
 	if sig.Verify(d[:], priv.PubKey()) || !called {
 		t.Fatalf("the registered verifier is not consulted (called %v)", called)
 	}
+	// A refused install leaves the registered verifier the one consulted.
+	called = false
+	if err := Install("nobody"); err == nil || Name() != "refuser" || sig.Verify(d[:], priv.PubKey()) || !called {
+		t.Fatalf("a refused install changed the backend: %v, installed %q, called %v", err, Name(), called)
+	}
 	called = false
 	if err := interpreterSpend(priv); err == nil || !called {
 		t.Fatalf("the interpreter does not consult it (called %v, %v)", called, err)
