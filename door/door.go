@@ -68,9 +68,12 @@ const (
 	DefaultMaxSheetsTotal = 4096
 	// DefaultMaxObject is the largest proof object the terms offer: the
 	// receiver's own bound on a PROOF object.
-	DefaultMaxObject      = 64 << 10
-	DefaultMaxTopics      = 64
-	DefaultMaxTopicsTotal = 4096
+	DefaultMaxObject         = 64 << 10
+	DefaultMaxTopics         = 64
+	DefaultMaxTopicsTotal    = 4096
+	DefaultMaxHosts          = 16
+	DefaultMaxEvidence       = 16384
+	DefaultMaxSenderEvidence = 1024
 	// proveWait bounds the header query of an ownership proof.
 	proveWait = 10 * time.Second
 )
@@ -131,6 +134,28 @@ type Config struct {
 	// MaxTopicsTotal is how many owned topics the door holds in all, the
 	// oldest let go for a new one; 0 is DefaultMaxTopicsTotal.
 	MaxTopicsTotal int
+	// Hosts, when set, takes host stamps (postage.HostProfile): a host's
+	// evidence that it tied coin to a topic it wants, checked from headers
+	// and held per sender, topic and host (Evidence). Its Policy.To must be
+	// nil, since a host stamp is made out to no door, and its Policy.Seen
+	// set: one carrier per stamp here. Its Seen may be the Verifier's when
+	// that record does its own locking, as postage.Log does. Its policy
+	// (floor, age) also admits a host's sheet the Verifier's would refuse.
+	// The record is synced with the next grant's Sync, not on each
+	// carrier: a carrier taken again after a restart ends when it would
+	// have (Evidence). Its header source should be the Verifier's, which
+	// Recheck asks. Nil takes none.
+	Hosts *postage.Verifier
+	// MaxHosts is how many hosts' evidence the door holds for one sender
+	// and topic; 0 is DefaultMaxHosts.
+	MaxHosts int
+	// MaxEvidence is how many carriers of host evidence the door holds in
+	// all; 0 is DefaultMaxEvidence.
+	MaxEvidence int
+	// MaxSenderEvidence is how many hosts' evidence the door holds for one
+	// sender over all its topics, so no sender fills the door; 0 is
+	// DefaultMaxSenderEvidence.
+	MaxSenderEvidence int
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 }
@@ -139,6 +164,14 @@ type Config struct {
 type ownKey struct {
 	key   string
 	topic [32]byte
+}
+
+// ownHeld is an ownership held: when it was proven, and the block of its
+// sheet, which Recheck asks after.
+type ownHeld struct {
+	at     time.Time
+	root   chainhash.Hash
+	height uint32
 }
 
 type heldSheet struct {
@@ -184,10 +217,15 @@ type Door struct {
 	perKey  map[string]int
 	grants  map[grantKey]grant
 	pending map[[32]byte]pending
-	owned   map[ownKey]time.Time // when each was proven
+	owned   map[ownKey]ownHeld
 	ownedBy map[string]int
-	saveErr error  // the last save of Config.Grants, nil once one works
-	gen     uint64 // grants changed: a save of an older one is skipped
+	// evidence is, for each sender and topic, the hosts whose evidence the
+	// door holds, by carrier; carriers is each carrier checked.
+	evidence map[evKey]map[string][32]byte
+	carriers map[[32]byte]*hostEvidence
+	bySender map[string]int // hosts held per sender, over all its topics
+	saveErr  error          // the last save of Config.Grants, nil once one works
+	gen      uint64         // grants changed: a save of an older one is skipped
 
 	saveMu sync.Mutex // one save at a time, outside mu
 	saved  uint64     // the gen last written
@@ -203,6 +241,18 @@ func New(cfg Config) (*Door, error) {
 	}
 	if cfg.Door == nil {
 		return nil, errors.New("door: the door's key is required")
+	}
+	if cfg.Hosts != nil && (cfg.Hosts.Policy.To != nil || cfg.Hosts.Policy.Seen == nil) {
+		return nil, errors.New("door: the host verifier must take stamps made out to no door (Policy.To nil) and keep a record of stamps used (Policy.Seen)")
+	}
+	if cfg.MaxHosts <= 0 {
+		cfg.MaxHosts = DefaultMaxHosts
+	}
+	if cfg.MaxEvidence <= 0 {
+		cfg.MaxEvidence = DefaultMaxEvidence
+	}
+	if cfg.MaxSenderEvidence <= 0 {
+		cfg.MaxSenderEvidence = DefaultMaxSenderEvidence
 	}
 	if cfg.Period <= 0 {
 		cfg.Period = DefaultPeriod
@@ -227,7 +277,8 @@ func New(cfg Config) (*Door, error) {
 	}
 	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
 		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
-		owned: map[ownKey]time.Time{}, ownedBy: map[string]int{}}
+		owned: map[ownKey]ownHeld{}, ownedBy: map[string]int{},
+		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{}}
 	copy(d.door[:], cfg.Door.Compressed())
 	if cfg.Grants != "" {
 		gs, err := loadGrants(cfg.Grants, cfg.Now(), cfg.Period)
@@ -289,6 +340,10 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 		return StatusProofRefused
 	}
 	s, code, _ := d.cfg.Verifier.AddSheet(context.Background(), object, d.profile)
+	if h := d.cfg.Hosts; h != nil && code != verify.Verified && code != verify.Error {
+		// A host's sheet, under the host policy's own floor and age.
+		s, code, _ = h.AddSheet(context.Background(), object, d.profile)
+	}
 	switch {
 	case code == verify.Error:
 		return StatusProofUnknown
@@ -337,8 +392,9 @@ func (d *Door) ownTopic(key, object []byte) Status {
 	now := d.cfg.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, held := d.owned[ok]; held {
-		d.owned[ok] = now
+	held := ownHeld{at: now, root: tp.Root, height: tp.Height}
+	if _, ok2 := d.owned[ok]; ok2 {
+		d.owned[ok] = held
 		return StatusOK
 	}
 	// An ownership a live grant rests on is never let go: a flood of
@@ -351,7 +407,7 @@ func (d *Door) ownTopic(key, object []byte) Status {
 	if len(d.owned) >= d.cfg.MaxTopicsTotal && !d.dropOwned(func(ownKey) bool { return true }, live) {
 		return StatusProofUnknown
 	}
-	d.owned[ok] = now
+	d.owned[ok] = held
 	d.ownedBy[ok.key]++
 	return StatusOK
 }
@@ -373,9 +429,9 @@ func (d *Door) liveOwned(now time.Time) map[ownKey]bool {
 func (d *Door) dropOwned(match func(ownKey) bool, live map[ownKey]bool) bool {
 	var oldest ownKey
 	var at time.Time
-	for k, t := range d.owned {
-		if match(k) && !live[k] && (at.IsZero() || t.Before(at)) {
-			oldest, at = k, t
+	for k, h := range d.owned {
+		if match(k) && !live[k] && (at.IsZero() || h.at.Before(at)) {
+			oldest, at = k, h.at
 		}
 	}
 	if at.IsZero() {
@@ -433,6 +489,11 @@ func (d *Door) usedSheets(now time.Time) map[chainhash.Hash]bool {
 			continue
 		}
 		used[g.sheet] = true
+	}
+	for _, e := range d.carriers {
+		if now.Before(e.until) {
+			used[e.sheet] = true
+		}
 	}
 	return used
 }
@@ -614,6 +675,7 @@ func (d *Door) Expire(keep time.Duration) {
 			d.drop(id)
 		}
 	}
+	d.expireEvidence(now)
 }
 
 func sha256d(b []byte) [32]byte {

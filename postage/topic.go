@@ -209,8 +209,10 @@ type Topic struct {
 	// Sheet and N are what the name is made from.
 	Sheet chainhash.Hash
 	N     uint32
-	// Height is the sheet's block.
+	// Height is the sheet's block, and Root its Merkle root: a door that
+	// follows reorgs asks Verifier.OnChain of them.
 	Height uint32
+	Root   chainhash.Hash
 	// Owner is the identity the topic is proven to.
 	Owner [33]byte
 	// Carrier is the ownership carrier's txid.
@@ -260,6 +262,10 @@ func (v *Verifier) ProveTopic(ctx context.Context, proof []byte, want *[32]byte)
 	if code != verify.Verified {
 		return refuseTopic(code, "%s", why)
 	}
-	t.Height, t.Carrier = s.Height, s.Carrier
+	root, err := sheet.MerklePath.ComputeRoot(&t.Sheet)
+	if err != nil {
+		return refuseTopic(verify.RefusedBump, "the Merkle path does not lead from the sheet %s: %v", t.Sheet, err)
+	}
+	t.Height, t.Root, t.Carrier = s.Height, *root, s.Carrier
 	return t, verify.Verified, ""
 }
