@@ -18,6 +18,30 @@ func (refusingWallet) GetPublicKey(context.Context, wallet.GetPublicKeyArgs, str
 	return nil, errors.New("spend over the wallet's daily limit")
 }
 
+func (refusingWallet) CreateAction(context.Context, wallet.CreateActionArgs, string) (*wallet.CreateActionResult, error) {
+	return nil, errors.New("broadcast failed after signing")
+}
+
+// A spending call's failure may come after the wallet spent: it is a 5xx,
+// never the wallet's error frame, which a gate in front would refund.
+func TestServeSpendFailureIsNotAWalletAnswer(t *testing.T) {
+	srv := httptest.NewServer(Serve(refusingWallet{}))
+	defer srv.Close()
+	w, err := Dial("test", srv.URL, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.CreateAction(context.Background(), wallet.CreateActionArgs{Description: "test spend"}, "test")
+	var ce *CallError
+	var we *wallet.Error
+	if !errors.As(err, &ce) || ce.Status != http.StatusBadGateway || errors.As(err, &we) {
+		t.Fatalf("want a 502 CallError, got %v", err)
+	}
+	if !strings.Contains(ce.Reason, "broadcast failed") {
+		t.Fatalf("reason %q", ce.Reason)
+	}
+}
+
 func identity(t *testing.T, url string) error {
 	t.Helper()
 	w, err := Dial("test", url, 5*time.Second)

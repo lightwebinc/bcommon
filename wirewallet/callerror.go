@@ -13,10 +13,15 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
 )
 
+// MaxAnswer bounds a wallet's answer on the plain wire, as jsonwallet's.
+const MaxAnswer = 64 << 20
+
 var (
-	// ErrPolicy is a call the wallet's side would not run for this caller:
-	// a gate's policy, a ceiling or the caller's own authentication (HTTP
-	// 401 or 403). Asking again unchanged gets the same answer.
+	// ErrPolicy is a call the wallet's side would not run for this caller
+	// (HTTP 401 or 403): a gate's policy, a ceiling, the caller's own
+	// authentication, or a gate's refusal rate. Not a malformed request; a
+	// ceiling or rate refusal may pass later, so read CallError.Reason
+	// before asking again.
 	ErrPolicy = errors.New("wirewallet: refused by policy")
 	// ErrBadRequest is a call the wallet's side could not read: arguments
 	// that do not decode, an unknown call, a frame too large (HTTP 400,
@@ -103,5 +108,12 @@ func (w *plainWire) TransmitToWallet(ctx context.Context, message []byte) ([]byt
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxRefusal))
 		return nil, fmt.Errorf("wirewallet: %w", callError(name, resp.StatusCode, body))
 	}
-	return io.ReadAll(resp.Body)
+	out, err := io.ReadAll(io.LimitReader(resp.Body, MaxAnswer+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > MaxAnswer {
+		return nil, fmt.Errorf("wirewallet: %s: the wallet's answer is over %d bytes", name, MaxAnswer)
+	}
+	return out, nil
 }

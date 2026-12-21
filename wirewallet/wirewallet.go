@@ -129,7 +129,6 @@ func CallNamed(name string) (substrates.Call, bool) {
 // one included, can be served as a wallet an application drives over the
 // wire, which is how the transport is tested without a third party.
 func Serve(w wallet.Interface) http.Handler {
-	proc := substrates.NewWalletWireProcessor(w)
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(rw, "wallet wire: POST a call", http.StatusMethodNotAllowed)
@@ -148,16 +147,25 @@ func Serve(w wallet.Interface) http.Handler {
 		frame := serializer.WriteRequestFrame(serializer.RequestFrame{
 			Call: byte(call), Originator: r.Header.Get("Origin"), Params: params,
 		})
-		out, err := proc.TransmitToWallet(r.Context(), frame)
-		if err != nil {
-			if unreadable(err) {
-				http.Error(rw, "wallet wire: bad request: "+clipped(err.Error()), http.StatusBadRequest)
-				return
-			}
+		x := &reached{w: w}
+		out, err := substrates.NewWalletWireProcessor(x).TransmitToWallet(r.Context(), frame)
+		switch {
+		case err == nil:
+		case !x.entered:
+			// No wallet method ran: the processor could not read the
+			// request.
+			http.Error(rw, "wallet wire: bad request: "+clipped(err.Error()), http.StatusBadRequest)
+			return
+		case maySpend(call):
+			// A call that may have spent is not answered as the wallet's
+			// error: a gate in front reads an error frame as "nothing
+			// spent" and gives the spend back. A 5xx is not refunded.
+			http.Error(rw, "wallet wire: the wallet failed the call: "+clipped(err.Error()), http.StatusBadGateway)
+			return
+		default:
 			// The wallet's own answer, a refusal included, goes back as
-			// the wire's error frame with its words, not as a bare
-			// status: the caller's transceiver reads it as the wallet's
-			// error.
+			// the wire's error frame with its words: the caller's
+			// transceiver reads it as the wallet's error.
 			out = serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: clipped(err.Error())})
 		}
 		rw.Header().Set("Content-Type", "application/octet-stream")
@@ -165,12 +173,9 @@ func Serve(w wallet.Interface) http.Handler {
 	})
 }
 
-// unreadable reports a processor error that is about the request, not the
-// wallet's answer: a frame or arguments that do not decode, or an unknown
-// call. The pinned SDK's processor says so in these words.
-func unreadable(err error) bool {
-	s := err.Error()
-	return strings.Contains(s, "failed to deserialize") || strings.Contains(s, "unknown call type") || s == "empty message"
+// maySpend are the calls whose failure may come after the wallet spent.
+func maySpend(c substrates.Call) bool {
+	return c == substrates.CallCreateAction || c == substrates.CallSignAction
 }
 
 func clipped(s string) string {
