@@ -109,6 +109,10 @@ func TestEvidence(t *testing.T) {
 	if got := r.d.Object("p", h1b, door.ObjectSheet, p1); got != door.StatusOK {
 		t.Fatalf("host sheet: %#x", got)
 	}
+	// The carrier that came before its sheet was taken when the sheet came.
+	if !r.d.HasHost("p", T) {
+		t.Fatal("evidence waiting for its sheet was not taken")
+	}
 	for _, c := range []struct {
 		name  string
 		key   []byte
@@ -482,5 +486,27 @@ func TestRecheckEvidenceOnSheetLetGo(t *testing.T) {
 	r.tracker.Roots[290] = chainhash.Hash{1}.String()
 	if n, err := r.d.Recheck(r.ctx); err != nil || r.d.HasHost("p", T) {
 		t.Fatalf("evidence on a block a reorg took is held: %d, %v", n, err)
+	}
+}
+
+// TestEvidenceWaitingForgotten: evidence waiting for its sheet that the
+// sender drops (Forget) is not taken when the sheet comes later.
+func TestEvidenceWaitingForgotten(t *testing.T) {
+	r := newRig(t, 0, withHosts)
+	hk := key(0x61)
+	h := walletOf(t, hk)
+	T := topicOf(0x7)
+	s, p, kid := r.hostSheet(h, 1, 4, 290)
+	e := r.hostCarrier(h, hk.PubKey(), s, kid, 0, T, 0)
+	hb := hk.PubKey().Compressed()
+	if got := r.d.Evidence("p", hb, T, e); got != door.StatusProofUnknown {
+		t.Fatalf("sheet not held: %#x", got)
+	}
+	r.d.Forget("p", T, nil)
+	if got := r.d.Object("p", hb, door.ObjectSheet, p); got != door.StatusOK {
+		t.Fatalf("sheet: %#x", got)
+	}
+	if r.d.HasHost("p", T) {
+		t.Fatal("forgotten evidence came back with its sheet")
 	}
 }
