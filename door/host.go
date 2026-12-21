@@ -104,8 +104,11 @@ func (d *Door) Evidence(principal string, key []byte, topic [32]byte, raw []byte
 	room := d.roomLocked(k, host, txid, now)
 	d.mu.Unlock()
 	if held == nil {
-		d.wait(waitingEvidence{principal: principal, key: bytes.Clone(key), topic: topic, raw: bytes.Clone(raw),
-			until: until, txid: txid, host: host}, pk.Sheet, now)
+		if d.wait(waitingEvidence{principal: principal, key: key, topic: topic, raw: raw,
+			until: until, txid: txid, host: host}, pk.Sheet, now) {
+			// The sheet came between the two looks: start again with it.
+			return d.Evidence(principal, key, topic, raw)
+		}
 		return StatusProofUnknown
 	}
 	if !room {
@@ -414,6 +417,10 @@ func (d *Door) dropCarrierLocked(txid [32]byte) {
 const (
 	maxWaiting       = 1024
 	maxWaitingSender = 64
+	// maxWaitingBytes is the largest carrier kept waiting. A host carrier
+	// is a small transaction; a larger one is answered as before, and its
+	// sender hands it over again with its sheet.
+	maxWaitingBytes = 16 << 10
 )
 
 // waitingEvidence is a carrier whose sheet the door does not hold yet.
@@ -427,26 +434,36 @@ type waitingEvidence struct {
 	host      string
 }
 
-// wait holds a carrier until its sheet is handed over, or its end. Past the
-// bounds, what has ended is let go first; a carrier with no room is not
-// held, and its sender hears PROOF-UNKNOWN as it would anyway.
-func (d *Door) wait(w waitingEvidence, sheet chainhash.Hash, now time.Time) {
+// wait holds a carrier until its sheet is handed over, or its end, and
+// reports whether the sheet is held after all (it came since the caller
+// looked). Past the bounds, what has ended is let go first; a carrier with
+// no room, or too large, is not held, and its sender hears PROOF-UNKNOWN as
+// it would anyway.
+func (d *Door) wait(w waitingEvidence, sheet chainhash.Hash, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.sheets[sheet] != nil {
+		return true
+	}
+	if len(w.raw) > maxWaitingBytes {
+		return false
+	}
 	for _, x := range d.waiting[sheet] {
 		if x.txid == w.txid && x.principal == w.principal {
-			return
+			return false
 		}
 	}
 	if d.nWaiting >= maxWaiting || d.waitingBy[w.principal] >= maxWaitingSender {
 		d.expireWaitingLocked(now)
 	}
 	if d.nWaiting >= maxWaiting || d.waitingBy[w.principal] >= maxWaitingSender {
-		return
+		return false
 	}
+	w.key, w.raw = bytes.Clone(w.key), bytes.Clone(w.raw)
 	d.waiting[sheet] = append(d.waiting[sheet], w)
 	d.nWaiting++
 	d.waitingBy[w.principal]++
+	return false
 }
 
 func (d *Door) expireWaitingLocked(now time.Time) {
