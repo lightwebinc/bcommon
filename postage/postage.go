@@ -332,13 +332,12 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 		if code, why := owner(car.Payload, *sheet.TxID()); code != "" {
 			return refuse(code, "%s", why)
 		}
-		if prove {
-			if code, why := v.prove(ctx, tx, sheet, sheet.MerklePath.BlockHeight); code != "" {
-				return refuse(code, "%s", why)
-			}
-		} else if ok, err := spv.VerifyScripts(ctx, tx); err != nil || !ok {
-			return refuse(verify.RefusedSig, "the carrier's input does not satisfy the stamp: %v", err)
+		// Always proven: ProveTopic holds no sheet.
+		if code, why := v.prove(ctx, tx, sheet, sheet.MerklePath.BlockHeight); code != "" {
+			return refuse(code, "%s", why)
 		}
+		// Minter stays zero: the stamp is tied to its holder by the script,
+		// and the identity the payload names is the owner, not the minter.
 		s := &Stamp{
 			Outpoint: transaction.Outpoint{Txid: *sheet.TxID(), Index: in.SourceTxOutIndex},
 			Value:    stampOut.Satoshis,
@@ -346,7 +345,6 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 			Payload:  bytes.Clone(car.Payload),
 			Carrier:  txid,
 		}
-		copy(s.Minter[:], identity.Compressed())
 		return s, verify.Verified, ""
 	}
 	fd := p.Carrier.FundingDerivation()

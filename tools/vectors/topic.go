@@ -96,6 +96,8 @@ type topicKit struct {
 	door       *ec.PrivateKey
 	away       *ec.PrivateKey
 	interest   *transaction.Transaction
+	pay        *script.Script
+	payer      transaction.UnlockingScriptTemplate
 	blocks     []postageBlock
 }
 
@@ -176,6 +178,46 @@ func topics(t topicKit) (*topicVector, error) {
 		Seen:   &postageSeen{Floor: t.height + 1, Entries: []postageSeenEntry{}},
 		Spends: &postageSpend{Spender: chainhash.Hash(sha256.Sum256([]byte("a sweep"))).String()}}
 	interestRec := t.interest.Outputs[0].LockingScript
+
+	// A second topic interest sheet, spending the first's change, mined in
+	// a block no header source holds.
+	stamp2, err := k.pd.Lock(ctx, [][]byte{bytes.Clone(t.tag)}, t.proto, t.stampKeyID, other(t.door), true, false, pushdrop.LockBefore)
+	if err != nil {
+		return nil, err
+	}
+	change := uint32(len(t.sheet.Outputs) - 1)
+	sheet2, err := settle(func(fee uint64) (*transaction.Transaction, error) {
+		tx := transaction.NewTransaction()
+		tx.AddInputFromTx(t.sheet, change, t.payer)
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: postageStampSats, LockingScript: stamp2})
+		in := t.sheet.Outputs[change].Satoshis
+		if out := tx.TotalOutputSatoshis(); in > out+fee {
+			tx.AddOutput(&transaction.TransactionOutput{Satoshis: in - out - fee, LockingScript: t.pay})
+		}
+		return tx, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("second sheet: %w", err)
+	}
+	if _, err := mine(sheet2, t.height+1, 0x38, true); err != nil {
+		return nil, err
+	}
+	sheet2ID := *sheet2.TxID()
+	// A record under the right key whose field signature has one bit flipped.
+	goodRec, err := record("owner", mine0)
+	if err != nil {
+		return nil, err
+	}
+	sig := bytes.Clone(pushdrop.Decode(goodRec).Fields[1])
+	sig[len(sig)/2] ^= 0x01
+	badSig, err := k.pd.Lock(ctx, [][]byte{bytes.Clone(mine0), sig}, t.proto, "owner", anyone(), true, false, pushdrop.LockBefore)
+	if err != nil {
+		return nil, err
+	}
+	notKey := append([]byte{0x04}, minter.PubKey().Compressed()[1:]...)
+	used := everyPolicy
+	used.Seen = &postageSeen{Floor: t.height + 1, Entries: []postageSeenEntry{{SheetTxid: sheetID.String(), Vout: 0,
+		Carrier: chainhash.Hash(sha256.Sum256([]byte("an earlier carrier"))).String()}}}
 	specs := []spec{
 		{name: "pass", code: "VERIFIED", vout: 0, to: t.door, payload: mine0},
 		{name: "pass for the topic asked about", code: "VERIFIED", vout: 0, to: t.door, payload: mine0, want: func() *[32]byte { id := ptID(sheetID, 0); return &id }()},
@@ -184,12 +226,16 @@ func topics(t topicKit) (*topicVector, error) {
 		{name: "pass at the largest n", code: "VERIFIED", vout: 1, to: t.door, n: 4294967295,
 			payload: ownerPayload(sheetID, 4294967295, minter.PubKey().Compressed(), 1)},
 		{name: "pass under every door policy: a used, swept, old, low stamp below the floor", code: "VERIFIED", vout: 0, to: t.door,
-			payload: mine0, pol: everyPolicy},
+			payload: mine0, pol: used},
 
 		{name: "sequence not zero", step: 2, code: "REFUSED-MINEABLE", vout: 0, to: t.door, payload: mine0, seq: 1},
 		{name: "high S", step: 3, code: "REFUSED-UNLOCKING", vout: 0, to: t.door, payload: mine0, after: highS},
 		{name: "a subscriber's topic interest record copied onto the minter's stamp", step: 1, code: "REFUSED-DECODE",
 			vout: 1, to: t.door, rec: interestRec},
+		{name: "payload one byte long", step: 1, code: "REFUSED-DECODE", vout: 0, to: t.door, payload: append(bytes.Clone(mine0), 0)},
+		{name: "identity is not a key", step: 3, code: "REFUSED-DECODE", vout: 0, to: t.door,
+			payload: ownerPayload(sheetID, 0, notKey, 1)},
+		{name: "field signature over other bytes", step: 3, code: "REFUSED-SIG", vout: 0, to: t.door, rec: badSig},
 		{name: "payload version 2", step: 1, code: "REFUSED-DECODE", vout: 0, to: t.door,
 			payload: ownerPayload(sheetID, 0, minter.PubKey().Compressed(), 2)},
 		{name: "record under the topic interest key id", step: 3, code: "REFUSED-KEY-DERIVE", vout: 0, to: t.door, recKey: "record", payload: mine0},
@@ -199,7 +245,11 @@ func topics(t topicKit) (*topicVector, error) {
 			unlock: postageStampKeyID, payload: ownerPayload(otherSheet, 0, minter.PubKey().Compressed(), 1)},
 		{name: "payload names another sheet", step: 5, code: "REFUSED-TOPIC", vout: 0, to: t.door,
 			payload: ownerPayload(otherSheet, 0, minter.PubKey().Compressed(), 1)},
+		{name: "carrier on another topic interest sheet's stamp, naming the first", step: 5, code: "REFUSED-TOPIC", sheet: sheet2, vout: 0,
+			to: t.door, unlock: t.stampKeyID, payload: mine0},
 		{name: "proof for another topic than the one asked about", step: 5, code: "REFUSED-TOPIC", vout: 0, to: t.door, payload: mine0, want: &wrong},
+		{name: "sheet in a block no header source holds", step: 6, code: "REFUSED-BUMP", sheet: sheet2, vout: 0, to: t.door,
+			unlock: t.stampKeyID, payload: ownerPayload(sheet2ID, 0, minter.PubKey().Compressed(), 1)},
 		{name: "input does not satisfy the stamp", step: 6, code: "REFUSED-SIG", vout: 0, to: t.door, unlock: "other", payload: mine0},
 	}
 	for _, s := range specs {
@@ -226,7 +276,7 @@ func topics(t topicKit) (*topicVector, error) {
 		if s.unlock != "" {
 			unlock = s.unlock
 		}
-		if s.sheet != nil {
+		if s.sheet == k.sheet {
 			proto = wallet.Protocol{}
 		}
 		tx, err := k.carrier(carrierSpec{sheet: sh, vout: s.vout, to: to, unlockID: unlock, record: rec,

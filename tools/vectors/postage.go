@@ -945,7 +945,7 @@ func postages() (*postageVector, *topicVector, error) {
 	}...)
 
 	tv, err := topics(topicKit{ctx: ctx, k: k, proto: tiProto, tag: tiTag, sheet: tiSheet, height: tiHeight, stampKeyID: tiKeyID,
-		door: door, away: away, interest: tiGood, blocks: append([]postageBlock(nil), v.Blocks...)})
+		door: door, away: away, interest: tiGood, pay: pay, payer: payer, blocks: append([]postageBlock(nil), v.Blocks...)})
 	if err != nil {
 		return nil, nil, fmt.Errorf("topics: %w", err)
 	}

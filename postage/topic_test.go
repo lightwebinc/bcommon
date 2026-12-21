@@ -147,7 +147,7 @@ func TestTopicVectors(t *testing.T) {
 			got.Height != w.Height || hex.EncodeToString(got.Owner[:]) != w.OwnerHex || got.Carrier.String() != w.Carrier {
 			t.Fatalf("%s: got %+v, want %+v", c.Name, got, w)
 		}
-		if s, ok := pol.Seen.(*memSeen); ok && s != nil && len(s.m) != 0 {
+		if s, ok := pol.Seen.(*memSeen); ok && s != nil && len(s.m) != len(c.Policy.Seen.Entries) {
 			t.Fatalf("%s: a check of ownership recorded a stamp as used", c.Name)
 		}
 	}
