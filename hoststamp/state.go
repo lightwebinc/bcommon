@@ -33,6 +33,10 @@ type state struct {
 	// Spent is each stamp used for a carrier: when, and its value, kept
 	// for one period at least, for the spending bound.
 	Spent []spentRecord `json:"spent,omitempty"`
+	// Retired is each sheet no stamp is taken from any more, too old for a
+	// door, and when (unix seconds). Its Next is kept, so a reclaim finds
+	// the stamps never used.
+	Retired map[string]int64 `json:"retired,omitempty"`
 }
 
 type spentRecord struct {
@@ -117,6 +121,10 @@ func (s *state) Current() *funding.Tree {
 		return nil
 	}
 	t := *s.Cur
+	if _, ok := s.Retired[t.Txid]; ok {
+		// To Trees a retired sheet has no stamp left, so it switches.
+		t.Next = t.Count
+	}
 	return &t
 }
 
@@ -207,6 +215,9 @@ func (s *state) claim(txid string, next uint32, at int64) error {
 	if s.Cur == nil || s.Cur.Txid != txid {
 		return fmt.Errorf("hoststamp: sheet %s is not the current one", txid)
 	}
+	if _, ok := s.Retired[txid]; ok {
+		return fmt.Errorf("hoststamp: sheet %s is retired", txid)
+	}
 	if next <= s.Cur.Next {
 		return fmt.Errorf("hoststamp: stamp %d of sheet %s is already used", next-1, txid)
 	}
@@ -245,9 +256,9 @@ func (s *state) carriers() map[string]carrierRecord {
 	return out
 }
 
-// dropEnded forgets the carriers that ended by now, and the spends more
-// than a day old.
-func (s *state) dropEnded(now int64) error {
+// dropEnded forgets the carriers that ended by now, and the spends before
+// since, the start of the budget's window.
+func (s *state) dropEnded(now, since int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, m := len(s.Carriers), len(s.Spent)
@@ -256,7 +267,7 @@ func (s *state) dropEnded(now int64) error {
 			delete(s.Carriers, k)
 		}
 	}
-	s.Spent = slices.DeleteFunc(s.Spent, func(r spentRecord) bool { return r.At < now-86400 })
+	s.Spent = slices.DeleteFunc(s.Spent, func(r spentRecord) bool { return r.At < since })
 	if len(s.Carriers) == n && len(s.Spent) == m {
 		return nil
 	}
@@ -284,14 +295,19 @@ func (s *state) endOf(topic [32]byte) (time.Time, bool) {
 	return time.Unix(c.NotAfter, 0), ok
 }
 
-// retire records that no stamp of the current sheet is to be used.
-func (s *state) retire(txid string) error {
+// retire records that no stamp of the current sheet is to be used, at
+// at. Its Next is kept.
+func (s *state) retire(txid string, at int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Cur == nil || s.Cur.Txid != txid {
 		return fmt.Errorf("hoststamp: sheet %s is not the current one", txid)
 	}
-	s.Cur.Next = s.Cur.Count
-	s.Trees = producer.Index(s.Trees, s.Cur)
+	if s.Retired == nil {
+		s.Retired = map[string]int64{}
+	}
+	if _, ok := s.Retired[txid]; !ok {
+		s.Retired[txid] = at
+	}
 	return s.save()
 }

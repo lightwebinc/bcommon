@@ -52,11 +52,13 @@ const (
 	DefaultMaxTopics = 64
 )
 
-// blockTime is the block interval a period is counted in blocks by, and
-// ageMargin the blocks added to it, for MaxAge.
+// DefaultBlockInterval is the block interval a period is counted in
+// blocks by, for MaxAge. ageMargin is the blocks added to a period, and
+// aheadMargin the blocks the next sheet is given to mine and confirm.
 const (
-	blockTime = 10 * time.Minute
-	ageMargin = 2
+	DefaultBlockInterval = 10 * time.Minute
+	ageMargin            = 2
+	aheadMargin          = 3
 )
 
 // Retry waits after a failure, doubling from the first to the last.
@@ -98,7 +100,9 @@ type Config struct {
 	Chain nodeapi.Chain
 	Asset *nodeapi.Asset
 	// Tip, when set, answers the chain's height: what MaxAge and MinConf
-	// are judged at, and coinbase maturity (a regtest chain only).
+	// are judged at. producer.Payer also judges coinbase maturity by it,
+	// which only a regtest chain has: on mainnet the true tip changes
+	// nothing there.
 	Tip func() uint32
 	// Fees is the fee policy of a sheet; the zero value is
 	// mint.DefaultFees. ProofWait bounds a wait for a sheet's block; 0 is
@@ -108,7 +112,10 @@ type Config struct {
 	// MaxTopics is how many topics Want keeps, the first in byte order; 0
 	// is DefaultMaxTopics. MaxSatsPerPeriod is the most stamp value spent
 	// on carriers in any one Period; 0 is 2 * MaxTopics * Sats. Over it, no
-	// carrier is minted until the period's spending falls.
+	// carrier is minted until the period's spending falls, and renewals of
+	// live carriers go before first carriers. It may not be under
+	// 2 * MaxTopics * Sats: a topic renewed once Renew is left takes up to
+	// two stamps in one period's window.
 	MaxTopics        int
 	MaxSatsPerPeriod uint64
 	// MaxAge and MinConf are the strictest door's host policy
@@ -116,8 +123,12 @@ type Config struct {
 	// the Period in blocks (and a margin) below the tip is retired, so no
 	// carrier lands on a sheet a door refuses as too old within its period;
 	// a sheet with fewer than MinConf confirmations is not used yet. 0 is
-	// no limit. Either needs Tip.
+	// no limit. Either needs Tip. The next sheet is minted ahead early
+	// enough to mine and confirm before the current one is retired, and is
+	// switched to once it has MinConf. BlockInterval is how long a block
+	// takes, to count Period and Renew in blocks; 0 is DefaultBlockInterval.
 	MaxAge, MinConf uint32
+	BlockInterval   time.Duration
 	// Every is how often Run looks; 0 is DefaultEvery.
 	Every time.Duration
 	// Note receives each line of what happens; a line that starts
@@ -203,11 +214,20 @@ func New(cfg Config) (*Host, error) {
 	if cfg.MaxTopics == 0 {
 		cfg.MaxTopics = DefaultMaxTopics
 	}
+	least := 2 * uint64(cfg.MaxTopics) * cfg.Sats //nolint:gosec // positive
 	if cfg.MaxSatsPerPeriod == 0 {
-		cfg.MaxSatsPerPeriod = 2 * uint64(cfg.MaxTopics) * cfg.Sats //nolint:gosec // positive
+		cfg.MaxSatsPerPeriod = least
 	}
-	if cfg.MaxAge > 0 && cfg.MaxAge <= periodBlocks(cfg.Period) {
-		return nil, fmt.Errorf("hoststamp: MaxAge %d is not above the period in blocks and a margin, %d", cfg.MaxAge, periodBlocks(cfg.Period))
+	if cfg.MaxSatsPerPeriod < least {
+		return nil, fmt.Errorf("hoststamp: MaxSatsPerPeriod %d is under 2 * MaxTopics * Sats, %d: a topic may renew twice in one period", cfg.MaxSatsPerPeriod, least)
+	}
+	if cfg.BlockInterval <= 0 {
+		cfg.BlockInterval = DefaultBlockInterval
+	}
+	if cfg.MaxAge > 0 {
+		if need := cfg.earlyBlocks() + 1; cfg.MaxAge <= need {
+			return nil, fmt.Errorf("hoststamp: MaxAge %d leaves no time to mint the next sheet ahead: it must be above %d", cfg.MaxAge, need)
+		}
 	}
 	if cfg.Fees == (mint.Fees{}) {
 		cfg.Fees = mint.DefaultFees
@@ -293,9 +313,6 @@ func (h *Host) Want(topics [][32]byte) {
 	h.mu.Unlock()
 	// A dropped topic's carrier is kept until it ends, left out of
 	// Evidence, so a topic dropped and wanted again costs no second stamp.
-	if err := h.state.dropEnded(h.cfg.Now().Unix()); err != nil {
-		h.note("HOSTSTAMP: cannot forget the carriers that ended: %v", err)
-	}
 	select {
 	case h.kick <- struct{}{}:
 	default:
@@ -383,6 +400,13 @@ func (h *Host) Step(ctx context.Context) {
 		return
 	}
 	h.mu.Unlock()
+	if err := h.state.dropEnded(now.Unix(), now.Add(-h.cfg.Period).Unix()); err != nil {
+		h.note("HOSTSTAMP: cannot forget the carriers that ended: %v", err)
+	}
+	if err := h.rotate(ctx); err != nil {
+		h.fail(err)
+		return
+	}
 	for _, t := range h.due(now) {
 		if ctx.Err() != nil {
 			return
@@ -411,16 +435,23 @@ func (h *Host) due(now time.Time) [][32]byte {
 	cs := h.state.carriers()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	var out [][32]byte
+	var renew, first [][32]byte
 	for t := range h.want {
 		c, ok := cs[hex.EncodeToString(t[:])]
-		if ok && now.Before(time.Unix(c.NotAfter, 0).Add(-h.cfg.Renew)) {
-			continue
+		switch {
+		case ok && now.Before(time.Unix(c.NotAfter, 0).Add(-h.cfg.Renew)):
+		case ok && now.Before(time.Unix(c.NotAfter, 0)):
+			renew = append(renew, t)
+		default:
+			first = append(first, t)
 		}
-		out = append(out, t)
 	}
-	slices.SortFunc(out, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
-	return out
+	// Renewals of live carriers go first: under the spending bound a topic
+	// held is kept before a new one is taken.
+	cmp := func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) }
+	slices.SortFunc(renew, cmp)
+	slices.SortFunc(first, cmp)
+	return append(renew, first...)
 }
 
 // mintFor takes the next stamp, records it used, and mints the topic's
@@ -439,20 +470,14 @@ func (h *Host) mintFor(ctx context.Context, topic [32]byte) error {
 		return fmt.Errorf("the sheet %s is not mined yet", tx.TxID())
 	}
 	txid := tx.TxID().String()
-	if h.cfg.Tip != nil && (h.cfg.MaxAge > 0 || h.cfg.MinConf > 1) {
-		tip, height := h.cfg.Tip(), tx.MerklePath.BlockHeight
-		age := uint32(0)
-		if tip > height {
-			age = tip - height
-		}
-		if h.cfg.MaxAge > 0 && age > h.cfg.MaxAge-periodBlocks(h.cfg.Period) {
-			// Too old to carry a period at the strictest door: no stamp of
-			// it is used again, and the next spend takes a new sheet.
-			if err := h.state.retire(txid); err != nil {
+	if age, ok := h.age(tx.MerklePath.BlockHeight); ok {
+		if h.cfg.MaxAge > 0 && age > h.hardAge() {
+			// rotate retires such a sheet before a spend; a sheet that got
+			// here anyway (the tip moved) is not used.
+			if err := h.state.retire(txid, h.cfg.Now().Unix()); err != nil {
 				return err
 			}
-			h.note("hoststamp: sheet %s, at height %d, is too old for a door's MaxAge of %d at tip %d; retired", txid, height, h.cfg.MaxAge, tip)
-			return h.mintFor(ctx, topic)
+			return fmt.Errorf("the sheet %s is %d blocks old, too old for a door's MaxAge of %d; retired", txid, age, h.cfg.MaxAge)
 		}
 		if h.cfg.MinConf > 1 && age+1 < h.cfg.MinConf {
 			return fmt.Errorf("the sheet %s has %d confirmation(s), under %d", txid, age+1, h.cfg.MinConf)
@@ -555,7 +580,84 @@ func (h *Host) fail(err error) {
 	h.note("HOSTSTAMP: cannot keep host evidence, tried again in %v: %v", h.wait, err)
 }
 
-// periodBlocks is a period in blocks, rounded up, and the margin.
-func periodBlocks(p time.Duration) uint32 {
-	return uint32((p+blockTime-1)/blockTime) + ageMargin //nolint:gosec // a period in blocks
+// blocks is d in blocks, rounded up.
+func (c Config) blocks(d time.Duration) uint32 {
+	return uint32((d + c.BlockInterval - 1) / c.BlockInterval) //nolint:gosec // a period in blocks
+}
+
+// earlyBlocks is how far below MaxAge a sheet starts the next one ahead:
+// a period and a margin (hardAge), the renewal window, the confirmations
+// the next sheet needs, and the blocks to mine it.
+func (c Config) earlyBlocks() uint32 {
+	return c.blocks(c.Period) + ageMargin + c.blocks(c.Renew) + max(c.MinConf, 1) + aheadMargin
+}
+
+// hardAge is the most a sheet's age may be when a carrier is minted on it:
+// the carrier then ends before any door with MaxAge refuses the sheet.
+func (h *Host) hardAge() uint32 { return h.cfg.MaxAge - h.cfg.blocks(h.cfg.Period) - ageMargin }
+
+// age is how many blocks below the tip height is, when Tip is set and a
+// limit asks it.
+func (h *Host) age(height uint32) (uint32, bool) {
+	if h.cfg.Tip == nil || (h.cfg.MaxAge == 0 && h.cfg.MinConf <= 1) {
+		return 0, false
+	}
+	if tip := h.cfg.Tip(); tip > height {
+		return tip - height, true
+	}
+	return 0, true
+}
+
+// rotate keeps the current sheet young enough for MaxAge with no gap. Once
+// it is past the early age it has the next sheet minted ahead (Trees'
+// mint-ahead, by a spend of no stamp); once that sheet is mined with
+// MinConf, or the current one passes the hard age, the current one is
+// retired, so the next spend switches. Nothing is done before the first
+// sheet or without MaxAge.
+func (h *Host) rotate(ctx context.Context) error {
+	if h.cfg.MaxAge == 0 || !h.wanting() {
+		return nil
+	}
+	cur := h.state.Current()
+	if cur == nil || cur.Remaining() == 0 {
+		return nil
+	}
+	age, ok := h.age(cur.Height)
+	if !ok || age <= h.cfg.MaxAge-h.cfg.earlyBlocks() {
+		return nil
+	}
+	// A spend of no stamp starts the mint ahead, with Ahead raised to what
+	// the current sheet has left, and takes in mints that are done.
+	ahead := h.trees.Ahead
+	h.trees.Ahead = max(ahead, cur.Remaining())
+	_, _, err := h.trees.Spend(ctx, 0)
+	h.trees.Ahead = ahead
+	if err != nil {
+		return fmt.Errorf("the next sheet of host stamps: %w", err)
+	}
+	ready := false
+	for _, t := range h.trees.Held() {
+		if t.BumpHex == "" || t.Remaining() == 0 {
+			continue
+		}
+		if a, _ := h.age(t.Height); h.cfg.MinConf <= 1 || a+1 >= h.cfg.MinConf {
+			ready = true
+			break
+		}
+	}
+	if !ready && age <= h.hardAge() {
+		return nil
+	}
+	if err := h.state.retire(cur.Txid, h.cfg.Now().Unix()); err != nil {
+		return err
+	}
+	h.note("hoststamp: sheet %s, %d blocks old, retired with %d stamp(s) unused (next sheet ready: %v)", cur.Txid, age, cur.Remaining(), ready)
+	return nil
+}
+
+// wanting reports whether any topic is wanted.
+func (h *Host) wanting() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.want) > 0
 }

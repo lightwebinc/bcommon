@@ -103,7 +103,7 @@ func newRig(t *testing.T) *rig {
 	return r
 }
 
-func (r *rig) newDoor() *door.Door {
+func (r *rig) newDoor(hostPolicy ...func(*postage.Verifier)) *door.Door {
 	r.t.Helper()
 	dk, _ := ec.NewPrivateKey()
 	dw, err := wallet.NewCompletedProtoWallet(dk)
@@ -112,6 +112,9 @@ func (r *rig) newDoor() *door.Door {
 	}
 	v := &postage.Verifier{Headers: r.chain, Policy: postage.Policy{MinValue: 100, To: postage.WalletBinder(dw, "door.test"), Seen: memSeen{}}}
 	hv := &postage.Verifier{Headers: r.chain, Policy: postage.Policy{MinValue: 100, Seen: memSeen{}}}
+	for _, m := range hostPolicy {
+		m(hv)
+	}
 	d, err := door.New(door.Config{Verifier: v, Hosts: hv, Door: dk.PubKey(), Period: time.Hour, Renew: 5 * time.Minute, Now: r.clock.now})
 	if err != nil {
 		r.t.Fatal(err)
@@ -314,6 +317,14 @@ func TestNewRefuses(t *testing.T) {
 		"no leg":    func(c *Config) { c.Settler = nil },
 		"no chain":  func(c *Config) { c.Asset = nil },
 		"too many":  func(c *Config) { c.Stamps = 5000 },
+		"budget":    func(c *Config) { c.MaxTopics = 2; c.Sats = 100; c.MaxSatsPerPeriod = 399 },
+		"no tip":    func(c *Config) { c.MaxAge = 100 },
+		"young age": func(c *Config) { c.Tip = func() uint32 { return 0 }; c.MaxAge = 13 },
+		"slow blocks": func(c *Config) {
+			c.Tip = func() uint32 { return 0 }
+			c.MaxAge = 20
+			c.BlockInterval = time.Minute
+		},
 	} {
 		cfg := Config{Home: r.home, Signer: r.home.Signer(), State: filepath.Join(r.dir, "s.json"),
 			Settler: &publish.RPCSettler{RPC: r.rpc}, Asset: r.asset}
@@ -348,27 +359,6 @@ func TestMaxTopics(t *testing.T) {
 	}
 }
 
-// No more stamp value than the bound is spent in a period.
-func TestBudget(t *testing.T) {
-	r := newRig(t)
-	h := r.host(func(c *Config) { c.MaxSatsPerPeriod = 200; c.Stamps = 8 })
-	h.Want([][32]byte{topic(1), topic(2), topic(3)})
-	for range 3 {
-		h.Step(r.ctx)
-	}
-	if _, c := h.Evidence(); len(c) != 2 || h.state.Current().Next != 2 {
-		t.Fatalf("%d carriers, next %d, over a budget of two stamps", len(c), h.state.Current().Next)
-	}
-	if n := r.said("HOSTSTAMP: 200 sats of stamps spent"); n != 1 {
-		t.Fatalf("over budget said %d times", n)
-	}
-	r.clock.add(time.Hour + time.Second)
-	h.Step(r.ctx)
-	if _, c := h.Evidence(); len(c) != 2 {
-		t.Fatalf("%d carriers in the next period", len(c))
-	}
-}
-
 // A topic dropped and wanted again within its carrier's period costs no
 // second stamp.
 func TestFlap(t *testing.T) {
@@ -392,30 +382,10 @@ func TestFlap(t *testing.T) {
 	// Once ended, the record goes.
 	r.clock.add(time.Hour)
 	h.Want(nil)
+	h.Step(r.ctx)
 	if len(h.state.carriers()) != 0 {
 		t.Fatal("an ended carrier is kept")
 	}
-}
-
-// A sheet too old for a door's MaxAge within a period is retired; the
-// carrier lands on a new sheet that the door takes.
-func TestMaxAge(t *testing.T) {
-	r := newRig(t)
-	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 10 })
-	h.Want([][32]byte{topic(1)})
-	h.Step(r.ctx)
-	_, c := h.Evidence()
-	old, _ := postage.PeekCarrier(c[topic(1)], 0, postage.HostProfile())
-	r.mine(3)
-	r.clock.add(time.Hour - 4*time.Minute)
-	h.Step(r.ctx)
-	_, c = h.Evidence()
-	now, _ := postage.PeekCarrier(c[topic(1)], 0, postage.HostProfile())
-	if now.Sheet == old.Sheet {
-		t.Fatal("a carrier landed on a sheet too old for MaxAge")
-	}
-	d := r.newDoor()
-	r.present(d, h)
 }
 
 // A sheet with fewer than MinConf confirmations is not used yet.
@@ -456,5 +426,154 @@ func TestBackoffNearEnd(t *testing.T) {
 	}
 	if h.wait != retryLast {
 		t.Fatalf("wait %v with no carrier wanted", h.wait)
+	}
+}
+
+// No more stamp value than the bound is spent in a period, and renewals of
+// live carriers go before first carriers.
+func TestBudget(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.MaxTopics = 2; c.Stamps = 8 }) // 400 sats a period
+	h.Want([][32]byte{topic(5)})
+	h.Step(r.ctx)
+	r.clock.add(10 * time.Minute)
+	h.Want([][32]byte{topic(7), topic(8)})
+	h.Step(r.ctx) // 300 spent
+	r.clock.add(46 * time.Minute)
+	// topic 5's carrier is live and due; topic 1 is new and sorts first.
+	h.Want([][32]byte{topic(1), topic(5)})
+	for range 3 {
+		h.Step(r.ctx)
+	}
+	_, c := h.Evidence()
+	if len(c) != 1 || c[topic(5)] == nil || payload(t, c[topic(5)]).NotAfter <= uint32(r.clock.now().Unix()+3000) { //nolint:gosec // a test clock
+		t.Fatalf("%d carriers: the renewal did not go first", len(c))
+	}
+	if n := r.said("HOSTSTAMP: 400 sats of stamps spent"); n != 1 {
+		t.Fatalf("over budget said %d times", n)
+	}
+	r.clock.add(15 * time.Minute)
+	h.Step(r.ctx)
+	if _, c := h.Evidence(); len(c) != 2 {
+		t.Fatalf("%d carriers once the window moved", len(c))
+	}
+}
+
+// Spends and ended carriers are forgotten by Step alone, the spends at the
+// start of the budget's window.
+func TestPrune(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.Stamps = 16 })
+	h.Want([][32]byte{topic(1)})
+	h.Step(r.ctx)
+	h.Want([][32]byte{topic(2)}) // topic 1's carrier is kept until it ends
+	for range 6 {
+		h.Step(r.ctx)
+		r.clock.add(56 * time.Minute)
+	}
+	h.Step(r.ctx)
+	h.state.mu.Lock()
+	nc, ns := len(h.state.Carriers), len(h.state.Spent)
+	h.state.mu.Unlock()
+	if nc != 1 || ns > 2 {
+		t.Fatalf("%d carriers, %d spends kept", nc, ns)
+	}
+}
+
+// Across a retirement for MaxAge, every wanted topic always has a live
+// carrier a door with that MaxAge and MinConf takes; the retired sheet
+// keeps its record of stamps used.
+func TestNoLapseAcrossRetirement(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 20; c.MinConf = 2 })
+	T := [][32]byte{topic(1), topic(2)}
+	h.Want(T)
+	h.Step(r.ctx) // the first sheet has one confirmation: no carrier yet
+	r.mine(1)
+	r.clock.add(10 * time.Minute)
+	h.Step(r.ctx)
+	sheets := map[string]bool{}
+	var first string
+	for i := range 40 {
+		_, c := h.Evidence()
+		if len(c) != len(T) {
+			t.Fatalf("step %d: %d carriers", i, len(c))
+		}
+		d := r.newDoor(func(v *postage.Verifier) { v.Policy.MaxAge, v.Policy.MinConf = 20, 2 })
+		r.present(d, h)
+		for _, raw := range c {
+			pk, _ := postage.PeekCarrier(raw, 0, postage.HostProfile())
+			sheets[pk.Sheet.String()] = true
+			if first == "" {
+				first = pk.Sheet.String()
+			}
+		}
+		r.mine(1)
+		r.clock.add(10 * time.Minute)
+		h.Step(r.ctx)
+	}
+	if len(sheets) < 3 {
+		t.Fatalf("carriers on %d sheets: no retirement", len(sheets))
+	}
+	r.nmu.Lock()
+	ready, forced := 0, 0
+	for _, l := range r.notes {
+		switch {
+		case strings.Contains(l, "retired") && strings.HasSuffix(l, "ready: true)"):
+			ready++
+		case strings.Contains(l, "retired"):
+			forced++
+		}
+	}
+	r.nmu.Unlock()
+	if ready == 0 || forced != 0 {
+		t.Fatalf("retirements: %d with the next sheet ready, %d without", ready, forced)
+	}
+	h.state.mu.Lock()
+	defer h.state.mu.Unlock()
+	if _, ok := h.state.Retired[first]; !ok {
+		t.Fatal("the first sheet is not recorded as retired")
+	}
+	for _, tr := range h.state.Trees {
+		if tr.Txid == first && tr.Next >= tr.Count {
+			t.Fatalf("the retired sheet shows all %d stamps used", tr.Count)
+		}
+	}
+}
+
+// The next sheet minted ahead is not switched to before it has MinConf.
+func TestNoSwitchBeforeMinConf(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.Stamps = 8; c.MaxAge = 20; c.MinConf = 3 })
+	h.Want([][32]byte{topic(1)})
+	h.Step(r.ctx)
+	r.mine(2)
+	r.clock.add(time.Minute)
+	h.Step(r.ctx)
+	if _, c := h.Evidence(); len(c) != 1 {
+		t.Fatal("no first carrier")
+	}
+	r.mine(7) // past the early age (5), short of the hard age (12)
+	h.Step(r.ctx)
+	if err := h.trees.Wait(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.Step(r.ctx) // the sheet minted ahead is held, at one confirmation
+	if len(h.trees.Held()) != 1 {
+		t.Fatalf("%d sheets held, want the one minted ahead", len(h.trees.Held()))
+	}
+	h.state.mu.Lock()
+	n := len(h.state.Retired)
+	h.state.mu.Unlock()
+	if n != 0 {
+		t.Fatal("switched to a sheet short of MinConf")
+	}
+	r.mine(2)
+	h.Step(r.ctx)
+	h.state.mu.Lock()
+	n = len(h.state.Retired)
+	h.state.mu.Unlock()
+	if n != 1 {
+		t.Fatal("not switched once the next sheet has MinConf")
 	}
 }
