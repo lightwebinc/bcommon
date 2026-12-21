@@ -510,11 +510,24 @@ Drain first claims a payment (moves it to `Dir/taking`), then:
 | an error wrapping `producer.ErrInboxRefused` (does not pay this home, does not parse), or a BEEF that does not carry its txid | moves to `Dir/refused`, with the reason in `<txid>.why` |
 | any other error (a node that did not answer) | back to `Dir`, tried at the next drain; after `MaxInboxTries` (5) to `Dir/quarantine` with the reason |
 
-A claim left in `Dir/taking` by a run that stopped mid-import may have been
-imported and its outputs spent since, so it is imported again only when
-`Inbox.Unspent` says every output it pays is unspent; otherwise (no
-`Unspent`, or an output spent) it goes to `Dir/quarantine` for the operator.
-A payment is at most `MaxInboxBEEF` (16 MiB).
+A payment that may have been imported already (a claim left in
+`Dir/taking` by a run that stopped mid-import, or one whose earlier import
+failed, perhaps after it added the outputs) may have had its outputs spent
+since, so it is imported again only when `Inbox.Unspent` says every output
+it pays is unspent; otherwise (no `Unspent`, or an output spent) it goes to
+`Dir/quarantine` for the operator. A take cut short by the caller's context
+is not counted as a try; a try that cannot be counted (`<txid>.tries` not
+written) quarantines the payment. A nil `Busy` is no guard: the caller then
+promises to drain only between spends. A payment is at most
+`MaxInboxBEEF` (16 MiB).
+
+A payment, tree or token settled through arcade with no network verdict
+(`publish.ErrUnresolved`) is held unproven like one accepted, and its fate
+comes later through `producer.Collector`. An application's `Pending.Refused`
+callback that gives coins back to the pool should do so only for a
+refusal that names a mined competing spend (`errors.Is`
+`nodeapi.ErrDoubleSpent` with a mined spender): a transaction only arcade
+called refused may still mine, and a coin given back would be spent twice.
 
 ### Coinbase funding (regtest only)
 
@@ -546,7 +559,9 @@ returned (a refusal by its own policy included) as the wire's error frame
 with the wallet's words, which the caller reads as the wallet's error. A
 failed `createAction` or `signAction` is a 502 with the reason instead,
 since the wallet may have spent before it failed, and a gate in front gives
-back the spend of an error frame. A request no wallet method was reached for
+back the spend of an error frame. That includes a wallet's honest decline
+(a spend its own policy refuses): the client sees a `*CallError` with status
+502, and the wallet's words in `CallError.Reason`. A request no wallet method was reached for
 (arguments that do not decode) is an HTTP 400 with the reason. On the
 client, through `Dial` or the gate's `DialAuth`, any status other than 200
 is a `*CallError` (call, status, the body's reason):

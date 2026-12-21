@@ -38,7 +38,10 @@ type Pending struct {
 	// Refused reports that the network refused the transaction, which
 	// means hosts hold something built on it that will never mine. The
 	// error wraps ErrRefused. Nil reports it in a generic warning line; an
-	// application usually says what it means for its users.
+	// application usually says what it means for its users. One that gives
+	// coins back to the pool should do so only when err names a mined
+	// competing spend (nodeapi.ErrDoubleSpent): a transaction arcade alone
+	// called refused may still mine.
 	Refused func(err error)
 	// Unbuilt reports a transaction that mined but whose kept copy does not
 	// rebuild; its proof is then not recorded. Nil reports it in a generic

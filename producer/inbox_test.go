@@ -105,7 +105,7 @@ func TestInboxPutWhileDraining(t *testing.T) {
 // another reason stays for the next drain, and is quarantined after
 // MaxInboxTries; a name and a BEEF that disagree are refused at Put.
 func TestInboxRefusedRetriedQuarantined(t *testing.T) {
-	in := producer.Inbox{Dir: t.TempDir()}
+	in := producer.Inbox{Dir: t.TempDir(), Unspent: func(context.Context, string, []byte) (bool, error) { return true, nil }}
 	bad, _ := payment(t, 1)
 	later, _ := payment(t, 2)
 	poison, _ := payment(t, 3)
@@ -210,5 +210,77 @@ func TestInboxBusy(t *testing.T) {
 		return nil
 	}); n != 0 || len(errs) != 1 || !errors.Is(errs[0], producer.ErrInboxBusy) {
 		t.Fatalf("%d %v", n, errs)
+	}
+}
+
+// A take that failed after it added the payment's outputs, which were spent
+// since, is not taken again: a retry needs Unspent's word.
+func TestInboxRetryAfterAddNeedsUnspent(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		unspent func(context.Context, string, []byte) (bool, error)
+	}{
+		{"no check", nil},
+		{"spent since", func(context.Context, string, []byte) (bool, error) { return false, nil }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			in := producer.Inbox{Dir: t.TempDir(), Unspent: c.unspent}
+			id, b := payment(t, 11)
+			if err := in.Put(id, b); err != nil {
+				t.Fatal(err)
+			}
+			credited := 0
+			tk := func(context.Context, string, []byte) error {
+				credited++                       // the outputs went into the pool...
+				return errors.New("save failed") // ...and the run says it failed
+			}
+			in.Drain(context.Background(), tk)
+			in.Drain(context.Background(), tk)
+			if credited != 1 {
+				t.Fatalf("credited %d times", credited)
+			}
+			if _, err := os.Stat(filepath.Join(in.Dir, "quarantine", id+".beef")); err != nil {
+				t.Fatalf("not quarantined: %v", err)
+			}
+		})
+	}
+}
+
+// A drain the caller cancels during a take does not count a try.
+func TestInboxCancelIsNotATry(t *testing.T) {
+	in := producer.Inbox{Dir: t.TempDir()}
+	id, b := payment(t, 12)
+	if err := in.Put(id, b); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	in.Drain(ctx, func(ctx context.Context, _ string, _ []byte) error {
+		cancel()
+		return ctx.Err()
+	})
+	if _, err := os.Stat(filepath.Join(in.Dir, id+".tries")); err == nil {
+		t.Fatal("a cancelled take counted as a try")
+	}
+	var mu sync.Mutex
+	taken := map[string]int{}
+	if n, errs := in.Drain(context.Background(), take(taken, &mu)); n != 1 || len(errs) != 0 {
+		t.Fatalf("after the cancel: %d taken, %v", n, errs)
+	}
+}
+
+// A failed import whose try cannot be counted is quarantined, not retried
+// for ever.
+func TestInboxUncountedTryQuarantines(t *testing.T) {
+	in := producer.Inbox{Dir: t.TempDir()}
+	id, b := payment(t, 13)
+	if err := in.Put(id, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(in.Dir, id+".tries"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	in.Drain(context.Background(), func(context.Context, string, []byte) error { return errors.New("node did not answer") })
+	if _, err := os.Stat(filepath.Join(in.Dir, "quarantine", id+".beef")); err != nil {
+		t.Fatalf("not quarantined: %v", err)
 	}
 }

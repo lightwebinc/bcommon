@@ -42,11 +42,15 @@ type Inbox struct {
 	Dir string
 	// Busy, when set, reports a spend in flight (Trees.Minting, or
 	// Payer.Holding coins). Drain then does nothing and returns
-	// ErrInboxBusy: a payment is imported only between spends.
+	// ErrInboxBusy: a payment is imported only between spends. A nil Busy
+	// is no guard: the caller then promises to call Drain only between
+	// spends.
 	Busy func() bool
-	// Unspent, when set, reports whether every output of a payment left
-	// in Dir/taking that pays this home is still unspent (not in the pool
-	// as spent, not spent on the chain).
+	// Unspent, when set, reports whether every output that pays this home
+	// of a payment that may have been imported already (a stopped run's
+	// claim in Dir/taking, or one whose earlier import failed) is still
+	// unspent: not spent from the pool, not spent on the chain. Without
+	// it, such a payment is quarantined rather than imported again.
 	Unspent func(ctx context.Context, txid string, beef []byte) (bool, error)
 }
 
@@ -209,7 +213,7 @@ func (in Inbox) Drain(ctx context.Context, take func(ctx context.Context, txid s
 		if err := syncDir(in.Dir); err != nil {
 			errs = append(errs, fmt.Errorf("producer: inbox %s: claim: %w", txid, err))
 		}
-		ok, err := in.importClaimed(ctx, txid, take)
+		ok, err := in.importClaimed(ctx, txid, take, false)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -229,32 +233,37 @@ func (in Inbox) leftover(ctx context.Context, txid string, take func(context.Con
 	if err != nil {
 		return false, fmt.Errorf("producer: inbox %s: %w", txid, err)
 	}
-	ok := false
-	why := "a stopped run claimed it; with no Unspent check it is not imported again"
-	if in.Unspent != nil {
-		var uerr error
-		ok, uerr = in.Unspent(ctx, txid, beef)
-		switch {
-		case uerr != nil:
-			// Cannot tell now: leave the claim for the next drain.
-			return false, fmt.Errorf("producer: inbox %s: a stopped run's claim, unspent unknown: %w", txid, uerr)
-		case !ok:
-			why = "a stopped run claimed it and an output it pays is spent since: not imported again"
-		}
+	ok, why, uerr := in.unspent(ctx, txid, beef, "a stopped run claimed it")
+	if uerr != nil {
+		// Cannot tell now: leave the claim for the next drain.
+		return false, fmt.Errorf("producer: inbox %s: a stopped run's claim, unspent unknown: %w", txid, uerr)
 	}
 	if !ok {
 		return false, in.aside(txid, "quarantine", why)
 	}
-	return in.importClaimed(ctx, txid, take)
+	// Its outputs are unspent: checked already.
+	return in.importClaimed(ctx, txid, take, true)
 }
 
 // importClaimed imports a payment in taking/ and moves it on.
-func (in Inbox) importClaimed(ctx context.Context, txid string, take func(context.Context, string, []byte) error) (bool, error) {
+func (in Inbox) importClaimed(ctx context.Context, txid string, take func(context.Context, string, []byte) error, checked bool) (bool, error) {
 	claimed := in.path("taking", txid)
 	beef, err := readBounded(claimed, MaxInboxBEEF)
 	if err == nil {
 		if cerr := beefCarries(beef, txid); cerr != nil {
 			err = fmt.Errorf("%w: %w", ErrInboxRefused, cerr)
+		} else if !checked && in.priorTries(txid) > 0 {
+			// An earlier take failed, and may have failed after it added
+			// the payment's outputs, which may be spent since: imported
+			// again only on Unspent's word, as a stopped run's claim is.
+			ok, why, uerr := in.unspent(ctx, txid, beef, "an earlier import failed")
+			switch {
+			case uerr != nil:
+				return false, in.putBack(txid, fmt.Errorf("producer: inbox %s: unspent unknown: %w", txid, uerr))
+			case !ok:
+				return false, in.aside(txid, "quarantine", why)
+			}
+			err = take(ctx, txid, beef)
 		} else {
 			err = take(ctx, txid, beef)
 		}
@@ -269,7 +278,16 @@ func (in Inbox) importClaimed(ctx context.Context, txid string, take func(contex
 	case errors.Is(err, ErrInboxRefused):
 		return false, errors.Join(fmt.Errorf("producer: inbox %s: %w", txid, err), in.aside(txid, "refused", err.Error()))
 	}
-	tries := in.tried(txid)
+	if ctx.Err() != nil {
+		// Cut short by the caller: not a try.
+		return false, in.putBack(txid, fmt.Errorf("producer: inbox %s: %w", txid, err))
+	}
+	tries, terr := in.tried(txid)
+	if terr != nil {
+		// A try that cannot be counted could be retried for ever.
+		return false, errors.Join(fmt.Errorf("producer: inbox %s: %w", txid, err),
+			in.aside(txid, "quarantine", fmt.Sprintf("failed import (%v), and its try could not be counted: %v", err, terr)))
+	}
 	if tries >= MaxInboxTries {
 		return false, errors.Join(fmt.Errorf("producer: inbox %s: %w", txid, err),
 			in.aside(txid, "quarantine", fmt.Sprintf("%d failed imports, the last: %v", tries, err)))
@@ -280,14 +298,44 @@ func (in Inbox) importClaimed(ctx context.Context, txid string, take func(contex
 	return false, fmt.Errorf("producer: inbox %s (try %d of %d): %w", txid, tries, MaxInboxTries, err)
 }
 
-// tried counts one more failed import of txid and returns the count.
-func (in Inbox) tried(txid string) int {
-	p := filepath.Join(in.Dir, txid+".tries")
-	b, _ := os.ReadFile(p) //nolint:gosec // a file in the inbox, named by a checked txid
+// priorTries is how many failed imports of txid are counted.
+func (in Inbox) priorTries(txid string) int {
+	b, _ := os.ReadFile(filepath.Join(in.Dir, txid+".tries")) //nolint:gosec // a file in the inbox, named by a checked txid
 	n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	n++
-	_ = os.WriteFile(p, []byte(strconv.Itoa(n)+"\n"), 0o600)
 	return n
+}
+
+// tried counts one more failed import of txid and returns the count.
+func (in Inbox) tried(txid string) (int, error) {
+	n := in.priorTries(txid) + 1
+	if err := os.WriteFile(filepath.Join(in.Dir, txid+".tries"), []byte(strconv.Itoa(n)+"\n"), 0o600); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// putBack returns a claim to the inbox, for the next drain.
+func (in Inbox) putBack(txid string, err error) error {
+	if merr := os.Rename(in.path("taking", txid), in.path("", txid)); merr != nil {
+		return errors.Join(err, merr)
+	}
+	return err
+}
+
+// unspent asks Unspent about a payment that may have been imported already.
+// Without Unspent the answer is no.
+func (in Inbox) unspent(ctx context.Context, txid string, beef []byte, what string) (bool, string, error) {
+	if in.Unspent == nil {
+		return false, what + "; with no Unspent check it is not imported again", nil
+	}
+	ok, err := in.Unspent(ctx, txid, beef)
+	if err != nil {
+		return false, "", err
+	}
+	if !ok {
+		return false, what + " and an output it pays is spent since: not imported again", nil
+	}
+	return true, "", nil
 }
 
 // aside moves a claimed payment to sub with the reason beside it.
