@@ -319,3 +319,18 @@ func TestArcadeSubmitHeldToTheNodePassesOverNoEvidence(t *testing.T) {
 		}
 	}
 }
+
+// A wait cut short by the caller after arcade took the transaction is
+// unresolved, not a plain context error: the transaction may still mine.
+func TestArcadeSubmitCancelledWaitIsUnresolved(t *testing.T) {
+	tx := efTx(t)
+	f := &fakeArcade{post: []func(http.ResponseWriter, string){accepted("RECEIVED")}, statuses: []string{"SENT_TO_NETWORK"}}
+	a, _ := arcadeFor(t, f, tx)
+	a.Verdict = 10 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err := a.Submit(ctx, tx)
+	if !errors.Is(err, ErrUnresolved) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled wait: %v", err)
+	}
+}

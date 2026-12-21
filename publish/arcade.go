@@ -256,7 +256,9 @@ func (a *Arcade) awaitVerdict(ctx context.Context, tx *transaction.Transaction) 
 	wait := min(firstPoll, poll)
 	for time.Now().Before(deadline) {
 		if err := sleepCtx(ctx, wait); err != nil {
-			return err
+			// Arcade holds tx whatever became of the wait: it may still
+			// mine, so this is unresolved, not a failure to send.
+			return &UnresolvedError{TxID: txid, Status: last, After: bound, Cause: err}
 		}
 		wait = min(2*wait, poll)
 		st, err := a.Status(ctx, txid)
@@ -288,9 +290,16 @@ type UnresolvedError struct {
 	TxID   string
 	Status string // arcade's last status, RECEIVED when none was read
 	After  time.Duration
+	// Cause, when set, is why the wait ended early (the caller's context).
+	// It is not unwrapped: a caller must not read an unresolved
+	// transaction as an ordinary cancelled call and give its coins back.
+	Cause error
 }
 
 func (e *UnresolvedError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("publish: arcade holds %s as %s; the wait for a network verdict ended: %v", e.TxID, e.Status, e.Cause)
+	}
 	return fmt.Sprintf("publish: arcade holds %s as %s; no network verdict after %s", e.TxID, e.Status, e.After)
 }
 

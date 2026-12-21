@@ -14,6 +14,7 @@ import (
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/chaincfg"
 	"github.com/lightwebinc/bcommon/goldentest"
+	bpub "github.com/lightwebinc/bcommon/publish"
 	"github.com/lightwebinc/bcommon/testchain"
 )
 
@@ -157,6 +158,8 @@ func TestFund(t *testing.T) {
 	if _, err := v.FundBEEF(ctx, s, w.Pool, beefOf(unmined), true); !errors.Is(err, bwallet.ErrUnmined) {
 		t.Fatalf("unmined BEEF refused: %v", err)
 	}
+	// The leg holds it with no verdict: taken Unproven all the same.
+	v.Settler = unresolvedLeg{v.Settler}
 	res, err = v.FundBEEF(ctx, s, w.Pool, beefOf(unmined), false)
 	if err != nil || res.Added != 1 || res.Mined {
 		t.Fatalf("unmined BEEF: %+v %v", res, err)
@@ -171,4 +174,15 @@ func TestFund(t *testing.T) {
 	if _, err := v.FundTxid(ctx, s, w.Pool, "nope"); err == nil {
 		t.Fatal("a bad txid was taken")
 	}
+}
+
+// unresolvedLeg submits through its leg, then answers as arcade does when no
+// verdict arrives.
+type unresolvedLeg struct{ bpub.Settler }
+
+func (u unresolvedLeg) Submit(ctx context.Context, tx *transaction.Transaction) error {
+	if err := u.Settler.Submit(ctx, tx); err != nil {
+		return err
+	}
+	return &bpub.UnresolvedError{TxID: tx.TxID().String(), Status: "SENT_TO_NETWORK"}
 }
