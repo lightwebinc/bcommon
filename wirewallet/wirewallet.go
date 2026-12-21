@@ -62,10 +62,12 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 	}
 	// A redirect is not followed: a 307 or 308 would send the call's
 	// arguments on to wherever the answer pointed.
-	wire := substrates.NewHTTPWalletWire(originator, base, &http.Client{
+	// A status other than 200 keeps its reason: a *CallError, errors.Is
+	// ErrPolicy or ErrBadRequest.
+	wire := &plainWire{originator: originator, base: strings.TrimRight(base, "/"), client: &http.Client{
 		Timeout: timeout, Transport: NewTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	})
+	}}
 	return &substrates.WalletWireTransceiver{Wire: wire}, nil
 }
 
@@ -127,7 +129,6 @@ func CallNamed(name string) (substrates.Call, bool) {
 // one included, can be served as a wallet an application drives over the
 // wire, which is how the transport is tested without a third party.
 func Serve(w wallet.Interface) http.Handler {
-	proc := substrates.NewWalletWireProcessor(w)
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(rw, "wallet wire: POST a call", http.StatusMethodNotAllowed)
@@ -146,12 +147,40 @@ func Serve(w wallet.Interface) http.Handler {
 		frame := serializer.WriteRequestFrame(serializer.RequestFrame{
 			Call: byte(call), Originator: r.Header.Get("Origin"), Params: params,
 		})
-		out, err := proc.TransmitToWallet(r.Context(), frame)
-		if err != nil {
-			http.Error(rw, err.Error(), http.StatusBadRequest)
+		x := &reached{w: w}
+		out, err := substrates.NewWalletWireProcessor(x).TransmitToWallet(r.Context(), frame)
+		switch {
+		case err == nil:
+		case !x.entered:
+			// No wallet method ran: the processor could not read the
+			// request.
+			http.Error(rw, "wallet wire: bad request: "+clipped(err.Error()), http.StatusBadRequest)
 			return
+		case maySpend(call):
+			// A call that may have spent is not answered as the wallet's
+			// error: a gate in front reads an error frame as "nothing
+			// spent" and gives the spend back. A 5xx is not refunded.
+			http.Error(rw, "wallet wire: the wallet failed the call: "+clipped(err.Error()), http.StatusBadGateway)
+			return
+		default:
+			// The wallet's own answer, a refusal included, goes back as
+			// the wire's error frame with its words: the caller's
+			// transceiver reads it as the wallet's error.
+			out = serializer.WriteResultFrame(nil, &wallet.Error{Code: 1, Message: clipped(err.Error())})
 		}
 		rw.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = rw.Write(out)
 	})
+}
+
+// maySpend are the calls whose failure may come after the wallet spent.
+func maySpend(c substrates.Call) bool {
+	return c == substrates.CallCreateAction || c == substrates.CallSignAction
+}
+
+func clipped(s string) string {
+	if len(s) > maxRefusal {
+		return s[:maxRefusal]
+	}
+	return s
 }
