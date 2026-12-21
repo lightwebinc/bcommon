@@ -495,19 +495,26 @@ A running producer holds its home's lock and its pool in memory, so a fund
 command must not import into that pool from a second process. When
 `homelock.Lock` answers `ErrInUse`, the fund command instead puts the
 payment's BEEF in the home's inbox (`Inbox{Dir}.Put(txid, beef)`, no lock
-needed; written whole and renamed into place), and the running producer
-calls `Inbox.Drain(ctx, take)` between spends, on the goroutine that owns
-the pool, with `take` its own import (`chaincfg.View.FundBEEF` and a save).
+needed; the BEEF must carry the txid; written whole and renamed into
+place), and the running producer calls `Inbox.Drain(ctx, take)` between
+spends, on the goroutine that owns the pool, with `take` its own import
+(`chaincfg.View.FundBEEF` and a save). With `Busy` set (for example
+`trees.Minting() || payer.Holding() > 0`) a drain during a spend does
+nothing and answers `ErrInboxBusy`.
+
+Drain first claims a payment (moves it to `Dir/taking`), then:
 
 | Outcome of `take` | What happens to the file |
 |---|---|
-| nil | moves to `Dir/taken` |
-| an error wrapping `producer.ErrInboxRefused` (does not pay this home, does not parse) | moves to `Dir/refused`, with the reason in `<txid>.why` |
-| any other error (a node that did not answer) | stays, and the next `Drain` tries it again |
+| nil | moves to `Dir/taken`; the same txid put again is not imported again |
+| an error wrapping `producer.ErrInboxRefused` (does not pay this home, does not parse), or a BEEF that does not carry its txid | moves to `Dir/refused`, with the reason in `<txid>.why` |
+| any other error (a node that did not answer) | back to `Dir`, tried at the next drain; after `MaxInboxTries` (5) to `Dir/quarantine` with the reason |
 
-A payment is at most `MaxInboxBEEF` (16 MiB). Importing one twice adds
-nothing the pool holds, so a producer that stopped mid-import is safe to
-drain again.
+A claim left in `Dir/taking` by a run that stopped mid-import may have been
+imported and its outputs spent since, so it is imported again only when
+`Inbox.Unspent` says every output it pays is unspent; otherwise (no
+`Unspent`, or an output spent) it goes to `Dir/quarantine` for the operator.
+A payment is at most `MaxInboxBEEF` (16 MiB).
 
 ### Coinbase funding (regtest only)
 
