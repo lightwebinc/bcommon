@@ -36,7 +36,7 @@ type Inbox struct {
 // MaxInboxBEEF bounds a payment's BEEF in the inbox.
 const MaxInboxBEEF = 16 << 20
 
-// ErrInboxRefused, wrapped by the import function's error, marks a payment
+// ErrInboxRefused marks, wrapped by the import function's error, a payment
 // that will never import (it does not pay this home, it does not parse): it
 // moves to Dir/refused instead of being tried again.
 var ErrInboxRefused = errors.New("producer: the payment was refused")
