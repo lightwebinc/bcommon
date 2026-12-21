@@ -49,6 +49,14 @@ const (
 	DefaultEvery  = 5 * time.Second
 	// DefaultProofWait bounds a wait for a new sheet's block.
 	DefaultProofWait = time.Hour
+	DefaultMaxTopics = 64
+)
+
+// blockTime is the block interval a period is counted in blocks by, and
+// ageMargin the blocks added to it, for MaxAge.
+const (
+	blockTime = 10 * time.Minute
+	ageMargin = 2
 )
 
 // Retry waits after a failure, doubling from the first to the last.
@@ -89,14 +97,27 @@ type Config struct {
 	// producer.Payer takes.
 	Chain nodeapi.Chain
 	Asset *nodeapi.Asset
-	// Tip, when set, answers the chain height coinbase maturity is judged
-	// at (a regtest chain only).
+	// Tip, when set, answers the chain's height: what MaxAge and MinConf
+	// are judged at, and coinbase maturity (a regtest chain only).
 	Tip func() uint32
 	// Fees is the fee policy of a sheet; the zero value is
 	// mint.DefaultFees. ProofWait bounds a wait for a sheet's block; 0 is
 	// DefaultProofWait.
 	Fees      mint.Fees
 	ProofWait time.Duration
+	// MaxTopics is how many topics Want keeps, the first in byte order; 0
+	// is DefaultMaxTopics. MaxSatsPerPeriod is the most stamp value spent
+	// on carriers in any one Period; 0 is 2 * MaxTopics * Sats. Over it, no
+	// carrier is minted until the period's spending falls.
+	MaxTopics        int
+	MaxSatsPerPeriod uint64
+	// MaxAge and MinConf are the strictest door's host policy
+	// (postage.Policy): set both to match it. A sheet more than MaxAge less
+	// the Period in blocks (and a margin) below the tip is retired, so no
+	// carrier lands on a sheet a door refuses as too old within its period;
+	// a sheet with fewer than MinConf confirmations is not used yet. 0 is
+	// no limit. Either needs Tip.
+	MaxAge, MinConf uint32
 	// Every is how often Run looks; 0 is DefaultEvery.
 	Every time.Duration
 	// Note receives each line of what happens; a line that starts
@@ -124,8 +145,10 @@ type Host struct {
 	failed string
 	failAt time.Time
 
-	recovered time.Time
-	settled   bool
+	// Step's own, never touched by another goroutine.
+	recovered  time.Time
+	settled    bool
+	overBudget bool
 }
 
 // SheetKeyID is what a host's stamp keys derive from: the first 16 bytes of
@@ -154,7 +177,9 @@ func New(cfg Config) (*Host, error) {
 		return nil, errors.New("hoststamp: no settlement leg")
 	case cfg.Chain == nil && cfg.Asset == nil:
 		return nil, errors.New("hoststamp: no chain view")
-	case cfg.Period < 0 || cfg.Renew < 0:
+	case (cfg.MaxAge > 0 || cfg.MinConf > 1) && cfg.Tip == nil:
+		return nil, errors.New("hoststamp: MaxAge or MinConf with no Tip")
+	case cfg.Period < 0 || cfg.Renew < 0 || cfg.MaxTopics < 0:
 		return nil, errors.New("hoststamp: a negative period")
 	}
 	if cfg.Period == 0 {
@@ -174,6 +199,15 @@ func New(cfg Config) (*Host, error) {
 	}
 	if cfg.Sats == 0 {
 		cfg.Sats = DefaultSats
+	}
+	if cfg.MaxTopics == 0 {
+		cfg.MaxTopics = DefaultMaxTopics
+	}
+	if cfg.MaxSatsPerPeriod == 0 {
+		cfg.MaxSatsPerPeriod = 2 * uint64(cfg.MaxTopics) * cfg.Sats //nolint:gosec // positive
+	}
+	if cfg.MaxAge > 0 && cfg.MaxAge <= periodBlocks(cfg.Period) {
+		return nil, fmt.Errorf("hoststamp: MaxAge %d is not above the period in blocks and a margin, %d", cfg.MaxAge, periodBlocks(cfg.Period))
 	}
 	if cfg.Fees == (mint.Fees{}) {
 		cfg.Fees = mint.DefaultFees
@@ -244,24 +278,23 @@ func (h *Host) Identity() [33]byte { return h.identity }
 // Want sets the topics the host wants evidence for. A topic dropped loses
 // its carrier at once; a topic added gets one at Run's next look.
 func (h *Host) Want(topics [][32]byte) {
+	sorted := slices.Clone(topics)
+	slices.SortFunc(sorted, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+	sorted = slices.Compact(sorted)
+	if n := len(sorted) - h.cfg.MaxTopics; n > 0 {
+		h.note("HOSTSTAMP: %d topics wanted, over the most of %d: the last %d in byte order get no evidence", len(sorted), h.cfg.MaxTopics, n)
+		sorted = sorted[:h.cfg.MaxTopics]
+	}
 	h.mu.Lock()
-	h.want = make(map[[32]byte]bool, len(topics))
-	for _, t := range topics {
+	h.want = make(map[[32]byte]bool, len(sorted))
+	for _, t := range sorted {
 		h.want[t] = true
 	}
-	keep := func(k string) bool {
-		var t [32]byte
-		b, err := hex.DecodeString(k)
-		if err != nil || len(b) != 32 {
-			return false
-		}
-		copy(t[:], b)
-		return h.want[t]
-	}
-	err := h.state.keepCarriers(keep)
 	h.mu.Unlock()
-	if err != nil {
-		h.note("HOSTSTAMP: cannot record the topics dropped: %v", err)
+	// A dropped topic's carrier is kept until it ends, left out of
+	// Evidence, so a topic dropped and wanted again costs no second stamp.
+	if err := h.state.dropEnded(h.cfg.Now().Unix()); err != nil {
+		h.note("HOSTSTAMP: cannot forget the carriers that ended: %v", err)
 	}
 	select {
 	case h.kick <- struct{}{}:
@@ -338,7 +371,7 @@ func (h *Host) Run(ctx context.Context) {
 // Step looks once: it settles the sheets a stopped run signed, then mints a
 // carrier for each wanted topic that has none or whose carrier is due for
 // renewal. Run calls it; a caller that does not Run may call it, from one
-// goroutine at a time.
+// goroutine at a time. Run and Step must not be mixed.
 func (h *Host) Step(ctx context.Context) {
 	if !h.recover(ctx) {
 		return
@@ -354,6 +387,14 @@ func (h *Host) Step(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if spent := h.state.spentSince(now.Add(-h.cfg.Period).Unix()); spent+h.cfg.Sats > h.cfg.MaxSatsPerPeriod {
+			if !h.overBudget {
+				h.note("HOSTSTAMP: %d sats of stamps spent in the last period; another would pass the most of %d: no carrier until it falls", spent, h.cfg.MaxSatsPerPeriod)
+			}
+			h.overBudget = true
+			return
+		}
+		h.overBudget = false
 		if err := h.mintFor(ctx, t); err != nil {
 			h.fail(err)
 			return
@@ -398,7 +439,26 @@ func (h *Host) mintFor(ctx context.Context, topic [32]byte) error {
 		return fmt.Errorf("the sheet %s is not mined yet", tx.TxID())
 	}
 	txid := tx.TxID().String()
-	if err := h.state.claim(txid, vout+1); err != nil {
+	if h.cfg.Tip != nil && (h.cfg.MaxAge > 0 || h.cfg.MinConf > 1) {
+		tip, height := h.cfg.Tip(), tx.MerklePath.BlockHeight
+		age := uint32(0)
+		if tip > height {
+			age = tip - height
+		}
+		if h.cfg.MaxAge > 0 && age > h.cfg.MaxAge-periodBlocks(h.cfg.Period) {
+			// Too old to carry a period at the strictest door: no stamp of
+			// it is used again, and the next spend takes a new sheet.
+			if err := h.state.retire(txid); err != nil {
+				return err
+			}
+			h.note("hoststamp: sheet %s, at height %d, is too old for a door's MaxAge of %d at tip %d; retired", txid, height, h.cfg.MaxAge, tip)
+			return h.mintFor(ctx, topic)
+		}
+		if h.cfg.MinConf > 1 && age+1 < h.cfg.MinConf {
+			return fmt.Errorf("the sheet %s has %d confirmation(s), under %d", txid, age+1, h.cfg.MinConf)
+		}
+	}
+	if err := h.state.claim(txid, vout+1, h.cfg.Now().Unix()); err != nil {
 		return err
 	}
 	now := h.cfg.Now()
@@ -430,7 +490,7 @@ func (h *Host) recover(ctx context.Context) bool {
 	if minting(ctx, h.trees) {
 		return true
 	}
-	now := time.Now()
+	now := h.cfg.Now()
 	if !h.recovered.IsZero() && now.Sub(h.recovered) < recoverEvery {
 		return h.settled
 	}
@@ -478,11 +538,24 @@ func (h *Host) fail(err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.wait = min(max(2*h.wait, retryFirst), retryLast)
+	// A carrier near its end is not left to lapse behind a long wait.
+	now := h.cfg.Now()
+	for t := range h.want {
+		if end, ok := h.state.endOf(t); ok && end.Sub(now) <= h.wait+h.cfg.Renew {
+			h.wait = min(h.wait, h.cfg.Renew/2)
+			break
+		}
+	}
 	h.after = h.cfg.Now().Add(h.wait)
 	msg := err.Error()
-	if msg == h.failed && time.Since(h.failAt) < time.Minute {
+	if msg == h.failed && now.Sub(h.failAt) < time.Minute {
 		return
 	}
-	h.failed, h.failAt = msg, time.Now()
+	h.failed, h.failAt = msg, now
 	h.note("HOSTSTAMP: cannot keep host evidence, tried again in %v: %v", h.wait, err)
+}
+
+// periodBlocks is a period in blocks, rounded up, and the margin.
+func periodBlocks(p time.Duration) uint32 {
+	return uint32((p+blockTime-1)/blockTime) + ageMargin //nolint:gosec // a period in blocks
 }

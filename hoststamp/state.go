@@ -1,12 +1,15 @@
 package hoststamp
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/funding"
@@ -27,6 +30,14 @@ type state struct {
 	Pending []pendingTree `json:"pending,omitempty"`
 	// Carriers is the live carrier of each topic, by topic in hex.
 	Carriers map[string]carrierRecord `json:"carriers,omitempty"`
+	// Spent is each stamp used for a carrier: when, and its value, kept
+	// for one period at least, for the spending bound.
+	Spent []spentRecord `json:"spent,omitempty"`
+}
+
+type spentRecord struct {
+	At   int64  `json:"at"`
+	Sats uint64 `json:"sats"`
 }
 
 // pendingTree is a sheet producer.Trees signed for a pool coin, recorded
@@ -83,7 +94,19 @@ func (s *state) save() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	// The rename is durable only once the directory is.
+	d, err := os.Open(filepath.Dir(s.path))
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	if cerr := d.Close(); serr == nil {
+		serr = cerr
+	}
+	return serr
 }
 
 // Current is producer.TreeState's.
@@ -178,7 +201,7 @@ func (s *state) displaced(txid string) error {
 // claim records that the stamps of the current sheet below next are used.
 // It is called before the carrier is made: a stamp used twice is refused
 // at every hop, and a stamp skipped costs only its face value.
-func (s *state) claim(txid string, next uint32) error {
+func (s *state) claim(txid string, next uint32, at int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Cur == nil || s.Cur.Txid != txid {
@@ -188,6 +211,7 @@ func (s *state) claim(txid string, next uint32) error {
 		return fmt.Errorf("hoststamp: stamp %d of sheet %s is already used", next-1, txid)
 	}
 	s.Cur.Next = next
+	s.Spent = append(s.Spent, spentRecord{At: at, Sats: s.Cur.Sats})
 	s.Trees = producer.Index(s.Trees, s.Cur)
 	return s.save()
 }
@@ -221,18 +245,53 @@ func (s *state) carriers() map[string]carrierRecord {
 	return out
 }
 
-// keepCarriers forgets the carriers of topics keep does not hold.
-func (s *state) keepCarriers(keep func(topic string) bool) error {
+// dropEnded forgets the carriers that ended by now, and the spends more
+// than a day old.
+func (s *state) dropEnded(now int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := len(s.Carriers)
-	for k := range s.Carriers {
-		if !keep(k) {
+	n, m := len(s.Carriers), len(s.Spent)
+	for k, c := range s.Carriers {
+		if c.NotAfter <= now {
 			delete(s.Carriers, k)
 		}
 	}
-	if len(s.Carriers) == n {
+	s.Spent = slices.DeleteFunc(s.Spent, func(r spentRecord) bool { return r.At < now-86400 })
+	if len(s.Carriers) == n && len(s.Spent) == m {
 		return nil
 	}
+	return s.save()
+}
+
+// spentSince is the stamp value spent on carriers at or after since.
+func (s *state) spentSince(since int64) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n uint64
+	for _, r := range s.Spent {
+		if r.At >= since {
+			n += r.Sats
+		}
+	}
+	return n
+}
+
+// endOf is when a topic's carrier ends.
+func (s *state) endOf(topic [32]byte) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.Carriers[hex.EncodeToString(topic[:])]
+	return time.Unix(c.NotAfter, 0), ok
+}
+
+// retire records that no stamp of the current sheet is to be used.
+func (s *state) retire(txid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Cur == nil || s.Cur.Txid != txid {
+		return fmt.Errorf("hoststamp: sheet %s is not the current one", txid)
+	}
+	s.Cur.Next = s.Cur.Count
+	s.Trees = producer.Index(s.Trees, s.Cur)
 	return s.save()
 }
