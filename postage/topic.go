@@ -11,6 +11,9 @@ import (
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/guard"
@@ -161,6 +164,41 @@ func OwnerProfile() Profile {
 			return b[40:73], nil
 		},
 	}
+}
+
+// OwnerParams is what an owner mints an ownership proof with: the
+// ownership record's derivation, and the derivation of the sheet's stamps
+// (InterestParams) to spend one.
+func OwnerParams(sheetKeyID [16]byte, door *ec.PublicKey) carrier.Params {
+	p := OwnerProfile().Carrier
+	p.Funding = InterestParams(sheetKeyID, door).Funding
+	return p
+}
+
+// MintOwner is the ownership proof of topic n of sheet, for the wallet's
+// identity: a carrier on stamp vout of the sheet (minted under sheetKeyID,
+// made out to door), as Atomic BEEF with the sheet and its Merkle path.
+// The sheet must carry its path. The stamp is not spent on the chain: the
+// carrier cannot be mined, so the stamp still buys a topic.
+func MintOwner(ctx context.Context, w wallet.Interface, originator string, sheetKeyID [16]byte, door *ec.PublicKey,
+	sheet *transaction.Transaction, vout, n uint32) ([]byte, error) {
+	if w == nil || sheet == nil {
+		return nil, errors.New("postage: a wallet and a sheet are required")
+	}
+	if sheet.MerklePath == nil {
+		return nil, errors.New("postage: the sheet has no Merkle path")
+	}
+	res, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	if err != nil {
+		return nil, err
+	}
+	o := Owner{Sheet: *sheet.TxID(), N: n}
+	copy(o.Identity[:], res.PublicKey.Compressed())
+	tx, err := carrier.Mint(ctx, w, originator, OwnerParams(sheetKeyID, door), o.Bytes(), sheet, vout)
+	if err != nil {
+		return nil, err
+	}
+	return tx.AtomicBEEF(false)
 }
 
 // Topic is a provable topic whose ownership proof passed.

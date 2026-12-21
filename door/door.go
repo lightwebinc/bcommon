@@ -12,6 +12,11 @@
 // door checks the carrier against the sheet it holds, with no question to
 // its header source, and the topic is held until the period ends, however
 // often it is refreshed. A withdrawal frees the topic, not the stamp.
+//
+// Under the owned-topic policy (Config.OwnedTopic) a bought topic must be
+// a provable topic (postage.TopicName) the sender owns: the sender hands
+// the door its ownership proof (ObjectTopic) before its first carrier for
+// the topic.
 package door
 
 import (
@@ -50,6 +55,10 @@ const (
 	// ObjectSheet is the PROOF message's kind 1: a sheet as Atomic BEEF
 	// with its own Merkle path.
 	ObjectSheet byte = 1
+	// ObjectTopic is the PROOF message's kind 5: a provable topic's
+	// ownership proof (postage.Verifier.ProveTopic), handed over by its
+	// owner.
+	ObjectTopic byte = 5
 )
 
 // Defaults.
@@ -59,7 +68,9 @@ const (
 	DefaultMaxSheetsTotal = 4096
 	// DefaultMaxObject is the largest proof object the terms offer: the
 	// receiver's own bound on a PROOF object.
-	DefaultMaxObject = 64 << 10
+	DefaultMaxObject      = 64 << 10
+	DefaultMaxTopics      = 64
+	DefaultMaxTopicsTotal = 4096
 )
 
 // Config is a door's.
@@ -106,8 +117,26 @@ type Config struct {
 	// OnGrantsError, when set, hears each failed save of Grants: the grant
 	// holds, but a restart would forget it and its sender would pay again.
 	OnGrantsError func(error)
+	// OwnedTopic is the owned-topic policy: a bought topic must be a
+	// provable topic the sender owns, proven by an ObjectTopic the sender
+	// handed over. The terms carry FlagOwnedTopic. Ownership is held in
+	// memory only: after a restart a buyer that is refused hands its proof
+	// over again.
+	OwnedTopic bool
+	// MaxTopics is how many owned topics the door holds for one sender's
+	// key, the oldest let go for a new one; 0 is DefaultMaxTopics.
+	MaxTopics int
+	// MaxTopicsTotal is how many owned topics the door holds in all, the
+	// oldest let go for a new one; 0 is DefaultMaxTopicsTotal.
+	MaxTopicsTotal int
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+}
+
+// ownKey is an owned topic: the owner's key and the TopicID.
+type ownKey struct {
+	key   string
+	topic [32]byte
 }
 
 type heldSheet struct {
@@ -153,6 +182,8 @@ type Door struct {
 	perKey  map[string]int
 	grants  map[grantKey]grant
 	pending map[[32]byte]pending
+	owned   map[ownKey]time.Time // when each was proven
+	ownedBy map[string]int
 	saveErr error  // the last save of Config.Grants, nil once one works
 	gen     uint64 // grants changed: a save of an older one is skipped
 
@@ -183,10 +214,16 @@ func New(cfg Config) (*Door, error) {
 	if cfg.MaxSheetsTotal <= 0 {
 		cfg.MaxSheetsTotal = DefaultMaxSheetsTotal
 	}
+	if cfg.MaxTopics <= 0 {
+		cfg.MaxTopics = DefaultMaxTopics
+	}
+	if cfg.MaxTopicsTotal <= 0 {
+		cfg.MaxTopicsTotal = DefaultMaxTopicsTotal
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
+	d := &Door{owned: map[ownKey]time.Time{}, ownedBy: map[string]int{}, cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
 		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{}}
 	copy(d.door[:], cfg.Door.Compressed())
 	if cfg.Grants != "" {
@@ -213,6 +250,9 @@ func New(cfg Config) (*Door, error) {
 		t.MaxObject = DefaultMaxObject
 	}
 	t.Flags |= FlagMadeOut
+	if cfg.OwnedTopic {
+		t.Flags |= FlagOwnedTopic
+	}
 	// A stamp buys a topic for the key that signed the message, so the
 	// door takes signed messages; it does not require them, because a
 	// topic inside the free bound needs neither.
@@ -231,7 +271,14 @@ func (d *Door) Terms(string) []byte { return d.terms }
 // When the door holds MaxSheetsTotal, the oldest sheet no grant rests on
 // is let go; when every one holds a grant, the sheet is refused for now.
 // An unsigned sender (key nil) hands over nothing.
+//
+// An ownership proof (ObjectTopic) is checked (postage.Verifier.ProveTopic)
+// and held for its owner, who must be the sender: another sender's proof is
+// refused. It is taken whether the owned-topic policy is on or not.
 func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
+	if kind == ObjectTopic {
+		return d.ownTopic(key, object)
+	}
 	if kind != ObjectSheet {
 		return StatusUnsupported
 	}
@@ -264,6 +311,68 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 	d.sheets[s.ID()] = &heldSheet{s: s, key: k, added: now}
 	d.perKey[k]++
 	return StatusOK
+}
+
+// ownTopic takes an ownership proof from the sender whose key is key.
+func (d *Door) ownTopic(key, object []byte) Status {
+	if len(key) != 33 {
+		return StatusProofRefused
+	}
+	tp, code, _ := d.cfg.Verifier.ProveTopic(context.Background(), object, nil)
+	switch {
+	case code == verify.Error:
+		return StatusProofUnknown
+	case code != verify.Verified:
+		return StatusProofRefused
+	}
+	if !bytes.Equal(tp.Owner[:], key) {
+		return StatusProofRefused
+	}
+	ok := ownKey{key: string(key), topic: tp.ID}
+	now := d.cfg.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, held := d.owned[ok]; held {
+		d.owned[ok] = now
+		return StatusOK
+	}
+	if d.ownedBy[ok.key] >= d.cfg.MaxTopics {
+		d.dropOwned(func(k ownKey) bool { return k.key == ok.key })
+	}
+	if len(d.owned) >= d.cfg.MaxTopicsTotal {
+		d.dropOwned(func(ownKey) bool { return true })
+	}
+	d.owned[ok] = now
+	d.ownedBy[ok.key]++
+	return StatusOK
+}
+
+// dropOwned lets go of the oldest owned topic match takes. The caller
+// holds d.mu.
+func (d *Door) dropOwned(match func(ownKey) bool) {
+	var oldest ownKey
+	var at time.Time
+	for k, t := range d.owned {
+		if match(k) && (at.IsZero() || t.Before(at)) {
+			oldest, at = k, t
+		}
+	}
+	if at.IsZero() {
+		return
+	}
+	delete(d.owned, oldest)
+	d.ownedBy[oldest.key]--
+	if d.ownedBy[oldest.key] <= 0 {
+		delete(d.ownedBy, oldest.key)
+	}
+}
+
+// Owns reports whether the door holds the sender key's ownership of topic.
+func (d *Door) Owns(key []byte, topic [32]byte) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.owned[ownKey{key: string(key), topic: topic}]
+	return ok
 }
 
 // dropOldest lets go of the oldest sheet that match takes and no grant in
@@ -357,6 +466,12 @@ func (d *Door) Admit(principal string, key []byte, topic [32]byte, proof []byte)
 	}
 	in, err := postage.ParseInterest(pk.Payload)
 	if err != nil || in.Topic != topic || in.Door != d.door || !bytes.Equal(in.Identity[:], key) {
+		return StatusProofRefused
+	}
+	if d.cfg.OwnedTopic && !d.Owns(key, topic) {
+		// Not PROOF-UNKNOWN: an old buyer answers that with its sheet
+		// again, and would loop. A buyer under the policy hands over its
+		// ownership proof and retries once.
 		return StatusProofRefused
 	}
 	until := now.Add(d.cfg.Period)
