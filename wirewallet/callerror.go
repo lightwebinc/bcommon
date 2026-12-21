@@ -68,8 +68,9 @@ func callError(name string, status int, body []byte) *CallError {
 // other than 200 keeps the body's reason (a *CallError) instead of only the
 // status line.
 type plainWire struct {
-	base   string
-	client *http.Client
+	originator string // sent when a call names none
+	base       string
+	client     *http.Client
 }
 
 func (w *plainWire) TransmitToWallet(ctx context.Context, message []byte) ([]byte, error) {
@@ -86,8 +87,12 @@ func (w *plainWire) TransmitToWallet(ctx context.Context, message []byte) ([]byt
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	if f.Originator != "" {
-		req.Header.Set("Origin", f.Originator)
+	originator := f.Originator
+	if originator == "" {
+		originator = w.originator
+	}
+	if originator != "" {
+		req.Header.Set("Origin", originator)
 	}
 	resp, err := w.client.Do(req)
 	if err != nil {

@@ -64,7 +64,7 @@ func Dial(originator, base string, timeout time.Duration) (wallet.Interface, err
 	// arguments on to wherever the answer pointed.
 	// A status other than 200 keeps its reason: a *CallError, errors.Is
 	// ErrPolicy or ErrBadRequest.
-	wire := &plainWire{base: strings.TrimRight(base, "/"), client: &http.Client{
+	wire := &plainWire{originator: originator, base: strings.TrimRight(base, "/"), client: &http.Client{
 		Timeout: timeout, Transport: NewTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
