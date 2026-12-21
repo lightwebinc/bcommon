@@ -14,6 +14,10 @@
 // Period after it is minted, which is within what a door takes: after now
 // and no more than Period and Renew ahead. It is renewed, on a new stamp,
 // once Renew or less is left.
+//
+// The coin of a closed sheet's stamps comes back to the pool: Step
+// reclaims a sheet once it is retired or used up and its last carrier has
+// ended, and RetireAll closes every sheet for a withdrawal (see reclaim.go).
 package hoststamp
 
 import (
@@ -130,6 +134,9 @@ type Config struct {
 	// takes, to count Period and Renew in blocks; 0 is DefaultBlockInterval.
 	MaxAge, MinConf uint32
 	BlockInterval   time.Duration
+	// ReclaimMargin is how long after the last carrier on a closed sheet
+	// ends its used stamps are reclaimed; 0 is DefaultReclaimMargin.
+	ReclaimMargin time.Duration
 	// Every is how often Run looks; 0 is DefaultEvery.
 	Every time.Duration
 	// Note receives each line of what happens; a line that starts
@@ -163,6 +170,13 @@ type Host struct {
 	overBudget  bool
 	rotateAfter time.Time
 	rotateWait  time.Duration
+
+	// The reclaim's: Step's and RetireAll's, one at a time.
+	rmu          sync.Mutex
+	proofs       producer.Proofs
+	reclaimAt    time.Time
+	reclaimAfter time.Time
+	reclaimWait  time.Duration
 }
 
 // SheetKeyID is what a host's stamp keys derive from: the first 16 bytes of
@@ -193,7 +207,7 @@ func New(cfg Config) (*Host, error) {
 		return nil, errors.New("hoststamp: no chain view")
 	case (cfg.MaxAge > 0 || cfg.MinConf > 1) && cfg.Tip == nil:
 		return nil, errors.New("hoststamp: MaxAge or MinConf with no Tip")
-	case cfg.Period < 0 || cfg.Renew < 0 || cfg.MaxTopics < 0:
+	case cfg.Period < 0 || cfg.Renew < 0 || cfg.MaxTopics < 0 || cfg.ReclaimMargin < 0:
 		return nil, errors.New("hoststamp: a negative period")
 	}
 	if cfg.Period == 0 {
@@ -238,6 +252,9 @@ func New(cfg Config) (*Host, error) {
 	if cfg.ProofWait == 0 {
 		cfg.ProofWait = DefaultProofWait
 	}
+	if cfg.ReclaimMargin == 0 {
+		cfg.ReclaimMargin = DefaultReclaimMargin
+	}
 	if cfg.Every == 0 {
 		cfg.Every = DefaultEvery
 	}
@@ -252,7 +269,14 @@ func New(cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Host{cfg: cfg, note: say, state: st, want: map[[32]byte]bool{}, kick: make(chan struct{}, 1)}
+	if err := st.fillFreeAt(cfg.Now().Unix(), cfg.Period); err != nil {
+		return nil, fmt.Errorf("hoststamp: %w", err)
+	}
+	h := &Host{cfg: cfg, note: say, state: st, want: map[[32]byte]bool{}, kick: make(chan struct{}, 1),
+		proofs: producer.Proofs{Asset: cfg.Asset}}
+	if cfg.Chain != nil {
+		h.proofs = producer.Proofs{Source: cfg.Chain, Spends: cfg.Chain}
+	}
 	copy(h.identity[:], cfg.Signer.Identity.Compressed())
 	h.kid = SheetKeyID(h.identity)
 	h.params = postage.HostParams(h.kid)
@@ -388,11 +412,14 @@ func (h *Host) Run(ctx context.Context) {
 	}
 }
 
-// Step looks once: it settles the sheets a stopped run signed, then mints a
+// Step looks once: it moves the reclaim of closed sheets along (see
+// RetireAll), settles the sheets a stopped run signed, then mints a
 // carrier for each wanted topic that has none or whose carrier is due for
 // renewal. Run calls it; a caller that does not Run may call it, from one
 // goroutine at a time. Run and Step must not be mixed.
 func (h *Host) Step(ctx context.Context) {
+	// The coin of closed sheets comes back whatever minting does.
+	h.reclaimStep(ctx)
 	if !h.recover(ctx) {
 		return
 	}
@@ -487,11 +514,13 @@ func (h *Host) mintFor(ctx context.Context, topic [32]byte) error {
 			return fmt.Errorf("the sheet %s has %d confirmation(s), under %d", txid, age+1, h.cfg.MinConf)
 		}
 	}
-	if err := h.state.claim(txid, vout+1, h.cfg.Now().Unix()); err != nil {
-		return err
-	}
+	// The stamp's end is recorded with the claim: the sheet's used stamps
+	// are not reclaimed before it.
 	now := h.cfg.Now()
 	end := now.Add(h.cfg.Period)
+	if err := h.state.claim(txid, vout+1, now.Unix(), end.Unix()); err != nil {
+		return err
+	}
 	p := postage.Host{Topic: topic, Identity: h.identity, SheetKeyID: h.kid, NotAfter: uint32(end.Unix())} //nolint:gosec // unix seconds until 2106
 	sg := h.cfg.Signer
 	c, err := carrier.Mint(ctx, sg, sg.Originator, h.params, p.Bytes(), tx, vout)

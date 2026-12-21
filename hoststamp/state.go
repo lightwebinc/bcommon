@@ -37,6 +37,38 @@ type state struct {
 	// door, and when (unix seconds). Its Next is kept, so a reclaim finds
 	// the stamps never used.
 	Retired map[string]int64 `json:"retired,omitempty"`
+	// FreeAt is, for each sheet, when the period of the last carrier
+	// minted on it ends (unix seconds): its used stamps' coin is taken back
+	// once that and the margin are past.
+	FreeAt map[string]int64 `json:"freeAt,omitempty"`
+	// Reclaim is the transaction taking stamps' coin back, recorded before
+	// it is first sent and kept until it mines or is refused. Reclaimed is,
+	// for each sheet, the parts whose coin is back (partUnused, partUsed).
+	Reclaim   *reclaimRecord   `json:"reclaim,omitempty"`
+	Reclaimed map[string]uint8 `json:"reclaimed,omitempty"`
+}
+
+// The parts of a closed sheet: its unused stamps (Next to Count), whose coin
+// can come back at once, and its used ones (0 to Next), once FreeAt and the
+// margin are past.
+const (
+	partUnused uint8 = 1
+	partUsed   uint8 = 2
+)
+
+// sheetPart is one part of one sheet.
+type sheetPart struct {
+	Sheet string `json:"sheet"`
+	Part  uint8  `json:"part"`
+}
+
+// reclaimRecord is a reclaim, recorded before it is first sent.
+type reclaimRecord struct {
+	Raw   string      `json:"raw"`
+	Parts []sheetPart `json:"parts"`
+	Sats  uint64      `json:"sats"`
+	Sent  int64       `json:"sent,omitempty"` // when last sent, unix seconds
+	Tries int         `json:"tries,omitempty"`
 }
 
 type spentRecord struct {
@@ -203,13 +235,15 @@ func (s *state) displaced(txid string) error {
 	if s.Cur != nil && s.Cur.Txid == txid {
 		s.Cur = nil
 	}
+	delete(s.FreeAt, txid)
+	delete(s.Retired, txid)
 	return s.save()
 }
 
 // claim records that the stamps of the current sheet below next are used.
 // It is called before the carrier is made: a stamp used twice is refused
 // at every hop, and a stamp skipped costs only its face value.
-func (s *state) claim(txid string, next uint32, at int64) error {
+func (s *state) claim(txid string, next uint32, at, until int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.Cur == nil || s.Cur.Txid != txid {
@@ -222,6 +256,10 @@ func (s *state) claim(txid string, next uint32, at int64) error {
 		return fmt.Errorf("hoststamp: stamp %d of sheet %s is already used", next-1, txid)
 	}
 	s.Cur.Next = next
+	if s.FreeAt == nil {
+		s.FreeAt = map[string]int64{}
+	}
+	s.FreeAt[txid] = max(s.FreeAt[txid], until)
 	s.Spent = append(s.Spent, spentRecord{At: at, Sats: s.Cur.Sats})
 	s.Trees = producer.Index(s.Trees, s.Cur)
 	return s.save()
