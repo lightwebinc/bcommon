@@ -124,9 +124,9 @@ uses them; what each is for is the application's own.
 | Kind | Value |
 |---|---|
 | Protocol | `[1, "bgateway"]` |
-| Key ids | `flow`, `fund` |
+| Key ids | `flow`, `fund`, `batch` |
 | Tags | `gw` `0x01`, `gw` `0x04` |
-| Record magic | `gwr` `0x01` |
+| Record magic | `gwr` `0x01`, `gwr` `0x02` |
 | Basket | `bgateway fund` |
 
 The prefix `gw` is registered to bgateway; `bg` is not assigned.
