@@ -2,6 +2,7 @@ package door_test
 
 import (
 	"testing"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -164,5 +165,39 @@ func TestOwnedTopicLimits(t *testing.T) {
 	}
 	if r.d.Owns(kb, id(1)) || !r.d.Owns(kb, id(3)) {
 		t.Fatal("the total bound did not let go of the oldest")
+	}
+}
+
+// A flood of proofs from other keys never lets go of an ownership a live
+// grant rests on.
+func TestOwnedTopicFlood(t *testing.T) {
+	r := newRig(t, 0, owned, func(c *door.Config) { c.MaxTopicsTotal = 2 })
+	sheet, proof, kid := r.sheet(1, 2, 290)
+	k := r.minter.PubKey()
+	kb := k.Compressed()
+	r.d.Object("p", kb, door.ObjectSheet, proof)
+	t0 := postage.TopicID(*sheet.TxID(), 0)
+	r.d.Object("p", kb, door.ObjectTopic, r.owner(sheet, kid, 0, 0))
+	if got := r.d.Admit("p", kb, t0, r.stampFor(sheet, kid, 1, t0, k)); got != door.StatusOK {
+		t.Fatalf("buy: %#x", got)
+	}
+	r.mw = walletOf(t, key(0x52))
+	s2, _, kid2 := r.sheet(2, 1, 291)
+	ob := key(0x52).PubKey().Compressed()
+	for n := range uint32(3) {
+		r.clock = r.clock.Add(1)
+		got := r.d.Object("q", ob, door.ObjectTopic, r.owner(s2, kid2, 0, n))
+		if n == 0 && got != door.StatusOK {
+			t.Fatalf("flood %d: %#x", n, got)
+		}
+	}
+	if !r.d.Owns(kb, t0) {
+		t.Fatal("a flood let go of an ownership a grant rests on")
+	}
+	// With the grant's period over, it can be let go.
+	r.clock = r.clock.Add(2 * time.Hour)
+	r.d.Object("q", ob, door.ObjectTopic, r.owner(s2, kid2, 0, 9))
+	if r.d.Owns(kb, t0) {
+		t.Fatal("an ended grant still pins its ownership")
 	}
 }

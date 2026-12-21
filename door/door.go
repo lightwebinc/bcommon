@@ -71,6 +71,8 @@ const (
 	DefaultMaxObject      = 64 << 10
 	DefaultMaxTopics      = 64
 	DefaultMaxTopicsTotal = 4096
+	// proveWait bounds the header query of an ownership proof.
+	proveWait = 10 * time.Second
 )
 
 // Config is a door's.
@@ -223,8 +225,9 @@ func New(cfg Config) (*Door, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	d := &Door{owned: map[ownKey]time.Time{}, ownedBy: map[string]int{}, cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
-		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{}}
+	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
+		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
+		owned: map[ownKey]time.Time{}, ownedBy: map[string]int{}}
 	copy(d.door[:], cfg.Door.Compressed())
 	if cfg.Grants != "" {
 		gs, err := loadGrants(cfg.Grants, cfg.Now(), cfg.Period)
@@ -318,7 +321,9 @@ func (d *Door) ownTopic(key, object []byte) Status {
 	if len(key) != 33 {
 		return StatusProofRefused
 	}
-	tp, code, _ := d.cfg.Verifier.ProveTopic(context.Background(), object, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), proveWait)
+	defer cancel()
+	tp, code, _ := d.cfg.Verifier.ProveTopic(ctx, object, nil)
 	switch {
 	case code == verify.Error:
 		return StatusProofUnknown
@@ -336,35 +341,52 @@ func (d *Door) ownTopic(key, object []byte) Status {
 		d.owned[ok] = now
 		return StatusOK
 	}
-	if d.ownedBy[ok.key] >= d.cfg.MaxTopics {
-		d.dropOwned(func(k ownKey) bool { return k.key == ok.key })
+	// An ownership a live grant rests on is never let go: a flood of
+	// proofs from throwaway keys cannot cost an owner its renewals.
+	live := d.liveOwned(now)
+	if d.ownedBy[ok.key] >= d.cfg.MaxTopics &&
+		!d.dropOwned(func(k ownKey) bool { return k.key == ok.key }, live) {
+		return StatusProofUnknown
 	}
-	if len(d.owned) >= d.cfg.MaxTopicsTotal {
-		d.dropOwned(func(ownKey) bool { return true })
+	if len(d.owned) >= d.cfg.MaxTopicsTotal && !d.dropOwned(func(ownKey) bool { return true }, live) {
+		return StatusProofUnknown
 	}
 	d.owned[ok] = now
 	d.ownedBy[ok.key]++
 	return StatusOK
 }
 
-// dropOwned lets go of the oldest owned topic match takes. The caller
-// holds d.mu.
-func (d *Door) dropOwned(match func(ownKey) bool) {
+// liveOwned names the owned topics a grant in its period rests on. The
+// caller holds d.mu.
+func (d *Door) liveOwned(now time.Time) map[ownKey]bool {
+	live := map[ownKey]bool{}
+	for gk, g := range d.grants {
+		if now.Before(g.until) {
+			live[ownKey{key: g.key, topic: gk.topic}] = true
+		}
+	}
+	return live
+}
+
+// dropOwned lets go of the oldest owned topic match takes that no live
+// grant rests on, and reports whether it let one go. The caller holds d.mu.
+func (d *Door) dropOwned(match func(ownKey) bool, live map[ownKey]bool) bool {
 	var oldest ownKey
 	var at time.Time
 	for k, t := range d.owned {
-		if match(k) && (at.IsZero() || t.Before(at)) {
+		if match(k) && !live[k] && (at.IsZero() || t.Before(at)) {
 			oldest, at = k, t
 		}
 	}
 	if at.IsZero() {
-		return
+		return false
 	}
 	delete(d.owned, oldest)
 	d.ownedBy[oldest.key]--
 	if d.ownedBy[oldest.key] <= 0 {
 		delete(d.ownedBy, oldest.key)
 	}
+	return true
 }
 
 // Owns reports whether the door holds the sender key's ownership of topic.
