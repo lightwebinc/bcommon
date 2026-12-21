@@ -8,12 +8,15 @@ import (
 
 // Modes a hop accepts or requires (Terms.Accepts, Terms.Requires).
 const (
-	ModeOpen     byte = 1 << 0 // no credential
-	ModeSigned   byte = 1 << 1 // a signed message (BRC-223 signed mode)
-	ModePostage  byte = 1 << 2 // a stamp per topic beyond the free bound
-	ModeChannel  byte = 1 << 3 // a funded channel (reserved)
-	FlagMadeOut  byte = 1 << 0 // stamps must be made out to the door
-	TermsVersion byte = 1
+	ModeOpen    byte = 1 << 0 // no credential
+	ModeSigned  byte = 1 << 1 // a signed message (BRC-223 signed mode)
+	ModePostage byte = 1 << 2 // a stamp per topic beyond the free bound
+	ModeChannel byte = 1 << 3 // a funded channel (reserved)
+	FlagMadeOut byte = 1 << 0 // stamps must be made out to the door
+	// FlagOwnedTopic: a bought topic must be the sender's own provable
+	// topic, proven by an ObjectTopic before its first carrier.
+	FlagOwnedTopic byte = 1 << 1
+	TermsVersion   byte = 1
 	// TermsLen is the length of a version 1 terms value.
 	TermsLen = 1 + 33 + 1 + 1 + 1 + 8 + 4 + 4 + 4 + 2
 )
@@ -26,7 +29,8 @@ const (
 //	     1    33  Door        the door's key, D
 //	    34     1  Accepts     modes the hop accepts
 //	    35     1  Requires    modes the hop requires
-//	    36     1  Flags       bit 0: stamps made out to the door
+//	    36     1  Flags       bit 0: stamps made out to the door;
+//	                          bit 1: a bought topic must be owned
 //	    37     8  Floor       a stamp's least face value, satoshis
 //	    45     4  Period      seconds one stamp holds a topic
 //	    49     4  MaxAge      blocks a sheet may lie below the tip; 0 none
