@@ -48,6 +48,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `cbor` | none | no |
 | 0 | `commit` | none | no |
 | 0 | `chirp` | none | yes |
+| 0 | `headerwork` | none | yes |
 | 0 | `sigbackend` | none | yes |
 | 0 | `hostset` | none | no |
 | 0 | `engineask` | none | no |
