@@ -90,7 +90,8 @@ type TipRange interface {
 
 // Binder recomputes, with the door's own wallet, the key the minter's
 // identity derives under d with the door as counterparty: the key of a
-// stamp made out to this door.
+// stamp made out to this door. It only reads minter, which other checks
+// may share.
 type Binder func(ctx context.Context, d pushdrop.Derivation, minter *ec.PublicKey) (*ec.PublicKey, error)
 
 // WalletBinder is the Binder of the door whose wallet is w.
@@ -208,7 +209,7 @@ func (v *Verifier) Check(ctx context.Context, proof []byte, p Profile) (*Stamp, 
 	if code != "" {
 		return refuse(code, "%s", why)
 	}
-	return v.check(ctx, tx, txid, sheet, p, true, nil)
+	return v.check(ctx, tx, txid, sheet, p, true, nil, nil)
 }
 
 // parse is step 1 of the order: a stamp proof's bounds and shape. It
@@ -266,7 +267,7 @@ func (v *Verifier) parse(proof []byte) (*transaction.Transaction, chainhash.Hash
 // the script at step 8; owner then judges the payload against the sheet;
 // steps 7, 9 and 10 and the record of stamps used are skipped.
 func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid chainhash.Hash, sheet *transaction.Transaction,
-	p Profile, prove bool, owner func(payload []byte, sheet chainhash.Hash) (verify.Code, string)) (*Stamp, verify.Code, string) {
+	p Profile, prove bool, owner func(payload []byte, sheet chainhash.Hash) (verify.Code, string), m *memo) (*Stamp, verify.Code, string) {
 	in := tx.Inputs[0]
 	vout := in.SourceTxOutIndex
 	if uint64(vout) >= uint64(len(sheet.Outputs)) || sheet.Outputs[vout] == nil {
@@ -307,13 +308,18 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 	if err != nil {
 		return refuse(verify.RefusedDecode, "the payload names no identity: %v", err)
 	}
-	identity, err := guard.ParsePubKey(idBytes)
-	if err != nil {
-		return refuse(verify.RefusedDecode, "the identity the payload names does not parse: %v", err)
-	}
-	recordKey, err := p.Carrier.Derivation.ExpectedLockingKey(identity)
-	if err != nil {
-		return refuse(verify.Error, "the profile's record derivation: %v", err)
+	// A held sheet remembers what a carrier that passed on it derived
+	// (memo): the same identity under the same derivation gives the same
+	// keys, so they are not derived again.
+	recK, recMemo := memoKeyOf(idBytes, p.Carrier.Derivation)
+	identity, recordKey := m.record(recK, recMemo)
+	if identity == nil {
+		if identity, err = guard.ParsePubKey(idBytes); err != nil {
+			return refuse(verify.RefusedDecode, "the identity the payload names does not parse: %v", err)
+		}
+		if recordKey, err = p.Carrier.Derivation.ExpectedLockingKey(identity); err != nil {
+			return refuse(verify.Error, "the profile's record derivation: %v", err)
+		}
 	}
 	if !recordKey.IsEqual(car.LockingKey) {
 		return refuse(verify.RefusedKeyDerive, "the record is not locked to the key the named identity derives")
@@ -356,20 +362,28 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 		fd.KeyID = id
 	}
 	madeOut := v.Policy.To != nil
+	// The key of a stamp made out to a door is the door's to derive and is
+	// not remembered: stampMemo stays false.
+	var (
+		want      *ec.PublicKey
+		stampK    memoKey
+		stampMemo bool
+	)
 	// A door that requires stamps made out to it can derive only that key:
 	// any other stamp, the minter's open one included, is REFUSED-UNBOUND.
 	if madeOut {
-		want, err := v.Policy.To(ctx, fd, identity)
-		if err != nil {
+		if want, err = v.Policy.To(ctx, fd, identity); err != nil {
 			return refuse(verify.Error, "the door could not derive the key of a stamp made out to it: %v", err)
 		}
 		if !want.IsEqual(stampKey) {
 			return refuse(verify.RefusedUnbound, "the stamp is not made out to this door")
 		}
 	} else {
-		want, err := fd.ExpectedLockingKey(identity)
-		if err != nil {
-			return refuse(verify.Error, "the profile's stamp derivation: %v", err)
+		stampK, stampMemo = memoKeyOf(idBytes, fd)
+		if want = m.stamp(stampK, stampMemo); want == nil {
+			if want, err = fd.ExpectedLockingKey(identity); err != nil {
+				return refuse(verify.Error, "the profile's stamp derivation: %v", err)
+			}
 		}
 		if !want.IsEqual(stampKey) {
 			return refuse(verify.RefusedKeyDerive, "the stamp is not locked to the key the named identity derives")
@@ -450,6 +464,14 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 		Carrier:  txid,
 	}
 	copy(s.Minter[:], identity.Compressed())
+	// Remembered only now: a carrier that did not pass leaves nothing, so a
+	// forger cannot fill a sheet's memo with identities of its choosing.
+	if recMemo {
+		m.keep(recK, identity, recordKey)
+	}
+	if stampMemo {
+		m.keep(stampK, nil, want)
+	}
 	return s, verify.Verified, ""
 }
 
