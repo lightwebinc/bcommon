@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	hash "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
@@ -74,6 +77,81 @@ func (r Registration) Lock(ctx context.Context, w wallet.Interface, originator s
 		return nil, fmt.Errorf("%w: the registration names another identity than the wallet's", ErrParams)
 	}
 	return Derivation().Lock(ctx, w, originator, r.fields(), true)
+}
+
+// AcceptanceTag starts the message an acceptance signs: "caa" and version 1.
+var AcceptanceTag = []byte{'c', 'a', 'a', 0x01}
+
+// maxSignatureSize bounds a DER ECDSA signature over secp256k1.
+const maxSignatureSize = 72
+
+// outpointMessage is what an acceptance signs: the tag, the txid as it is
+// hashed (the reverse of how it is printed) and the output index, 4 bytes
+// little-endian.
+func outpointMessage(txid chainhash.Hash, vout uint32) []byte {
+	m := make([]byte, 0, len(AcceptanceTag)+36)
+	m = append(m, AcceptanceTag...)
+	m = append(m, txid[:]...)
+	return binary.LittleEndian.AppendUint32(m, vout)
+}
+
+// SignOutpoint is the acceptance of the registration at txid:vout: the
+// signature of w's registration key over that outpoint, which a certificate
+// carries (Cert.Acceptance). The registrant makes it once, when its
+// registering transaction is known, and only for a registration it made:
+// it is what tells its registration from a copy of the lock that somebody
+// else put in another transaction.
+func SignOutpoint(ctx context.Context, w wallet.Interface, originator string, txid chainhash.Hash, vout uint32) ([]byte, error) {
+	if w == nil {
+		return nil, fmt.Errorf("%w: nil wallet", ErrParams)
+	}
+	d := Derivation()
+	res, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{
+		EncryptionArgs: wallet.EncryptionArgs{ProtocolID: d.Protocol, KeyID: d.KeyID, Counterparty: d.Party()},
+		Data:           outpointMessage(txid, vout),
+	}, originator)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || res.Signature == nil {
+		return nil, fmt.Errorf("%w: the wallet returned no signature", ErrAcceptance)
+	}
+	sig := res.Signature.Serialize()
+	id, err := w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	if err != nil {
+		return nil, err
+	}
+	key, err := d.ExpectedLockingKey(id.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	if !verifyOutpoint(sig, key, txid, vout) {
+		return nil, fmt.Errorf("%w: the wallet's signature is not its registration key's", ErrAcceptance)
+	}
+	return sig, nil
+}
+
+// verifyOutpoint checks an acceptance under the registration key. The
+// signature is strict DER with a low S, so one acceptance has one encoding.
+func verifyOutpoint(sig []byte, key *ec.PublicKey, txid chainhash.Hash, vout uint32) bool {
+	if key == nil || !canonicalSignature(sig) {
+		return false
+	}
+	s, err := ec.ParseDERSignature(sig)
+	if err != nil {
+		return false
+	}
+	return s.Verify(hash.Sha256(outpointMessage(txid, vout)), key)
+}
+
+// canonicalSignature reports whether sig is a DER signature that
+// serializes back to the same bytes (go-sdk writes a low S).
+func canonicalSignature(sig []byte) bool {
+	if len(sig) < 8 || len(sig) > maxSignatureSize {
+		return false
+	}
+	s, err := ec.ParseDERSignature(sig)
+	return err == nil && bytes.Equal(s.Serialize(), sig)
 }
 
 // FindRegistration returns tx's one registration and its output index.

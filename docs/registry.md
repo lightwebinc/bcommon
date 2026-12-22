@@ -576,11 +576,12 @@ first registration on the real chain.
 | Protocol | `[1, "certified address"]` | The registration key |
 | Key id | `registration` | The registration output's lock and its field signature (counterparty anyone, so anyone recomputes the key from the identity) |
 | Tag | `ca` `0x01` | The registration output: the tag, SHA-256 of the identity key (32), the modifier root (32), the /64 prefix (8), then the signature |
-| Record magic | `cac` `0x01` | The certificate's encoding, version 1 (not on chain: what a registrant hands a checker) |
+| Record magic | `cac` `0x02` | The certificate's encoding, version 2 (not on chain: what a registrant hands a checker). Version 1 (`0x01`, v0.67.0 only) carried no acceptance and is refused |
+| Signed message | `caa` `0x01` | Starts the message of an acceptance: the registration key's signature over its registration's outpoint, carried in the certificate (not on chain) |
 
-The prefix `ca` is registered to certified addresses. `0x63` is never
-assigned as a tag type byte under it, because `ca` `0x63` is the start of
-the record magic `cac`.
+The prefix `ca` is registered to certified addresses. `0x63` and `0x61` are never
+assigned as tag type bytes under it, because `ca` `0x63` is the start of
+the record magic `cac` and `ca` `0x61` of the acceptance message `caa`.
 
 ### overlay-engine
 

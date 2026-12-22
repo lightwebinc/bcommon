@@ -30,12 +30,16 @@
 // written any other way is refused, not passed over. A transaction holds at
 // most one registration.
 //
-// The signature covers the fields, not the transaction. Anyone may copy a
-// registration's lock into a transaction of their own; that is another
-// transaction, so another set of addresses for the same key, which only the
-// key's holder can use (its packets are signed by the key), as if the holder
-// had registered again. Withdrawing one registration withdraws its own
-// addresses and no copy's. The key is the
+// The signature covers the fields, not the transaction, so anyone may copy
+// a registration's lock into a transaction of their own. Such a copy
+// certifies nothing: a certificate also carries the acceptance, the
+// registration key's signature over the registration's outpoint ("caa"
+// 0x01, the txid as hashed, the output index as 4 bytes little-endian),
+// which the registrant makes for the registration it made and for no other
+// (SignOutpoint). Without it a stranger who copied the lock, and who knows a
+// modifier from any certificate shown, could present an address the key's
+// holder never made, and in a network that checks source addresses alone,
+// send from it in the holder's name. The key is the
 // registration's own, not a stamp's or a payment's, so a station registers
 // once and its address outlives the sheets of stamps that pay for its
 // traffic. Spending the output withdraws the address: a checker with a view
@@ -93,7 +97,7 @@
 //
 // What a registrant hands a checker, once. One binary encoding:
 //
-//	magic            "cac" 0x01                     4 bytes
+//	magic            "cac" 0x02                     4 bytes
 //	modifier                                        16 bytes
 //	identity key     compressed                     33 bytes
 //	prefix                                          8 bytes
@@ -104,8 +108,11 @@
 //	modifier index   1 byte
 //	modifier count   1 byte (1 to 32)
 //	path length      1 byte (0 to 5), then that many 32-byte hashes
+//	acceptance       1 byte length (8 to 72), then the DER signature,
+//	                 strict and with a low S
 //
-// VarInts are Bitcoin's, minimally encoded. Nothing may follow.
+// VarInts are Bitcoin's, minimally encoded. Nothing may follow. Version 1
+// (magic 0x01) had no acceptance and is refused.
 //
 // # The derived prefix
 //

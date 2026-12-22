@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math/big"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
@@ -132,6 +133,18 @@ func (r *rig) certFor(t *testing.T, tx []byte, mod int) *bca.Cert {
 	}
 	c := &bca.Cert{Modifier: r.tree.Modifier(mod), Prefix: prefix, Header: hdr, Tx: tx, TxProof: mp, ModifierProof: proof}
 	copy(c.PublicKey[:], r.identity.Compressed())
+	// The registrant accepts the outpoint of whatever registration the
+	// transaction holds (output 0 when it holds none that reads), so a case
+	// is refused for its own reason and not for want of an acceptance.
+	var vout uint32
+	if parsed, err := transaction.NewTransactionFromBytes(tx); err == nil {
+		if _, at, err := bca.FindRegistration(parsed); err == nil {
+			vout = at
+		}
+	}
+	if c.Acceptance, err = bca.SignOutpoint(context.Background(), r.w, originator, chainhash.DoubleHashH(tx), vout); err != nil {
+		t.Fatal(err)
+	}
 	return c
 }
 
@@ -254,6 +267,28 @@ func TestRefusals(t *testing.T) {
 		t.Errorf("OP_RETURN and the tag's bytes beside a registration: %v", err)
 	}
 
+	// The copy: the registrant's lock, byte for byte, in a stranger's
+	// transaction with a block of its own. Every proof holds; only the
+	// acceptance is missing, and the stranger has the first registration's
+	// to offer, its own key's, or the registrant's over another output.
+	copyTx := append(registering(t, good), 0)
+	copyTx[len(copyTx)-5]++ // another lock time: another transaction
+	copyTx = copyTx[:len(copyTx)-1]
+	copied := r.certFor(t, copyTx, 3)
+	replayed := *copied
+	replayed.Acceptance = r.cert.Acceptance
+	strangers := *copied
+	if strangers.Acceptance, err = bca.SignOutpoint(ctx, other, originator, chainhash.DoubleHashH(copyTx), 0); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := *copied
+	if elsewhere.Acceptance, err = bca.SignOutpoint(ctx, r.w, originator, chainhash.DoubleHashH(copyTx), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := bca.Verify(ctx, mustAddr(t, copied), r.identity, copied, r.params()); err != nil {
+		t.Fatalf("the registrant's own second registration: %v", err)
+	}
+
 	mut := func(f func(c *bca.Cert)) *bca.Cert {
 		c := *r.cert
 		c.Tx = append([]byte(nil), r.cert.Tx...)
@@ -305,6 +340,10 @@ func TestRefusals(t *testing.T) {
 		{"a tag-first output with a field too many", mustAddr(t, extraCert), r.identity, extraCert, r.params(), bca.ErrRegistration},
 		{"a tag-first output with a field too few", mustAddr(t, fewerCert), r.identity, fewerCert, r.params(), bca.ErrRegistration},
 		{"the tag in the lock-after form", mustAddr(t, afterCert), r.identity, afterCert, r.params(), bca.ErrRegistration},
+		{"a copy of the lock, with the first registration's acceptance", mustAddr(t, &replayed), r.identity, &replayed, r.params(), bca.ErrAcceptance},
+		{"a copy of the lock, accepted by a stranger's key", mustAddr(t, &strangers), r.identity, &strangers, r.params(), bca.ErrAcceptance},
+		{"an acceptance of another output", mustAddr(t, &elsewhere), r.identity, &elsewhere, r.params(), bca.ErrAcceptance},
+		{"no acceptance", r.addr, r.identity, mut(func(c *bca.Cert) { c.Acceptance = nil }), r.params(), bca.ErrAcceptance},
 		{"a path to another root", r.addr, r.identity, rootless, r.params(), bca.ErrTxProof},
 		{"another hash bit in the first byte", flip(r.addr, 8, 0x10), r.identity, r.cert, r.params(), bca.ErrMismatch},
 		{"a transaction that does not parse", r.addr, r.identity, mut(func(c *bca.Cert) { c.Tx = c.Tx[:20] }), r.params(), bca.ErrMalformed},
@@ -384,7 +423,7 @@ func TestEncoding(t *testing.T) {
 	txAt := 4 + 16 + 33 + 8 + 1 + 80
 	bad := map[string][]byte{
 		"empty":              nil,
-		"another version":    append([]byte{'c', 'a', 'c', 2}, b[4:]...),
+		"version 1":          append([]byte{'c', 'a', 'c', 1}, b[4:]...),
 		"short":              b[:len(b)-1],
 		"a byte after":       append(append([]byte(nil), b...), 0),
 		"collision count 3":  set(b, 4+16+33+8, 3),
@@ -411,6 +450,22 @@ func TestEncoding(t *testing.T) {
 	}
 	loose := append([]byte{0xfe, proof[1], proof[2], 0, 0}, proof[3:]...)
 	bad["a proof written another way"] = append(append(append(append([]byte(nil), b[:proofAt]...), byte(len(loose))), loose...), b[proofAt+1+proofLen:]...)
+	// The acceptance: none, one cut short, and the same signature with its
+	// S on the high side (valid ECDSA, but a second encoding).
+	sigAt := modAt + 3 + 32*steps
+	sigLen := int(b[sigAt])
+	if sigAt+1+sigLen != len(b) {
+		t.Fatal("the acceptance is not the last field")
+	}
+	bad["no acceptance"] = set(b[:sigAt+1], sigAt, 0)
+	bad["an acceptance cut short"] = set(b[:len(b)-1], sigAt, byte(sigLen-1))
+	high := highS(t, b[sigAt+1:])
+	bad["an acceptance with a high S"] = append(append(append([]byte(nil), b[:sigAt]...), byte(len(high))), high...)
+	none := *r.cert
+	none.Acceptance = nil
+	if _, err := none.MarshalBinary(); !errors.Is(err, bca.ErrParams) {
+		t.Errorf("a certificate without an acceptance written: %v", err)
+	}
 	bad["no modifiers"] = set(set(b, modAt, 0), modAt+1, 0)
 	bad["33 modifiers"] = set(b, modAt+1, 33)
 	bad["index at the count"] = set(b, modAt, b[modAt+1])
@@ -516,4 +571,25 @@ func TestFromClient(t *testing.T) {
 func otherKey() *ec.PrivateKey {
 	k, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{7}, 32))
 	return k
+}
+
+// highS is sig with S replaced by N - S, in DER: the same signature's other
+// form, which verifies as ECDSA and is not canonical.
+func highS(t *testing.T, sig []byte) []byte {
+	t.Helper()
+	p, err := ec.ParseDERSignature(sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := ec.S256().Params().N
+	s := new(big.Int).Sub(n, p.S)
+	der := func(v *big.Int) []byte {
+		b := v.Bytes()
+		if b[0]&0x80 != 0 {
+			b = append([]byte{0}, b...)
+		}
+		return append([]byte{0x02, byte(len(b))}, b...)
+	}
+	body := append(der(p.R), der(s)...)
+	return append([]byte{0x30, byte(len(body))}, body...)
 }
