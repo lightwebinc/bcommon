@@ -173,3 +173,79 @@ func TestCheckCanonicalMinimalPushes(t *testing.T) {
 		t.Errorf("a P2PKH: %v", err)
 	}
 }
+
+// FuzzCheckCanonicalLoose: with what Loose read of a script,
+// CheckCanonicalLoose takes exactly the scripts CheckCanonical takes.
+func FuzzCheckCanonicalLoose(f *testing.F) {
+	raw, err := os.ReadFile(filepath.Join("..", "testdata", "vectors", "pushdrop-v1.json"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	var v pushdropVector
+	if err := json.Unmarshal(raw, &v); err != nil || len(v.Cases) == 0 {
+		f.Fatal("no cases", err)
+	}
+	for _, c := range v.Cases {
+		b, err := script.NewFromHex(c.LockHex)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add([]byte(*b))
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		s := script.Script(b)
+		want := pushdrop.CheckCanonical(&s)
+		got := pushdrop.CheckCanonicalLoose(&s, pushdrop.Loose(&s))
+		if (want == nil) != (got == nil) {
+			t.Fatalf("%x: CheckCanonical %v, CheckCanonicalLoose %v", b, want, got)
+		}
+		if got != nil && !errors.Is(got, pushdrop.ErrNonCanonical) {
+			t.Fatalf("a refusal that is not ErrNonCanonical: %v", got)
+		}
+	})
+}
+
+// TestCheckCanonicalLooseOtherReading: a reading that is not the script's
+// own is refused, whether it differs in the key or in the fields.
+func TestCheckCanonicalLooseOtherReading(t *testing.T) {
+	var canon []*script.Script
+	for _, c := range readPushdropVector(t).Cases {
+		s, err := script.NewFromHex(c.LockHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pushdrop.CheckCanonical(s) == nil {
+			canon = append(canon, s)
+		}
+	}
+	if len(canon) < 2 {
+		t.Fatalf("%d canonical cases, want 2 or more", len(canon))
+	}
+	n := 0
+	for i, s := range canon {
+		if err := pushdrop.CheckCanonicalLoose(s, nil); !errors.Is(err, pushdrop.ErrNonCanonical) {
+			t.Errorf("case %d with no reading: %v", i, err)
+		}
+		for j, o := range canon {
+			if bytes.Equal(*s, *o) {
+				continue
+			}
+			n++
+			if err := pushdrop.CheckCanonicalLoose(s, pushdrop.Loose(o)); !errors.Is(err, pushdrop.ErrNonCanonical) {
+				t.Errorf("case %d with the reading of case %d: %v", i, j, err)
+			}
+		}
+		// The script's fields under another key.
+		d := pushdrop.Loose(s)
+		k := goldentest.FixedKey().PubKey()
+		if !k.IsEqual(d.LockingPublicKey) {
+			d.LockingPublicKey = k
+			if err := pushdrop.CheckCanonicalLoose(s, d); !errors.Is(err, pushdrop.ErrNonCanonical) {
+				t.Errorf("case %d under another key: %v", i, err)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("no two canonical cases differ")
+	}
+}

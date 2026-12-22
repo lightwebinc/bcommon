@@ -49,6 +49,42 @@ func CheckCanonical(s *script.Script) error {
 	return nil
 }
 
+// CheckCanonicalLoose is CheckCanonical for a caller that already holds
+// d, what Loose read of s: it gives CheckCanonical's verdict on s without
+// decoding the script or parsing its key again. The key d reports must be
+// the key s pushes, in the one accepted encoding (guard.IsPubKey), and s
+// must be exactly the script Lock writes for that key and d's fields. A d
+// that is not what Loose read of s is refused or, where it writes back as
+// s byte for byte, is that reading.
+func CheckCanonicalLoose(s *script.Script, d *sdkpushdrop.PushDropData) error {
+	if s == nil {
+		return fmt.Errorf("%w: nil script", ErrNonCanonical)
+	}
+	if d == nil || d.LockingPublicKey == nil {
+		return fmt.Errorf("%w: not a lock-before PushDrop", ErrNonCanonical)
+	}
+	key, ok := firstPush(*s)
+	if !ok {
+		return fmt.Errorf("%w: not a lock-before PushDrop", ErrNonCanonical)
+	}
+	if err := guard.IsPubKey(key, d.LockingPublicKey); err != nil {
+		return fmt.Errorf("%w: locking key: %v", ErrNonCanonical, err)
+	}
+	if !bytes.Equal(canonicalLock(key, d.Fields), *s) {
+		return fmt.Errorf("%w: not the minimal encoding of its key and fields", ErrNonCanonical)
+	}
+	return nil
+}
+
+// firstPush is the data of the direct push of 33 bytes that opens s, the
+// only form a canonical lock's key takes.
+func firstPush(s []byte) ([]byte, bool) {
+	if len(s) < 34 || s[0] != 33 {
+		return nil, false
+	}
+	return s[1:34], true
+}
+
 // canonicalLock is the lock-before PushDrop of key and fields as Lock
 // writes it.
 func canonicalLock(key []byte, fields [][]byte) []byte {
