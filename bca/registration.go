@@ -1,6 +1,7 @@
 package bca
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -94,6 +95,9 @@ func FindRegistration(tx *transaction.Transaction) (*Registration, uint32, error
 		}
 		t, err := pushdrop.DecodeTagged(out.LockingScript, Tag, registrationFields)
 		if errors.Is(err, pushdrop.ErrNotTagged) {
+			if claimsTag(out.LockingScript) {
+				return nil, 0, fmt.Errorf("%w: output %d carries the tag but is not the profile's form: %v", ErrRegistration, i, err)
+			}
 			continue
 		}
 		if err != nil {
@@ -118,6 +122,18 @@ func FindRegistration(tx *transaction.Transaction) (*Registration, uint32, error
 		return nil, 0, fmt.Errorf("%w: none", ErrRegistration)
 	}
 	return found, at, nil
+}
+
+// claimsTag reports whether s carries the registration tag as a PushDrop
+// would: as its first field after the key (lock-before, with any number of
+// fields), or as its first push (lock-after). Such a script is a
+// registration or a refused one, never somebody else's output.
+func claimsTag(s *script.Script) bool {
+	if d := pushdrop.Loose(s); d != nil && len(d.Fields) > 0 && bytes.Equal(d.Fields[0], Tag) {
+		return true
+	}
+	chunks, err := s.Chunks()
+	return err == nil && len(chunks) > 0 && bytes.Equal(chunks[0].Data, Tag)
 }
 
 // checkConsent is Verify's step 5: the output is locked to identity's

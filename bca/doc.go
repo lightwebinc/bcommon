@@ -24,9 +24,11 @@
 //
 // The script is the lock-before form go-sdk's PushDrop writes: the
 // registration key (compressed, canonical) and OP_CHECKSIG, the five fields
-// as minimal pushes, then OP_2DROP OP_2DROP OP_DROP. An output whose first
-// field is the tag but which is written any other way is refused, not passed
-// over. A transaction holds at most one registration.
+// as minimal pushes, then OP_2DROP OP_2DROP OP_DROP. An output that carries
+// the tag as a PushDrop would, as its first field after the key (with any
+// number of fields) or as its first push (the lock-after form), but is
+// written any other way is refused, not passed over. A transaction holds at
+// most one registration.
 //
 // The signature covers the fields, not the transaction. Anyone may copy a
 // registration's lock into a transaction of their own; that is another

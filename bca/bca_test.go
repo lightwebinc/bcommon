@@ -229,6 +229,24 @@ func TestRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	shortCert := r.certFor(t, registering(t, shortLock), 0)
+	// Beside a good registration, tag-first outputs with another field
+	// count, and one in the lock-after form: each claims the tag, so each is
+	// refused, not passed over.
+	extra, err := bca.Derivation().Lock(ctx, r.w, originator, append(append([][]byte(nil), fields...), []byte{1, 2}), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraCert := r.certFor(t, registering(t, good, extra), 0)
+	fewer := pushdrop.Script(right, fields[:3], bytes.Repeat([]byte{0x30}, 8))
+	fewerCert := r.certFor(t, registering(t, good, script.NewFromBytes(fewer)), 0)
+	after := &script.Script{}
+	for _, f := range append(append([][]byte(nil), fields...), bytes.Repeat([]byte{0x30}, 8)) {
+		_ = after.AppendPushData(f)
+	}
+	_ = after.AppendOpcodes(script.Op2DROP, script.Op2DROP, script.OpDROP)
+	_ = after.AppendPushData(right.Compressed())
+	_ = after.AppendOpcodes(script.OpCHECKSIG)
+	afterCert := r.certFor(t, registering(t, good, after), 0)
 
 	mut := func(f func(c *bca.Cert)) *bca.Cert {
 		c := *r.cert
@@ -278,6 +296,9 @@ func TestRefusals(t *testing.T) {
 		{"a zoned address", r.addr.WithZone("eth0"), r.identity, r.cert, r.params(), bca.ErrPrefix},
 		{"a registration's tag pushed another way", mustAddr(t, pd2Cert), r.identity, pd2Cert, r.params(), bca.ErrRegistration},
 		{"a field one byte short", mustAddr(t, shortCert), r.identity, shortCert, r.params(), bca.ErrRegistration},
+		{"a tag-first output with a field too many", mustAddr(t, extraCert), r.identity, extraCert, r.params(), bca.ErrRegistration},
+		{"a tag-first output with a field too few", mustAddr(t, fewerCert), r.identity, fewerCert, r.params(), bca.ErrRegistration},
+		{"the tag in the lock-after form", mustAddr(t, afterCert), r.identity, afterCert, r.params(), bca.ErrRegistration},
 		{"a path to another root", r.addr, r.identity, rootless, r.params(), bca.ErrTxProof},
 		{"another hash bit in the first byte", flip(r.addr, 8, 0x10), r.identity, r.cert, r.params(), bca.ErrMismatch},
 		{"a transaction that does not parse", r.addr, r.identity, mut(func(c *bca.Cert) { c.Tx = c.Tx[:20] }), r.params(), bca.ErrMalformed},
@@ -391,6 +412,22 @@ func TestEncoding(t *testing.T) {
 	nine.CollisionCount = 9
 	if _, err := nine.MarshalBinary(); !errors.Is(err, bca.ErrParams) {
 		t.Errorf("a collision count of 9 written: %v", err)
+	}
+	big := *r.cert
+	big.Tx = make([]byte, bca.DefaultMaxTxBytes+1)
+	if _, err := big.MarshalBinary(); !errors.Is(err, bca.ErrParams) {
+		t.Errorf("a transaction over the bound written: %v", err)
+	}
+	// A proof over 64 KiB: one level of 2,000 hashes.
+	wide := *r.cert
+	level := make([]*transaction.PathElement, 2000)
+	for i := range level {
+		h := chainhash.Hash{byte(i), byte(i >> 8)}
+		level[i] = &transaction.PathElement{Offset: uint64(i), Hash: &h} //nolint:gosec // i is small
+	}
+	wide.TxProof = transaction.NewMerklePath(r.cert.TxProof.BlockHeight, [][]*transaction.PathElement{level})
+	if _, err := wide.MarshalBinary(); !errors.Is(err, bca.ErrParams) {
+		t.Errorf("a proof over the bound written: %v", err)
 	}
 	for name, v := range bad {
 		if _, err := bca.ParseCert(v, 0); !errors.Is(err, bca.ErrEncoding) {

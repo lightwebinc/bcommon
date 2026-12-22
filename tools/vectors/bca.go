@@ -344,6 +344,35 @@ func bcas() (*bcaVector, error) {
 		return nil, err
 	}
 	shortC, _ := cert(bcaTx(shortLock), 0, 0)
+	// Beside a good registration: tag-first outputs with a field too many
+	// and a field too few, and the tag in the lock-after form. Each claims
+	// the tag, so each is refused, not passed over.
+	extra, err := lockFor(reg, append(append([][]byte(nil), fields...), []byte{1, 2}))
+	if err != nil {
+		return nil, err
+	}
+	extraC, _ := cert(bcaTx(good, extra), 0, 0)
+	fewer, err := lockWithSig(gd.LockingPublicKey, fields[:3], bytes.Repeat([]byte{0x30}, 8))
+	if err != nil {
+		return nil, err
+	}
+	fewerC, _ := cert(bcaTx(good, fewer), 0, 0)
+	after := &script.Script{}
+	for _, f := range append(append([][]byte(nil), fields...), bytes.Repeat([]byte{0x30}, 8)) {
+		if err := after.AppendPushData(f); err != nil {
+			return nil, err
+		}
+	}
+	if err := after.AppendOpcodes(script.Op2DROP, script.Op2DROP, script.OpDROP); err != nil {
+		return nil, err
+	}
+	if err := after.AppendPushData(gd.LockingPublicKey.Compressed()); err != nil {
+		return nil, err
+	}
+	if err := after.AppendOpcodes(script.OpCHECKSIG); err != nil {
+		return nil, err
+	}
+	afterC, _ := cert(bcaTx(good, after), 0, 0)
 	none, _ := cert(bcaTx(), 0, 0)
 	twice, _ := cert(bcaTx(good, good), 0, 0)
 	foreignC, _ := cert(bcaTx(foreign), 0, 0)
@@ -374,6 +403,10 @@ func bcas() (*bcaVector, error) {
 	add(&cases, "a signature over other fields' key", badSigC, bcaAddress(badSigC), idHex, "lab", "consent")
 	add(&cases, "a registration's tag pushed another way", pd2C, bcaAddress(pd2C), idHex, "lab", "registration")
 	add(&cases, "a field one byte short", shortC, bcaAddress(shortC), idHex, "lab", "registration")
+	add(&cases, "a tag-first output with a field too many", extraC, bcaAddress(extraC), idHex, "lab", "registration")
+	add(&cases, "a tag-first output with a field too few", fewerC, bcaAddress(fewerC), idHex, "lab", "registration")
+	add(&cases, "the tag in the lock-after form", afterC, bcaAddress(afterC), idHex, "lab", "registration")
+	add(&cases, "a zoned address", main, bcaAddress(main).WithZone("eth0"), idHex, "lab", "prefix")
 	otherPfx := main
 	otherPfx.prefix[7] ^= 1
 	add(&cases, "the certificate and address in another prefix than the registration's", otherPfx, bcaAddress(otherPfx), idHex, "lab", "prefix")
