@@ -110,15 +110,27 @@ func TestNoReclaimBeforeSuccessorMinConf(t *testing.T) {
 	}
 	h.Want([][32]byte{topic(1), topic(2), topic(3)})
 	r.clock.add(time.Minute)
-	h.Step(r.ctx) // switches to the next sheet, at one confirmation
+	h.Step(r.ctx) // switches to the next sheet
 	h.Want(nil)
-	if cur := h.state.Current(); cur == nil || cur.Txid == first {
+	cur := h.state.Current()
+	if cur == nil || cur.Txid == first {
 		t.Fatal("no second sheet")
 	}
+	if err := h.trees.Wait(r.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The testchain mines each transaction in its own block, and the next
+	// sheet is minted ahead in the background, so how many confirmations it
+	// has by now varies: MinConf is set one above them.
+	conf := uint32(0)
+	if cur = h.state.Current(); cur.BumpHex != "" && cur.Height > 0 {
+		conf = r.chain.Height() - cur.Height + 1
+	}
+	h.cfg.MinConf = max(conf+1, 2)
 	r.clock.set(time.Unix(h.state.FreeAt[first], 0).Add(DefaultReclaimMargin + time.Minute))
 	h.Step(r.ctx)
 	if h.state.reclaiming() != nil {
-		t.Fatal("reclaimed while the current sheet is short of MinConf")
+		t.Fatalf("reclaimed while the current sheet has %d of %d confirmations", conf, h.cfg.MinConf)
 	}
 	r.mine(1)
 	r.clock.add(2 * time.Minute)

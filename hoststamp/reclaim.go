@@ -97,11 +97,16 @@ func (h *Host) reclaimStep(ctx context.Context) {
 }
 
 // successorReady reports whether the current sheet has MinConf, or there
-// is no MinConf to have.
+// is no MinConf to have. A current sheet not yet mined has none.
 func (h *Host) successorReady() bool {
 	cur := h.state.Current()
 	if cur == nil || h.cfg.MinConf <= 1 {
 		return true
+	}
+	// Not mined yet (no proof, Height 0): no confirmation at all, not an
+	// old sheet.
+	if cur.BumpHex == "" || cur.Height == 0 {
+		return false
 	}
 	a, ok := h.age(cur.Height)
 	return !ok || a+1 >= h.cfg.MinConf
