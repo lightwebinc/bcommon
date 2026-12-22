@@ -66,6 +66,10 @@ const (
 	DefaultPeriod         = time.Hour
 	DefaultMaxSheets      = 16
 	DefaultMaxSheetsTotal = 4096
+	// A relay hands over the sheets of all its hosts under its own key, up
+	// to 64 (interest-relay's MaxKept), so a key's host sheets are many.
+	DefaultMaxHostSheets      = 64
+	DefaultMaxHostSheetsTotal = 1024
 	// DefaultMaxObject is the largest proof object the terms offer: the
 	// receiver's own bound on a PROOF object.
 	DefaultMaxObject         = 64 << 10
@@ -102,6 +106,13 @@ type Config struct {
 	// MaxSheetsTotal is how many sheets the door holds in all; 0 is
 	// DefaultMaxSheetsTotal.
 	MaxSheetsTotal int
+	// MaxHostSheets and MaxHostSheetsTotal are the same for host sheets:
+	// a sheet that only the Hosts policy admits (its stamps are under the
+	// door's floor, or its age past the door's). Host sheets are held apart
+	// from the others and never let one go, so sheets that cost a host
+	// little cannot push out a buyer's sheet. 0 is DefaultMaxHostSheets and
+	// DefaultMaxHostSheetsTotal.
+	MaxHostSheets, MaxHostSheetsTotal int
 	// Terms is what the door offers. Door, Period, Floor, MaxAge and
 	// MaxObject are filled from the rest of the config when zero; the
 	// made-out flag and the signed and postage modes are always set.
@@ -178,6 +189,7 @@ type heldSheet struct {
 	s     *postage.Sheet
 	key   string // who handed it over first: whose count it is in
 	added time.Time
+	host  bool // admitted only by the Hosts policy: counted apart
 }
 
 type grantKey struct {
@@ -212,13 +224,16 @@ type Door struct {
 	door    [33]byte
 	terms   []byte
 
-	mu      sync.Mutex
-	sheets  map[chainhash.Hash]*heldSheet
-	perKey  map[string]int
-	grants  map[grantKey]grant
-	pending map[[32]byte]pending
-	owned   map[ownKey]ownHeld
-	ownedBy map[string]int
+	mu     sync.Mutex
+	sheets map[chainhash.Hash]*heldSheet
+	perKey map[string]int
+	// perKeyHost and hostSheets count the host sheets apart (heldSheet.host).
+	perKeyHost map[string]int
+	hostSheets int
+	grants     map[grantKey]grant
+	pending    map[[32]byte]pending
+	owned      map[ownKey]ownHeld
+	ownedBy    map[string]int
 	// evidence is, for each sender and topic, the hosts whose evidence the
 	// door holds, by carrier; carriers is each carrier checked.
 	evidence map[evKey]map[string][32]byte
@@ -272,6 +287,12 @@ func New(cfg Config) (*Door, error) {
 	if cfg.MaxSheetsTotal <= 0 {
 		cfg.MaxSheetsTotal = DefaultMaxSheetsTotal
 	}
+	if cfg.MaxHostSheets <= 0 {
+		cfg.MaxHostSheets = DefaultMaxHostSheets
+	}
+	if cfg.MaxHostSheetsTotal <= 0 {
+		cfg.MaxHostSheetsTotal = DefaultMaxHostSheetsTotal
+	}
 	if cfg.MaxTopics <= 0 {
 		cfg.MaxTopics = DefaultMaxTopics
 	}
@@ -282,7 +303,7 @@ func New(cfg Config) (*Door, error) {
 		cfg.Now = time.Now
 	}
 	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
-		perKey: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
+		perKey: map[string]int{}, perKeyHost: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
 		owned: map[ownKey]ownHeld{}, ownedBy: map[string]int{},
 		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{},
 		waiting: map[chainhash.Hash][]waitingEvidence{}, waitingBy: map[string]int{}}
@@ -347,9 +368,11 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 		return StatusProofRefused
 	}
 	s, code, _ := d.cfg.Verifier.AddSheet(context.Background(), object, d.profile)
+	host := false
 	if h := d.cfg.Hosts; h != nil && code != verify.Verified && code != verify.Error {
 		// A host's sheet, under the host policy's own floor and age.
 		s, code, _ = h.AddSheet(context.Background(), object, d.profile)
+		host = true
 	}
 	switch {
 	case code == verify.Error:
@@ -357,7 +380,7 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 	case code != verify.Verified:
 		return StatusProofRefused
 	}
-	st, ws := d.holdSheet(s, string(key))
+	st, ws := d.holdSheet(s, string(key), host)
 	for _, w := range ws {
 		d.Evidence(w.principal, w.key, w.topic, w.raw)
 	}
@@ -365,25 +388,67 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 }
 
 // holdSheet holds a checked sheet and returns the evidence waiting on it.
-func (d *Door) holdSheet(s *postage.Sheet, k string) (Status, []waitingEvidence) {
+// A host sheet (host) is held in its own pool: it lets go only of host
+// sheets, and is let go only for one. A sheet held as a host sheet that
+// is handed over again and passes the door's own policy moves to the
+// other pool.
+func (d *Door) holdSheet(s *postage.Sheet, k string, host bool) (Status, []waitingEvidence) {
 	now := d.cfg.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, ok := d.sheets[s.ID()]; ok {
+	if h, ok := d.sheets[s.ID()]; ok {
+		if !h.host || host {
+			return StatusOK, d.takeWaitingLocked(s.ID())
+		}
+		// It now passes the door's own policy: hold it as such, or keep it
+		// where it is when there is no room.
+		if st := d.sheetRoomLocked(h.key, false, now); st != StatusOK {
+			return StatusOK, d.takeWaitingLocked(s.ID())
+		}
+		added, first := h.added, h.key
+		d.drop(s.ID())
+		d.addLocked(s, first, false, added)
 		return StatusOK, d.takeWaitingLocked(s.ID())
 	}
-	if d.perKey[k] >= d.cfg.MaxSheets {
-		d.dropOldest(func(h *heldSheet) bool { return h.key == k }, nil)
+	if st := d.sheetRoomLocked(k, host, now); st != StatusOK {
+		return st, nil
 	}
-	if len(d.sheets) >= d.cfg.MaxSheetsTotal {
-		used := d.usedSheets(now)
-		if !d.dropOldest(func(*heldSheet) bool { return true }, used) {
-			return StatusProofUnknown, nil
+	d.addLocked(s, k, host, now)
+	return StatusOK, d.takeWaitingLocked(s.ID())
+}
+
+// sheetRoomLocked makes room in a pool for one more sheet from key k: the
+// oldest of k's is let go past its own cap, and past the pool's total the
+// oldest no grant or evidence rests on. PROOF-UNKNOWN when every one in a
+// full pool is in use. The caller holds d.mu.
+func (d *Door) sheetRoomLocked(k string, host bool, now time.Time) Status {
+	perKey, maxKey, maxTotal, total := d.perKey, d.cfg.MaxSheets, d.cfg.MaxSheetsTotal, len(d.sheets)-d.hostSheets
+	if host {
+		perKey, maxKey, maxTotal, total = d.perKeyHost, d.cfg.MaxHostSheets, d.cfg.MaxHostSheetsTotal, d.hostSheets
+	}
+	if perKey[k] >= maxKey {
+		if d.dropOldest(func(h *heldSheet) bool { return h.host == host && h.key == k }, nil) {
+			total--
 		}
 	}
-	d.sheets[s.ID()] = &heldSheet{s: s, key: k, added: now}
+	if total >= maxTotal {
+		used := d.usedSheets(now)
+		if !d.dropOldest(func(h *heldSheet) bool { return h.host == host }, used) {
+			return StatusProofUnknown
+		}
+	}
+	return StatusOK
+}
+
+// addLocked holds a sheet in its pool. The caller holds d.mu.
+func (d *Door) addLocked(s *postage.Sheet, k string, host bool, added time.Time) {
+	d.sheets[s.ID()] = &heldSheet{s: s, key: k, added: added, host: host}
+	if host {
+		d.perKeyHost[k]++
+		d.hostSheets++
+		return
+	}
 	d.perKey[k]++
-	return StatusOK, d.takeWaitingLocked(s.ID())
 }
 
 // ownTopic takes an ownership proof from the sender whose key is key.
@@ -488,9 +553,14 @@ func (d *Door) dropOldest(match func(*heldSheet) bool, used map[chainhash.Hash]b
 func (d *Door) drop(id chainhash.Hash) {
 	h := d.sheets[id]
 	delete(d.sheets, id)
-	d.perKey[h.key]--
-	if d.perKey[h.key] <= 0 {
-		delete(d.perKey, h.key)
+	perKey := d.perKey
+	if h.host {
+		perKey = d.perKeyHost
+		d.hostSheets--
+	}
+	perKey[h.key]--
+	if perKey[h.key] <= 0 {
+		delete(perKey, h.key)
 	}
 }
 

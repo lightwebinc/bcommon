@@ -39,7 +39,7 @@ func (r *rig) hostSheet(w wallet.Interface, id byte, n int, height uint32) (*tra
 	tx.AddInput(&transaction.TransactionInput{SourceTXID: &nowhere, UnlockingScript: &script.Script{},
 		SequenceNumber: transaction.MaxTxInSequenceNum})
 	for range n {
-		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 500, LockingScript: lock})
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: hostSats, LockingScript: lock})
 	}
 	goldentest.Proven(tx, height)
 	r.tracker.Roots[height] = tx.TxID().String()
@@ -48,6 +48,18 @@ func (r *rig) hostSheet(w wallet.Interface, id byte, n int, height uint32) (*tra
 		r.t.Fatal(err)
 	}
 	return tx, b, kid
+}
+
+// hostSats is a host stamp's face value: under the door's floor of 100 in
+// the R218 tests (cheapHosts), so only the host policy admits the sheet.
+var hostSats uint64 = 500
+
+// cheapHosts sets the host policy's floor to 1 and mints host stamps of 10
+// sat, under the door's floor of 100.
+func cheapHosts(t *testing.T) func(*door.Config) {
+	hostSats = 10
+	t.Cleanup(func() { hostSats = 500 })
+	return func(c *door.Config) { c.Hosts.Policy.MinValue = 1 }
 }
 
 // noEnd mints a carrier that names no end.
@@ -508,5 +520,104 @@ func TestEvidenceWaitingForgotten(t *testing.T) {
 	}
 	if r.d.HasHost("p", T) {
 		t.Fatal("forgotten evidence came back with its sheet")
+	}
+}
+
+// Host sheets are held in a pool of their own: however many come, a
+// buyer's sheet stays held, and a full host pool whose sheets all hold
+// evidence refuses for now (R218).
+func TestHostSheetsApart(t *testing.T) {
+	r := newRig(t, 0, withHosts, cheapHosts(t), func(c *door.Config) {
+		c.MaxSheetsTotal, c.MaxHostSheetsTotal = 1, 2
+	})
+	s1, p1, k1 := r.sheet(1, 1, 290)
+	kb := r.minter.PubKey().Compressed()
+	if got := r.d.Object("p", kb, door.ObjectSheet, p1); got != door.StatusOK {
+		t.Fatalf("buyer sheet: %#x", got)
+	}
+	// Host sheets from many keys, with evidence on the first two.
+	for i := range 6 {
+		hk := key(byte(0x61 + i))
+		hw := walletOf(t, hk)
+		s, p, kid := r.hostSheet(hw, byte(10+i), 1, 291)
+		got := r.d.Object("h", hk.PubKey().Compressed(), door.ObjectSheet, p)
+		switch {
+		case i < 2 && got != door.StatusOK:
+			t.Fatalf("host sheet %d: %#x", i, got)
+		case i >= 2 && got != door.StatusProofUnknown:
+			t.Fatalf("host sheet %d into a full pool in use: %#x", i, got)
+		}
+		if i < 2 {
+			if ev := r.d.Evidence("h", hk.PubKey().Compressed(), topicOf(byte(i+1)), r.hostCarrier(hw, hk.PubKey(), s, kid, 0, topicOf(byte(i+1)), 0)); ev != door.StatusOK {
+				t.Fatalf("evidence %d: %#x", i, ev)
+			}
+		}
+	}
+	// The buyer's sheet was never let go.
+	if got := r.d.Admit("p", kb, topicOf(9), r.stamp(s1, k1, 0, 9, r.doorKey.PubKey(), r.minter.PubKey(), 0)); got != door.StatusOK {
+		t.Fatalf("buyer after host sheets: %#x", got)
+	}
+}
+
+// Past a key's own host cap, the oldest of its host sheets is let go,
+// never a buyer's sheet of the same key.
+func TestHostSheetsPerKey(t *testing.T) {
+	r := newRig(t, 0, withHosts, cheapHosts(t), func(c *door.Config) { c.MaxSheets, c.MaxHostSheets = 1, 1 })
+	s1, p1, k1 := r.sheet(1, 1, 290)
+	kb := r.minter.PubKey().Compressed()
+	r.d.Object("p", kb, door.ObjectSheet, p1)
+	for i := range 3 {
+		_, p, _ := r.hostSheet(r.mw, byte(20+i), 1, 291)
+		if got := r.d.Object("p", kb, door.ObjectSheet, p); got != door.StatusOK {
+			t.Fatalf("host sheet %d: %#x", i, got)
+		}
+	}
+	if got := r.d.Admit("p", kb, topicOf(9), r.stamp(s1, k1, 0, 9, r.doorKey.PubKey(), r.minter.PubKey(), 0)); got != door.StatusOK {
+		t.Fatalf("buyer after host sheets of its own key: %#x", got)
+	}
+}
+
+// A host sheet handed over again once it passes the door's own policy
+// moves to the buyers' pool; with no room there it stays a host sheet.
+func TestHostSheetUpgrade(t *testing.T) {
+	var v *postage.Verifier
+	r := newRig(t, 0, withHosts, cheapHosts(t), func(c *door.Config) {
+		c.MaxSheetsTotal, c.MaxHostSheetsTotal = 1, 1
+		v = c.Verifier
+	})
+	hk := key(0x61)
+	hw := walletOf(t, hk)
+	hb := hk.PubKey().Compressed()
+	s1, p1, kid1 := r.hostSheet(hw, 30, 1, 291)
+	_, p2, _ := r.hostSheet(hw, 31, 1, 292)
+	if got := r.d.Object("h", hb, door.ObjectSheet, p1); got != door.StatusOK {
+		t.Fatalf("host sheet: %#x", got)
+	}
+	// Evidence rests on p1, so the host pool of one cannot let it go.
+	if got := r.d.Evidence("h", hb, topicOf(1), r.hostCarrier(hw, hk.PubKey(), s1, kid1, 0, topicOf(1), 0)); got != door.StatusOK {
+		t.Fatalf("evidence: %#x", got)
+	}
+	if got := r.d.Object("h", hb, door.ObjectSheet, p2); got != door.StatusProofUnknown {
+		t.Fatalf("full host pool in use: %#x", got)
+	}
+	// The door's floor drops under the host stamps': p1 resent moves to the
+	// buyers' pool, so p2 fits the host pool of one beside it.
+	v.Policy.MinValue = 1
+	if got := r.d.Object("h", hb, door.ObjectSheet, p1); got != door.StatusOK {
+		t.Fatalf("resent: %#x", got)
+	}
+	v.Policy.MinValue = 100
+	if got := r.d.Object("h", hb, door.ObjectSheet, p2); got != door.StatusOK {
+		t.Fatalf("host pool after the move: %#x", got)
+	}
+	// Both pools now hold one sheet each. p1, moved, holds evidence, so the
+	// buyers' pool of one refuses for now; p2 is never let go for it.
+	_, p3, _ := r.sheet(3, 1, 293)
+	if got := r.d.Object("p", r.minter.PubKey().Compressed(), door.ObjectSheet, p3); got != door.StatusProofUnknown {
+		t.Fatalf("buyer sheet beside a moved sheet in use: %#x", got)
+	}
+	_, p4, _ := r.hostSheet(hw, 32, 1, 294)
+	if got := r.d.Object("h", hb, door.ObjectSheet, p4); got != door.StatusOK {
+		t.Fatalf("host sheet in place of p2 (no evidence on it): %#x", got)
 	}
 }
