@@ -561,6 +561,27 @@ use.
 | Tag | `ti` `0x02` | The stamp output, as a topic interest stamp; its key tells the two apart |
 | Record magic | `tih` `0x01` | The host payload, version 1: 89 bytes, the magic then topic (32), identity (33), sheet key id (16), NotAfter (4, big-endian) |
 
+### certified address
+
+An IPv6 address only one key can claim (package `bca`): its interface
+identifier is a hash over a registration of the key, mined in a block. The
+registration is a profile of its own, so any mined transaction of the
+registrant's may carry it, and it sits under a key of its own, so one
+registration outlives the sheets of stamps that pay for a station's
+traffic; spending it withdraws the address. **Provisional** until its
+first registration on the real chain.
+
+| Kind | Value | Use |
+|---|---|---|
+| Protocol | `[1, "certified address"]` | The registration key |
+| Key id | `registration` | The registration output's lock and its field signature (counterparty anyone, so anyone recomputes the key from the identity) |
+| Tag | `ca` `0x01` | The registration output: the tag, SHA-256 of the identity key (32), the modifier root (32), the /64 prefix (8), then the signature |
+| Record magic | `cac` `0x01` | The certificate's encoding, version 1 (not on chain: what a registrant hands a checker) |
+
+The prefix `ca` is registered to certified addresses. `0x63` is never
+assigned as a tag type byte under it, because `ca` `0x63` is the start of
+the record magic `cac`.
+
 ### overlay-engine
 
 Not an application. Its `anytx` module answers `ls_anytx` (by outpoint, from

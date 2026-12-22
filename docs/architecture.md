@@ -78,6 +78,7 @@ beside the standard library and, where noted, go-sdk.
 | 1 | `feepolicy` | `mint` | no |
 | 1 | `lookup` | `hostset` | no |
 | 2 | `carrier` | `guard`, `mint`, `pushdrop` | yes |
+| 2 | `bca` | `commit`, `guard`, `headers`, `headerwork`, `pushdrop` | yes |
 | 2 | `chaintoken` | `guard`, `pushdrop` | yes |
 | 3 | `funding` | `chaintoken`, `guard` | yes |
 | 2 | `chainview` | `nodeapi` | yes |
