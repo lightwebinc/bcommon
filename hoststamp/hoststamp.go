@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -172,9 +173,10 @@ type Host struct {
 	overBudget  bool
 	rotateAfter time.Time
 	rotateWait  time.Duration
-	// The largest proven coin the pool held at the last Step: a larger one
+	// The proven coins the pool has held, by outpoint: one not seen before
 	// ends the waits after failures, which were most likely for want of it.
-	largest uint64
+	// A coin taken for a mint and handed back is not new.
+	seen map[string]bool
 
 	// The reclaim's: Step's and RetireAll's, one at a time.
 	rmu          sync.Mutex
@@ -603,17 +605,25 @@ func minting(ctx context.Context, tr *producer.Trees) bool {
 }
 
 // newCoin ends the waits after failures when the pool holds a proven coin
-// larger than any it held at the last Step: a coin funded, or one that
-// mined, while a mint waited for want of it is used at once.
+// it has not held at any Step before: a coin funded, or one that mined,
+// while a mint waited for want of it is used at once. The first Step only
+// learns the pool.
 func (h *Host) newCoin() {
-	var big uint64
+	first := h.seen == nil
+	if first || len(h.seen) > maxSeen {
+		h.seen = map[string]bool{}
+	}
+	grew := false
 	for _, o := range h.cfg.Home.Pool.Outputs() {
-		if !o.Unproven && o.Satoshis > big {
-			big = o.Satoshis
+		if o.Unproven {
+			continue
+		}
+		k := o.TxID + ":" + strconv.FormatUint(uint64(o.Vout), 10)
+		if !h.seen[k] {
+			h.seen[k] = true
+			grew = !first
 		}
 	}
-	grew := big > h.largest
-	h.largest = big
 	if !grew {
 		return
 	}
@@ -622,6 +632,10 @@ func (h *Host) newCoin() {
 	h.wait, h.after = 0, time.Time{}
 	h.mu.Unlock()
 }
+
+// maxSeen bounds the record of coins seen; past it the record starts again
+// from the pool as it is, which ends a wait at most once.
+const maxSeen = 4096
 
 // fail holds off the next mint, longer each time, and logs a new failure
 // at once and the same one at most once a minute.

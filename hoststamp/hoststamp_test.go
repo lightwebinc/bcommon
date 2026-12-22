@@ -770,34 +770,55 @@ func TestUnprovenHeldIsComing(t *testing.T) {
 	}
 }
 
-// A proven coin larger than the pool held ends the waits after failures;
-// an unproven one, or none, leaves them (R225).
+// A proven coin the pool never held ends the waits after failures; an
+// unproven one, none, or a coin taken and handed back leaves them (R225).
 func TestNewCoinEndsWait(t *testing.T) {
 	r := newRig(t)
 	h := r.host()
 	h.newCoin()
-	for range 6 {
-		h.fail(errors.New("no coin"))
+	wait := func() {
+		for range 6 {
+			h.fail(errors.New("no coin"))
+		}
+		h.rotateWait, h.rotateAfter = retryLast, r.clock.now().Add(retryLast)
 	}
-	h.rotateWait, h.rotateAfter = retryLast, r.clock.now().Add(retryLast)
 	waiting := func() bool { return h.wait > 0 && !h.after.IsZero() && h.rotateWait > 0 && !h.rotateAfter.IsZero() }
+	wait()
 	h.newCoin()
 	if !waiting() {
 		t.Fatal("waits ended with no new coin")
 	}
-	big := h.largest + 1000
-	if _, err := r.home.Pool.Add(bwallet.Output{TxID: strings.Repeat("ab", 32), Satoshis: big, Unproven: true}); err != nil {
+	// Taken for a mint, a Step while it is out, then handed back.
+	o, err := r.home.Pool.Take(r.chain.Height())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.newCoin()
+	if err := r.home.Pool.Return(o); err != nil {
+		t.Fatal(err)
+	}
+	h.newCoin()
+	if !waiting() {
+		t.Fatal("waits ended for a coin handed back")
+	}
+	if _, err := r.home.Pool.Add(bwallet.Output{TxID: strings.Repeat("ab", 32), Satoshis: 5000, Unproven: true}); err != nil {
 		t.Fatal(err)
 	}
 	h.newCoin()
 	if !waiting() {
 		t.Fatal("waits ended for an unproven coin")
 	}
-	if _, err := r.home.Pool.Add(bwallet.Output{TxID: strings.Repeat("cd", 32), Satoshis: big}); err != nil {
+	if _, err := r.home.Pool.Add(bwallet.Output{TxID: strings.Repeat("cd", 32), Satoshis: 5000}); err != nil {
 		t.Fatal(err)
 	}
 	h.newCoin()
 	if h.wait != 0 || !h.after.IsZero() || h.rotateWait != 0 || !h.rotateAfter.IsZero() {
 		t.Fatalf("waits kept after a new coin: %v %v %v %v", h.wait, h.after, h.rotateWait, h.rotateAfter)
+	}
+	// Seen now: a new wait is kept.
+	wait()
+	h.newCoin()
+	if !waiting() {
+		t.Fatal("waits ended for a coin already seen")
 	}
 }
