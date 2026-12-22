@@ -50,7 +50,7 @@ import (
 // Defaults for the zero values of Config.
 const (
 	DefaultStamps = 32
-	DefaultSats   = 100
+	DefaultSats   = 1
 	DefaultPeriod = time.Hour
 	DefaultEvery  = 5 * time.Second
 	// DefaultProofWait bounds a wait for a new sheet's block.
@@ -95,9 +95,10 @@ type Config struct {
 	// sheet in the background; 0 is half of Stamps.
 	Stamps int
 	Ahead  uint32
-	// Sats is each stamp's value; 0 is DefaultSats. A hop refuses a sheet
-	// whose stamps are below its floor, so it is at least the highest floor
-	// on the path. A change takes effect with the next sheet.
+	// Sats is each stamp's value; 0 is DefaultSats (1 satoshi). A hop
+	// refuses a sheet whose stamps are below its floor, so an operator whose
+	// path charges more sets it to at least the highest floor on the path.
+	// A change takes effect with the next sheet.
 	Sats uint64
 	// Settler is the settlement leg a sheet is sent on.
 	Settler publish.Settler
