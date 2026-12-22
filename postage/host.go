@@ -47,8 +47,8 @@ type Host struct {
 	Identity [33]byte
 	// SheetKeyID is what the stamp's key is derived from: one per sheet.
 	SheetKeyID [16]byte
-	// NotAfter is when the evidence ends, in unix seconds; 0 is the
-	// hop's period.
+	// NotAfter is when the evidence ends, in unix seconds. It must not be
+	// 0: a door refuses evidence without an end.
 	NotAfter uint32
 }
 
