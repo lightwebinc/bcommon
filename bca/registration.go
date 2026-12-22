@@ -133,7 +133,7 @@ func claimsTag(s *script.Script) bool {
 		return true
 	}
 	chunks, err := s.Chunks()
-	return err == nil && len(chunks) > 0 && bytes.Equal(chunks[0].Data, Tag)
+	return err == nil && len(chunks) > 0 && chunks[0].Op <= script.OpPUSHDATA4 && bytes.Equal(chunks[0].Data, Tag)
 }
 
 // checkConsent is Verify's step 5: the output is locked to identity's

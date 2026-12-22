@@ -247,6 +247,12 @@ func TestRefusals(t *testing.T) {
 	_ = after.AppendPushData(right.Compressed())
 	_ = after.AppendOpcodes(script.OpCHECKSIG)
 	afterCert := r.certFor(t, registering(t, good, after), 0)
+	// OP_RETURN and the tag's bytes unpushed: not a claim, passed over.
+	opret := script.Script(append([]byte{script.OpRETURN}, bca.Tag...))
+	opretCert := r.certFor(t, registering(t, good, &opret), 0)
+	if err := bca.Verify(ctx, mustAddr(t, opretCert), r.identity, opretCert, r.params()); err != nil {
+		t.Errorf("OP_RETURN and the tag's bytes beside a registration: %v", err)
+	}
 
 	mut := func(f func(c *bca.Cert)) *bca.Cert {
 		c := *r.cert
