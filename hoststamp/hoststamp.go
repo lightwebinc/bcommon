@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -172,6 +173,10 @@ type Host struct {
 	overBudget  bool
 	rotateAfter time.Time
 	rotateWait  time.Duration
+	// The proven coins the pool has held, by outpoint: one not seen before
+	// ends the waits after failures, which were most likely for want of it.
+	// A coin taken for a mint and handed back is not new.
+	seen map[string]bool
 
 	// The reclaim's: Step's and RetireAll's, one at a time.
 	rmu          sync.Mutex
@@ -431,6 +436,7 @@ func (h *Host) Step(ctx context.Context) {
 	if !h.recover(ctx) {
 		return
 	}
+	h.newCoin()
 	now := h.cfg.Now()
 	h.mu.Lock()
 	if now.Before(h.after) {
@@ -597,6 +603,40 @@ func minting(ctx context.Context, tr *producer.Trees) bool {
 	defer cancel()
 	return tr.Wait(wctx) == context.DeadlineExceeded //nolint:errorlint // the value itself: see producer.Trees.Wait
 }
+
+// newCoin ends the waits after failures when the pool holds a proven coin
+// it has not held at any Step before: a coin funded, or one that mined,
+// while a mint waited for want of it is used at once. The first Step only
+// learns the pool.
+func (h *Host) newCoin() {
+	// The first Step, and a record past maxSeen, only learn the pool.
+	first := h.seen == nil || len(h.seen) > maxSeen
+	if first {
+		h.seen = map[string]bool{}
+	}
+	grew := false
+	for _, o := range h.cfg.Home.Pool.Outputs() {
+		if o.Unproven {
+			continue
+		}
+		k := o.TxID + ":" + strconv.FormatUint(uint64(o.Vout), 10)
+		if !h.seen[k] {
+			h.seen[k] = true
+			grew = !first
+		}
+	}
+	if !grew {
+		return
+	}
+	h.rotateWait, h.rotateAfter = 0, time.Time{}
+	h.mu.Lock()
+	h.wait, h.after = 0, time.Time{}
+	h.mu.Unlock()
+}
+
+// maxSeen bounds the record of coins seen; past it the record starts again
+// from the pool as it is, ending no wait.
+const maxSeen = 4096
 
 // fail holds off the next mint, longer each time, and logs a new failure
 // at once and the same one at most once a minute.
