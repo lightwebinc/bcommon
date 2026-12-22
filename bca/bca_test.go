@@ -1,0 +1,419 @@
+package bca_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http/httptest"
+	"net/netip"
+	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/block"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/lightwebinc/bcommon/bca"
+	"github.com/lightwebinc/bcommon/goldentest"
+	"github.com/lightwebinc/bcommon/headers"
+	"github.com/lightwebinc/bcommon/headerwork"
+	"github.com/lightwebinc/bcommon/pushdrop"
+	"github.com/lightwebinc/bcommon/testchain"
+)
+
+const (
+	originator = "bca.test"
+	labBits    = 8
+)
+
+var prefix = [bca.PrefixSize]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1}
+
+type counter struct{ b byte }
+
+func (c *counter) Read(p []byte) (int, error) {
+	for i := range p {
+		c.b++
+		p[i] = c.b
+	}
+	return len(p), nil
+}
+
+// rig is one registration mined in a block of two on a store of headers.
+type rig struct {
+	w        *wallet.CompletedProtoWallet
+	identity *ec.PublicKey
+	tree     *bca.ModifierTree
+	store    *headerwork.Store
+	height   uint32
+	cert     *bca.Cert
+	addr     netip.Addr
+}
+
+func (r *rig) params() bca.Params { return bca.Lab(bca.FromStore(r.store), labBits) }
+
+func newWallet(t *testing.T, k *ec.PrivateKey) *wallet.CompletedProtoWallet {
+	t.Helper()
+	w, err := wallet.NewCompletedProtoWallet(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// mine puts tx in a block of two at height, grinds its header to labBits
+// and registers the header.
+func mine(t *testing.T, store *headerwork.Store, height uint32, tx []byte) ([bca.HeaderSize]byte, *transaction.MerklePath) {
+	t.Helper()
+	txid := chainhash.DoubleHashH(tx)
+	sibling := chainhash.Hash(bytes.Repeat([]byte{0x33}, 32))
+	isTxid := true
+	mp := transaction.NewMerklePath(height, [][]*transaction.PathElement{{
+		{Offset: 0, Hash: &txid, Txid: &isTxid},
+		{Offset: 1, Hash: &sibling},
+	}})
+	root, err := mp.ComputeRoot(&txid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &block.Header{Version: 1, MerkleRoot: *root, Timestamp: 1_700_000_000, Bits: 0x207fffff}
+	if _, err := headerwork.Grind(h, labBits); err != nil {
+		t.Fatal(err)
+	}
+	store.RegisterHeader(height, h)
+	return [bca.HeaderSize]byte(h.Bytes()), mp
+}
+
+// registering is a transaction with one input and the given outputs.
+func registering(t *testing.T, outs ...*script.Script) []byte {
+	t.Helper()
+	tx := transaction.NewTransaction()
+	src := chainhash.Hash(bytes.Repeat([]byte{0x11}, 32))
+	tx.AddInput(&transaction.TransactionInput{SourceTXID: &src, SourceTxOutIndex: 0, UnlockingScript: &script.Script{}, SequenceNumber: 0xffffffff})
+	for _, s := range outs {
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: s})
+	}
+	other, _ := script.NewFromHex("76a914" + "00112233445566778899aabbccddeeff00112233" + "88ac")
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 5000, LockingScript: other})
+	return tx.Bytes()
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	ctx := context.Background()
+	r := &rig{w: newWallet(t, goldentest.FixedKey()), store: headerwork.NewStore(), height: 700}
+	id, err := r.w.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.identity = id.PublicKey
+	if r.tree, err = bca.GenerateModifiers(&counter{}, 5); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := bca.NewRegistration(r.identity, r.tree.Root(), prefix).Lock(ctx, r.w, originator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cert = r.certFor(t, registering(t, lock), 3)
+	if r.addr, err = bca.Generate(r.cert); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r *rig) certFor(t *testing.T, tx []byte, mod int) *bca.Cert {
+	t.Helper()
+	r.height++
+	hdr, mp := mine(t, r.store, r.height, tx)
+	proof, err := r.tree.Proof(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &bca.Cert{Modifier: r.tree.Modifier(mod), Prefix: prefix, Header: hdr, Tx: tx, TxProof: mp, ModifierProof: proof}
+	copy(c.PublicKey[:], r.identity.Compressed())
+	return c
+}
+
+func TestVerify(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	if err := bca.Verify(ctx, r.addr, r.identity, r.cert, r.params()); err != nil {
+		t.Fatal(err)
+	}
+	a := r.addr.As16()
+	if [8]byte(a[:8]) != prefix || a[8]&0x03 != 0 {
+		t.Fatalf("address %v: not under the prefix, or u and g set", r.addr)
+	}
+	// Every modifier of the tree gives an address of its own.
+	seen := map[netip.Addr]bool{r.addr: true}
+	for i := 0; i < r.tree.Len(); i++ {
+		c := *r.cert
+		c.Modifier = r.tree.Modifier(i)
+		c.ModifierProof, _ = r.tree.Proof(i)
+		addr, err := bca.Generate(&c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bca.Verify(ctx, addr, r.identity, &c, r.params()); err != nil {
+			t.Fatalf("modifier %d: %v", i, err)
+		}
+		seen[addr] = true
+	}
+	if len(seen) != r.tree.Len() {
+		t.Fatalf("%d addresses from %d modifiers", len(seen), r.tree.Len())
+	}
+	// The collision count moves the address and still verifies, to 2.
+	c := r.cert
+	for i := 1; i <= bca.MaxCollisionCount; i++ {
+		next, err := bca.NextCollision(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, _ := bca.Generate(next)
+		if addr == r.addr || bca.Verify(ctx, addr, r.identity, next, r.params()) != nil {
+			t.Fatalf("collision %d: %v", i, addr)
+		}
+		c = next
+	}
+	if _, err := bca.NextCollision(c); !errors.Is(err, bca.ErrCollisionCount) {
+		t.Fatalf("a fourth address: %v", err)
+	}
+}
+
+type spends struct {
+	by  string
+	err error
+}
+
+func (s spends) Spender(context.Context, string, uint32) (string, error) { return s.by, s.err }
+
+func flip(a netip.Addr, i int, mask byte) netip.Addr {
+	b := a.As16()
+	b[i] ^= mask
+	return netip.AddrFrom16(b)
+}
+
+func TestRefusals(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	other := newWallet(t, otherKey())
+	otherID, _ := other.GetPublicKey(ctx, wallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	reg := bca.NewRegistration(r.identity, r.tree.Root(), prefix)
+	fields := [][]byte{bca.Tag, reg.IdentityHash[:], reg.ModifierRoot[:], reg.Prefix[:]}
+
+	// A registration naming this identity, but locked and signed by another
+	// wallet's registration key.
+	foreign, err := bca.Derivation().Lock(ctx, other, originator, fields, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Locked to the right key, with another key's signature.
+	right, _ := bca.Derivation().ExpectedLockingKey(r.identity)
+	badSig := pushdrop.Script(right, fields, bytes.Repeat([]byte{0x30}, 8))
+	good, _ := reg.Lock(ctx, r.w, originator)
+	twice := r.certFor(t, registering(t, good, good), 0)
+	none := r.certFor(t, registering(t), 0)
+	foreignCert := r.certFor(t, registering(t, foreign), 0)
+	badSigCert := r.certFor(t, registering(t, script.NewFromBytes(badSig)), 0)
+
+	mut := func(f func(c *bca.Cert)) *bca.Cert {
+		c := *r.cert
+		c.Tx = append([]byte(nil), r.cert.Tx...)
+		f(&c)
+		return &c
+	}
+	empty := headerwork.NewStore()
+	// The attack the chain check stops: the real Merkle root under another
+	// header with the work the rule asks, so another address for the same
+	// modifier.
+	reground := mut(func(c *bca.Cert) {
+		h, _ := block.NewHeaderFromBytes(c.Header[:])
+		h.Timestamp++
+		_, _ = headerwork.Grind(h, labBits)
+		c.Header = [bca.HeaderSize]byte(h.Bytes())
+	})
+	cases := []struct {
+		name string
+		addr netip.Addr
+		key  *ec.PublicKey
+		cert *bca.Cert
+		p    bca.Params
+		want error
+	}{
+		{"collision count 3", r.addr, r.identity, mut(func(c *bca.Cert) { c.CollisionCount = 3 }), r.params(), bca.ErrCollisionCount},
+		{"an IPv4 address", netip.MustParseAddr("192.0.2.1"), r.identity, r.cert, r.params(), bca.ErrPrefix},
+		{"another prefix", flip(r.addr, 7, 1), r.identity, r.cert, r.params(), bca.ErrPrefix},
+		{"another key", r.addr, otherID.PublicKey, r.cert, r.params(), bca.ErrKey},
+		{"the certificate claims another identity", r.addr, otherID.PublicKey,
+			mut(func(c *bca.Cert) { copy(c.PublicKey[:], otherID.PublicKey.Compressed()) }), r.params(), bca.ErrKey},
+		{"a registration of another prefix", r.addr, r.identity, mut(func(c *bca.Cert) { c.Prefix[7] ^= 1 }), r.params(), bca.ErrPrefix},
+		{"a transaction that does not parse", r.addr, r.identity, mut(func(c *bca.Cert) { c.Tx = c.Tx[:20] }), r.params(), bca.ErrMalformed},
+		{"no registration", mustAddr(t, none), r.identity, none, r.params(), bca.ErrRegistration},
+		{"two registrations", mustAddr(t, twice), r.identity, twice, r.params(), bca.ErrRegistration},
+		{"locked to another wallet's key", mustAddr(t, foreignCert), r.identity, foreignCert, r.params(), bca.ErrConsent},
+		{"a signature that does not verify", mustAddr(t, badSigCert), r.identity, badSigCert, r.params(), bca.ErrConsent},
+		{"a proof of another transaction", r.addr, r.identity, mut(func(c *bca.Cert) { c.TxProof = none.TxProof }), r.params(), bca.ErrTxProof},
+		{"no header source", r.addr, r.identity, r.cert, bca.Params{Rule: bca.RuleLab, LabZeroBits: labBits}, bca.ErrParams},
+		{"a header source without the height", r.addr, r.identity, r.cert, bca.Lab(bca.FromStore(empty), labBits), bca.ErrChain},
+		{"a reground header, with the address it gives", mustAddr(t, reground), r.identity, reground, r.params(), bca.ErrChain},
+		{"a modifier outside the tree", r.addr, r.identity, mut(func(c *bca.Cert) { c.Modifier[0] ^= 1 }), r.params(), bca.ErrModifierProof},
+		{"too little work for the lab rule", r.addr, r.identity, r.cert, bca.Lab(bca.FromStore(r.store), 200), bca.ErrWork},
+		{"the mainnet rule on a lab header", r.addr, r.identity, r.cert, bca.Mainnet(bca.FromStore(r.store)), bca.ErrWork},
+		{"another interface id", flip(r.addr, 15, 1), r.identity, r.cert, r.params(), bca.ErrMismatch},
+		{"a withdrawn registration", r.addr, r.identity, r.cert, withSpends(r.params(), spends{by: "ab"}), bca.ErrWithdrawn},
+		{"a view of spends that fails", r.addr, r.identity, r.cert, withSpends(r.params(), spends{err: errors.New("down")}), bca.ErrSpendView},
+		{"lab zero bits 0", r.addr, r.identity, r.cert, bca.Lab(bca.FromStore(r.store), 0), bca.ErrParams},
+	}
+	for _, c := range cases {
+		err := bca.Verify(ctx, c.addr, c.key, c.cert, c.p)
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
+	}
+	// The bits Hash1 does not cover: sec (under the lab rule, any), u and g.
+	for _, a := range []netip.Addr{flip(r.addr, 8, 0x20), flip(r.addr, 8, 0x02), flip(r.addr, 8, 0x01)} {
+		if err := bca.Verify(ctx, a, r.identity, r.cert, r.params()); err != nil {
+			t.Errorf("%v differs from %v only in bits Hash1 does not cover: %v", a, r.addr, err)
+		}
+	}
+	if err := bca.Verify(ctx, r.addr, r.identity, r.cert, withSpends(r.params(), spends{})); err != nil {
+		t.Errorf("an unspent registration: %v", err)
+	}
+}
+
+func withSpends(p bca.Params, s bca.SpendView) bca.Params {
+	p.Spends = s
+	return p
+}
+
+func mustAddr(t *testing.T, c *bca.Cert) netip.Addr {
+	t.Helper()
+	a, err := bca.Generate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestLockRefusesAnotherIdentity(t *testing.T) {
+	r := newRig(t)
+	other := newWallet(t, otherKey())
+	reg := bca.NewRegistration(r.identity, r.tree.Root(), prefix)
+	if _, err := reg.Lock(context.Background(), other, originator); !errors.Is(err, bca.ErrParams) {
+		t.Fatalf("a wallet locked a registration of another identity: %v", err)
+	}
+}
+
+func TestEncoding(t *testing.T) {
+	r := newRig(t)
+	b, err := r.cert.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c bca.Cert
+	if err := c.UnmarshalBinary(b); err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := c.MarshalBinary()
+	if !bytes.Equal(b, b2) {
+		t.Fatal("the encoding does not round-trip")
+	}
+	if err := bca.Verify(context.Background(), r.addr, r.identity, &c, r.params()); err != nil {
+		t.Fatalf("a decoded certificate: %v", err)
+	}
+	txAt := 4 + 16 + 33 + 8 + 1 + 80
+	bad := map[string][]byte{
+		"empty":              nil,
+		"another version":    append([]byte{'c', 'a', 'c', 2}, b[4:]...),
+		"short":              b[:len(b)-1],
+		"a byte after":       append(append([]byte(nil), b...), 0),
+		"collision count 3":  set(b, 4+16+33+8, 3),
+		"not a key":          set(b, 4+16, 0x05),
+		"a non-minimal size": append(append(append([]byte(nil), b[:txAt]...), 0xfe, byte(len(r.cert.Tx)), byte(len(r.cert.Tx)>>8), 0, 0), b[txAt+3:]...),
+	}
+	if len(r.cert.Tx) < 0xfd {
+		t.Fatal("the rig's transaction is too short for the non-minimal case")
+	}
+	for name, v := range bad {
+		if _, err := bca.ParseCert(v, 0); !errors.Is(err, bca.ErrEncoding) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := bca.ParseCert(b, len(r.cert.Tx)-1); !errors.Is(err, bca.ErrEncoding) {
+		t.Errorf("a transaction over the bound: %v", err)
+	}
+}
+
+func set(b []byte, i int, v byte) []byte {
+	c := append([]byte(nil), b...)
+	c[i] = v
+	return c
+}
+
+func TestPrefix(t *testing.T) {
+	var id [32]byte
+	for i := range id {
+		id[i] = byte(0xa0 + i)
+	}
+	p, err := bca.PrefixV1.Network(id)
+	if err != nil || p != netip.MustParsePrefix("fda0:a1a2:a3a4::/48") {
+		t.Fatalf("version 1: %v, %v", p, err)
+	}
+	s, err := bca.Subnet(p, 0xbeef)
+	if err != nil || s != [8]byte{0xfd, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xbe, 0xef} {
+		t.Fatalf("subnet: %x, %v", s, err)
+	}
+	if _, err := bca.Subnet(p, 0x10000); !errors.Is(err, bca.ErrParams) {
+		t.Fatalf("a subnet past 16 bits: %v", err)
+	}
+	if s, err := bca.Subnet(netip.MustParsePrefix("2001:db8:0:1::/64"), 0); err != nil || s != prefix {
+		t.Fatalf("a /64's one subnet: %x, %v", s, err)
+	}
+	odd := bca.PrefixRule{Version: 9, Root: netip.MustParsePrefix("2001:20::/28"), NetworkBits: 20}
+	if q, err := odd.Network(id); err != nil || q != netip.MustParsePrefix("2001:2a:a1a::/48") {
+		t.Fatalf("another root: %v, %v", q, err)
+	}
+	for _, r := range []bca.PrefixRule{
+		{Root: netip.MustParsePrefix("10.0.0.0/8"), NetworkBits: 8},
+		{Root: netip.MustParsePrefix("fd00::/8"), NetworkBits: 57},
+		{Root: netip.MustParsePrefix("fd01::/8"), NetworkBits: 40},
+		{Root: netip.MustParsePrefix("fd00::/8"), NetworkBits: 0},
+	} {
+		if _, err := r.Network(id); !errors.Is(err, bca.ErrParams) {
+			t.Errorf("%v: %v", r, err)
+		}
+	}
+}
+
+// FromClient reads headers from a header daemon and they hash as served.
+func TestFromClient(t *testing.T) {
+	c := testchain.New(200)
+	srv := httptest.NewServer(c)
+	defer srv.Close()
+	hc := headers.New("chaintracks:" + srv.URL + "/chaintracks/v2")
+	hc.Network = headers.Regtest
+	ctx := context.Background()
+	src := bca.FromClient(hc)
+	for _, h := range []uint32{1, 200} {
+		got, err := src.Header(ctx, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _ := hc.HeaderAt(ctx, h)
+		if got.Hash() != want.Hash {
+			t.Fatalf("height %d: %s, want %s", h, got.Hash(), want.Hash)
+		}
+	}
+	if _, err := src.Header(ctx, 999); err == nil {
+		t.Fatal("a height the daemon does not hold")
+	}
+	if _, err := bca.FromStore(headerwork.NewStore()).Header(ctx, 1); !errors.Is(err, bca.ErrNoHeader) {
+		t.Fatalf("an empty store: %v", err)
+	}
+}
+
+func otherKey() *ec.PrivateKey {
+	k, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{7}, 32))
+	return k
+}
