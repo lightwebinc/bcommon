@@ -39,7 +39,7 @@ const (
 
 var (
 	bcaTag    = []byte{'c', 'a', 0x01}
-	bcaMagic  = []byte{'c', 'a', 'c', 0x01}
+	bcaMagic  = []byte{'c', 'a', 'c', 0x02}
 	bcaPrefix = [8]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0x2a}
 )
 
@@ -130,6 +130,9 @@ type bcaCert struct {
 	index    int
 	size     int
 	path     []pathStep
+	// sig is the acceptance: the registration key's signature over the
+	// registration's outpoint.
+	sig []byte
 }
 
 func varInt(n int) []byte {
@@ -158,7 +161,8 @@ func bcaEncode(c bcaCert) []byte {
 	for _, s := range c.path {
 		b = append(b, s.hash[:]...)
 	}
-	return b
+	b = append(b, byte(len(c.sig)))
+	return append(b, c.sig...)
 }
 
 // bcaSecOf is the largest k in 0 to 7 with target(difficulty 1) >= target
@@ -308,6 +312,25 @@ func bcas() (*bcaVector, error) {
 		return nil, err
 	}
 
+	// accept is k's registration key's signature over an outpoint: "caa"
+	// 0x01, the txid as hashed, the output index little-endian.
+	accept := func(k *ec.PrivateKey, tx []byte, vout uint32) ([]byte, error) {
+		w, err := wallet.NewCompletedProtoWallet(k)
+		if err != nil {
+			return nil, err
+		}
+		txid := chainhash.DoubleHashH(tx)
+		msg := binary.LittleEndian.AppendUint32(append([]byte{'c', 'a', 'a', 0x01}, txid[:]...), vout)
+		res, err := w.CreateSignature(ctx, wallet.CreateSignatureArgs{
+			EncryptionArgs: wallet.EncryptionArgs{ProtocolID: proto, KeyID: bcaKeyID, Counterparty: anyone()},
+			Data:           msg,
+		}, originator)
+		if err != nil {
+			return nil, err
+		}
+		return res.Signature.Serialize(), nil
+	}
+
 	ch := &bcaChain{next: 400}
 	cert := func(tx []byte, mod int, count byte) (bcaCert, error) {
 		hdr, bump, err := ch.mine(tx)
@@ -318,8 +341,14 @@ func bcas() (*bcaVector, error) {
 		if err := verifyPath(mod, len(mods), mods[mod], path, root); err != nil {
 			return bcaCert{}, err
 		}
+		// The registrant accepts output 0, where every case here that has a
+		// registration puts it.
+		sig, err := accept(reg, tx, 0)
+		if err != nil {
+			return bcaCert{}, err
+		}
 		return bcaCert{modifier: mods[mod], key: reg.PubKey().Compressed(), prefix: bcaPrefix, count: count,
-			header: hdr, tx: tx, bump: bump, index: mod, size: len(mods), path: path}, nil
+			header: hdr, tx: tx, bump: bump, index: mod, size: len(mods), path: path, sig: sig}, nil
 	}
 	main, err := cert(bcaTx(good), 3, 0)
 	if err != nil {
@@ -406,6 +435,43 @@ func bcas() (*bcaVector, error) {
 	add(&cases, "a tag-first output with a field too many", extraC, bcaAddress(extraC), idHex, "lab", "registration")
 	add(&cases, "a tag-first output with a field too few", fewerC, bcaAddress(fewerC), idHex, "lab", "registration")
 	add(&cases, "the tag in the lock-after form", afterC, bcaAddress(afterC), idHex, "lab", "registration")
+	// The copy: the registrant's lock, byte for byte, in another
+	// transaction (another lock time) with a block of its own. With the
+	// registrant's acceptance it is the registrant's second registration;
+	// without it, a stranger has only the first registration's acceptance,
+	// its own key's, or none for this output.
+	copyTx := bcaTx(good)
+	copyTx[len(copyTx)-4]++
+	copied, err := cert(copyTx, 3, 0)
+	if err != nil {
+		return nil, err
+	}
+	// The registration at output 1, accepted there: the output index is
+	// signed little-endian.
+	p2pkh, _ := script.NewFromHex("76a914" + "0102030405060708090a0b0c0d0e0f1011121314" + "88ac")
+	atOne := bcaTx(p2pkh, good)
+	second1, err := cert(atOne, 2, 0)
+	if err != nil {
+		return nil, err
+	}
+	if second1.sig, err = accept(reg, atOne, 1); err != nil {
+		return nil, err
+	}
+	add(&cases, "a registration at output 1", second1, bcaAddress(second1), idHex, "lab", "VERIFIED")
+	add(&cases, "the registrant's second registration of the same lock", copied, bcaAddress(copied), idHex, "lab", "VERIFIED")
+	replayed := copied
+	replayed.sig = main.sig
+	add(&cases, "a copy of the lock, with the first registration's acceptance", replayed, bcaAddress(replayed), idHex, "lab", "acceptance")
+	strangers := copied
+	if strangers.sig, err = accept(stranger, copyTx, 0); err != nil {
+		return nil, err
+	}
+	add(&cases, "a copy of the lock, accepted by a stranger's key", strangers, bcaAddress(strangers), idHex, "lab", "acceptance")
+	elsewhere := copied
+	if elsewhere.sig, err = accept(reg, copyTx, 1); err != nil {
+		return nil, err
+	}
+	add(&cases, "an acceptance of another output", elsewhere, bcaAddress(elsewhere), idHex, "lab", "acceptance")
 	add(&cases, "a zoned address", main, bcaAddress(main).WithZone("eth0"), idHex, "lab", "prefix")
 	otherPfx := main
 	otherPfx.prefix[7] ^= 1
@@ -454,16 +520,21 @@ func bcas() (*bcaVector, error) {
 		c[i] = v
 		return hex.EncodeToString(c)
 	}
+	// sigTail is the acceptance and its length byte, the last field.
+	sigTail := 1 + len(main.sig)
 	nonMin := append(append(bytes.Clone(enc[:txAt]), 0xfe, enc[txAt+1], enc[txAt+2], 0, 0), enc[txAt+3:]...)
 	decode := []bcaDecode{
-		{"version 2", mutate(3, 0x02)},
+		{"version 1", mutate(3, 0x01)},
 		{"collision count 3", mutate(len(bcaMagic)+16+33+8, 3)},
 		{"an identity that is not a key", mutate(len(bcaMagic)+16, 0x05)},
 		{"a non-minimal transaction length", hex.EncodeToString(nonMin)},
 		{"a byte after the last field", hex.EncodeToString(append(bytes.Clone(enc), 0))},
 		{"one byte short", hex.EncodeToString(enc[:len(enc)-1])},
-		{"modifier index past the count", mutate(len(enc)-1-32*len(main.path)-2, byte(len(mods)))},
-		{"six modifier proof steps", hex.EncodeToString(append(bytes.Clone(enc[:len(enc)-32*len(main.path)-1]), append([]byte{6}, make([]byte, 32*6)...)...))},
+		{"modifier index past the count", mutate(len(enc)-sigTail-1-32*len(main.path)-2, byte(len(mods)))},
+		{"six modifier proof steps", hex.EncodeToString(append(bytes.Clone(enc[:len(enc)-sigTail-32*len(main.path)-1]), append([]byte{6}, make([]byte, 32*6)...)...))},
+		{"no acceptance", hex.EncodeToString(append(bytes.Clone(enc[:len(enc)-sigTail]), 0))},
+		{"an acceptance cut short", hex.EncodeToString(append(append(bytes.Clone(enc[:len(enc)-sigTail]), byte(len(main.sig)-1)), main.sig[:len(main.sig)-1]...))},
+		{"an acceptance with a high S", hex.EncodeToString(append(append(bytes.Clone(enc[:len(enc)-sigTail]), byte(len(bcaHighS(main.sig)))), bcaHighS(main.sig)...))},
 	}
 	// The proof's length as a non-minimal 0xfd VarInt, and the proof with
 	// its block height written as one.
@@ -592,4 +663,23 @@ func bcaFamilies() ([]family, error) {
 		return nil, err
 	}
 	return []family{{"bca-v1.json", v}}, nil
+}
+
+// bcaHighS is sig with its S replaced by N - S, in DER: the same signature's
+// other form.
+func bcaHighS(sig []byte) []byte {
+	p, err := ec.ParseDERSignature(sig)
+	if err != nil {
+		panic(err)
+	}
+	s := new(big.Int).Sub(ec.S256().Params().N, p.S)
+	der := func(v *big.Int) []byte {
+		b := v.Bytes()
+		if b[0]&0x80 != 0 {
+			b = append([]byte{0}, b...)
+		}
+		return append([]byte{0x02, byte(len(b))}, b...)
+	}
+	body := append(der(p.R), der(s)...)
+	return append([]byte{0x30, byte(len(body))}, body...)
 }

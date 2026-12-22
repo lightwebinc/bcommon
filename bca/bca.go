@@ -59,6 +59,7 @@ var (
 	ErrKey            = errors.New("bca: the key is not the certificate's")
 	ErrRegistration   = errors.New("bca: registration output missing, ambiguous or malformed")
 	ErrConsent        = errors.New("bca: the registration is not locked to and signed by the identity's registration key")
+	ErrAcceptance     = errors.New("bca: the certificate does not carry the registration key's signature over the registration's outpoint")
 	ErrMalformed      = errors.New("bca: malformed registering transaction")
 	ErrTxProof        = errors.New("bca: transaction Merkle proof does not reach the header")
 	ErrChain          = errors.New("bca: the header is not the chain's header at the proof's height")
@@ -89,6 +90,11 @@ type Cert struct {
 	TxProof *transaction.MerklePath
 	// ModifierProof is Modifier's proof in the committed modifier tree.
 	ModifierProof ModifierProof
+	// Acceptance is the registration key's DER signature over the
+	// registration's outpoint (SignOutpoint): the registrant's word that this
+	// output, in this transaction, is its registration. A copy of the lock in
+	// another transaction sits at another outpoint and has none.
+	Acceptance []byte
 }
 
 // Hash1 is the leftmost 64 bits of SHA-256(modifier || header || prefix ||
@@ -102,7 +108,9 @@ func Hash1(c *Cert) [8]byte {
 // to every field the address depends on, so a checker may key a cache of
 // verified certificates by it and the identity key. A cache hit skips
 // Verify's step 11: a checker that refuses withdrawn registrations asks its
-// view of spends again on a hit.
+// view of spends again on a hit. It does not cover the acceptance, and need
+// not: it covers the transaction, so the outpoint, and an entry exists only
+// once a valid acceptance of that outpoint was seen.
 func Digest(c *Cert) [32]byte {
 	h := sha256.New()
 	h.Write(c.Modifier[:])
@@ -213,7 +221,10 @@ func checkTxProof(mp *transaction.MerklePath, txid chainhash.Hash, header [Heade
 //  4. the transaction parses within p's bound and holds exactly one
 //     registration; its identity hash is SHA-256 of key and it registers
 //     c.Prefix;
-//  5. the registration is locked to key's registration key and signed by it;
+//  5. the registration is locked to key's registration key and signed by
+//     it, and the certificate carries that key's signature over the
+//     registration's outpoint (so a copy of the lock elsewhere certifies
+//     nothing);
 //  6. the Merkle path takes the transaction to the header's root;
 //  7. the header is p.Chain's at the path's height;
 //  8. the modifier proof reaches the registered modifier root;
@@ -264,8 +275,11 @@ func Verify(ctx context.Context, addr netip.Addr, key *ec.PublicKey, c *Cert, p 
 	if err := reg.checkConsent(key); err != nil {
 		return err
 	}
-	// 6.
 	txid := chainhash.DoubleHashH(c.Tx)
+	if !verifyOutpoint(c.Acceptance, reg.tagged.LockingKey, txid, vout) {
+		return fmt.Errorf("%w: %s:%d", ErrAcceptance, txid, vout)
+	}
+	// 6.
 	if err := checkTxProof(c.TxProof, txid, c.Header); err != nil {
 		return err
 	}

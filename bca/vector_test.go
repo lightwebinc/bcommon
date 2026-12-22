@@ -77,6 +77,7 @@ type bcaVector struct {
 }
 
 var wantErr = map[string]error{
+	"acceptance":     bca.ErrAcceptance,
 	"prefix":         bca.ErrPrefix,
 	"key":            bca.ErrKey,
 	"malformed":      bca.ErrMalformed,

@@ -8,8 +8,9 @@ import (
 	"github.com/lightwebinc/bcommon/guard"
 )
 
-// Magic is the certificate encoding's first four bytes: "cac" and version 1.
-var Magic = [4]byte{'c', 'a', 'c', 0x01}
+// Magic is the certificate encoding's first four bytes: "cac" and version 2.
+// Version 1 carried no acceptance and is not read.
+var Magic = [4]byte{'c', 'a', 'c', 0x02}
 
 // MarshalBinary is c's one encoding (see the package documentation).
 func (c *Cert) MarshalBinary() ([]byte, error) {
@@ -34,6 +35,9 @@ func (c *Cert) MarshalBinary() ([]byte, error) {
 	if len(proof) > maxTxProofBytes {
 		return nil, fmt.Errorf("%w: transaction proof of %d bytes", ErrParams, len(proof))
 	}
+	if !canonicalSignature(c.Acceptance) {
+		return nil, fmt.Errorf("%w: acceptance of %d bytes is not a canonical signature", ErrParams, len(c.Acceptance))
+	}
 	b := make([]byte, 0, len(Magic)+ModifierSize+PublicKeySize+PrefixSize+1+HeaderSize+18+len(c.Tx)+len(proof)+3+32*len(p.Path))
 	b = append(b, Magic[:]...)
 	b = append(b, c.Modifier[:]...)
@@ -49,6 +53,8 @@ func (c *Cert) MarshalBinary() ([]byte, error) {
 	for _, h := range p.Path {
 		b = append(b, h[:]...)
 	}
+	b = append(b, byte(len(c.Acceptance)))
+	b = append(b, c.Acceptance...)
 	return b, nil
 }
 
@@ -77,7 +83,7 @@ func (c *Cert) unmarshal(b []byte, maxTx int) error {
 	r := reader{b: b}
 	var n Cert
 	if m, ok := r.take(len(Magic)); !ok || [4]byte(m) != Magic {
-		return fmt.Errorf("%w: not a version 1 certificate", ErrEncoding)
+		return fmt.Errorf("%w: not a version 2 certificate", ErrEncoding)
 	}
 	fixed, ok := r.take(ModifierSize + PublicKeySize + PrefixSize + 1 + HeaderSize)
 	if !ok {
@@ -132,6 +138,15 @@ func (c *Cert) unmarshal(b []byte, maxTx int) error {
 			n.ModifierProof.Path[i] = [32]byte(h)
 		}
 	}
+	sl, ok := r.take(1)
+	if !ok {
+		return fmt.Errorf("%w: acceptance length", ErrEncoding)
+	}
+	sig, ok := r.take(int(sl[0]))
+	if !ok || !canonicalSignature(sig) {
+		return fmt.Errorf("%w: the acceptance is not a canonical signature", ErrEncoding)
+	}
+	n.Acceptance = append([]byte(nil), sig...)
 	if r.left() != 0 {
 		return fmt.Errorf("%w: %d bytes after the last field", ErrEncoding, r.left())
 	}
