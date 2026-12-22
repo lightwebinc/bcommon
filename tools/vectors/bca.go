@@ -252,6 +252,34 @@ func (ch *bcaChain) mine(tx []byte) ([]byte, []byte, error) {
 	return h.Bytes(), mp.Bytes(), nil
 }
 
+// The one header of real work: difficulty 1, found once by a search of about
+// 2^32 hashes and pinned here, so the mainnet rule is checked end to end on
+// a synthetic chain. Another transaction in that block needs another search.
+const (
+	bcaWorkBits  = 0x1d00ffff
+	bcaWorkNonce = 157427228
+	bcaWorkTime  = 1_700_000_000
+)
+
+// mineWork is mine for the pinned difficulty-1 header.
+func (ch *bcaChain) mineWork(tx []byte) ([]byte, []byte, error) {
+	ch.next++
+	txid := chainhash.DoubleHashH(tx)
+	sib := chainhash.Hash(bytes.Repeat([]byte{0x5a}, 32))
+	yes := true
+	mp := transaction.NewMerklePath(ch.next, [][]*transaction.PathElement{{
+		{Offset: 0, Hash: &txid, Txid: &yes},
+		{Offset: 1, Hash: &sib},
+	}})
+	root := chainhash.DoubleHashH(append(append([]byte(nil), txid[:]...), sib[:]...))
+	h := &block.Header{Version: 1, MerkleRoot: root, Timestamp: bcaWorkTime, Bits: bcaWorkBits, Nonce: bcaWorkNonce}
+	if bcaZeroBits(h.Bytes()) < 32 {
+		return nil, nil, fmt.Errorf("bca: the pinned nonce no longer gives a difficulty-1 header; search again from %x", h.Bytes())
+	}
+	ch.blocks = append(ch.blocks, bcaBlock{Height: ch.next, HeaderHex: hex.EncodeToString(h.Bytes())})
+	return h.Bytes(), mp.Bytes(), nil
+}
+
 func bcaTx(outs ...*script.Script) []byte {
 	tx := transaction.NewTransaction()
 	src := chainhash.Hash(bytes.Repeat([]byte{0x21}, 32))
@@ -506,6 +534,23 @@ func bcas() (*bcaVector, error) {
 	notIn := main
 	notIn.modifier = bytes.Repeat([]byte{0x7f}, 16)
 	add(&cases, "a modifier outside the tree", notIn, bcaAddress(notIn), idHex, "lab", "modifier-proof")
+	// The mainnet rule end to end, on the pinned difficulty-1 header: sec 0
+	// asks 32 zero bits and has them; the same address claiming sec 1 asks
+	// 48 and is refused, though the lab rule would take it.
+	workTx := bcaTx(good)
+	workTx[len(workTx)-4] += 2
+	wh, wb, err := ch.mineWork(workTx)
+	if err != nil {
+		return nil, err
+	}
+	worked := main
+	worked.header, worked.tx, worked.bump = wh, workTx, wb
+	if worked.sig, err = accept(reg, workTx, 0); err != nil {
+		return nil, err
+	}
+	add(&cases, "the mainnet rule on a difficulty-1 header, sec 0", worked, bcaAddress(worked), idHex, "mainnet", "VERIFIED")
+	add(&cases, "the mainnet rule on a difficulty-1 header, the address claiming sec 1", worked, flip(bcaAddress(worked), 8, 0x20), idHex, "mainnet", "work")
+	add(&cases, "the lab rule on the same header, the address claiming sec 1", worked, flip(bcaAddress(worked), 8, 0x20), idHex, "lab", "VERIFIED")
 	add(&cases, "the mainnet rule on a lab header", main, bcaAddress(main), idHex, "mainnet", "work")
 	add(&cases, "another interface id", main, flip(bcaAddress(main), 15, 0x01), idHex, "lab", "mismatch")
 	add(&cases, "another hash bit in the first byte of the interface id", main, flip(bcaAddress(main), 8, 0x10), idHex, "lab", "mismatch")
