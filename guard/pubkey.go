@@ -73,10 +73,17 @@ func IsPubKey(b []byte, k *ec.PublicKey) error {
 	if err := checkEncoding(b); err != nil {
 		return err
 	}
-	if k == nil || k.X == nil || k.Y == nil || !k.Validate() || !bytes.Equal(k.Compressed(), b) {
+	if k == nil || k.Curve == nil || !reduced(k.X) || !reduced(k.Y) || !k.Validate() || !bytes.Equal(k.Compressed(), b) {
 		return fmt.Errorf("%w: not a canonical point", ErrPubKey)
 	}
 	return nil
+}
+
+// reduced reports whether v is a field element as a parsed key holds it:
+// set, not negative, below the field prime. The SDK's curve check and
+// compressed encoding both ignore a coordinate's sign.
+func reduced(v *big.Int) bool {
+	return v != nil && v.Sign() >= 0 && v.Cmp(fieldPrime) < 0
 }
 
 // ParsePubKeyHex is ParsePubKey over a hex string, which must be exactly the
