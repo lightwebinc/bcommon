@@ -46,7 +46,22 @@ type state struct {
 	// for each sheet, the parts whose coin is back (partUnused, partUsed).
 	Reclaim   *reclaimRecord   `json:"reclaim,omitempty"`
 	Reclaimed map[string]uint8 `json:"reclaimed,omitempty"`
+	// Excluded is, for each sheet, the stamps (output indexes) a reclaim
+	// leaves out: spent by another transaction, or abandoned after
+	// refusals no answer explained. Abandoned is, for each sheet, the
+	// parts given up whole.
+	Excluded  map[string][]uint32 `json:"excluded,omitempty"`
+	Abandoned map[string]uint8    `json:"abandoned,omitempty"`
+	// Taken are the txids, latest last, whose output Payer.Change took
+	// into the pool, so none is taken twice.
+	Taken []string `json:"taken,omitempty"`
+	// Refusals counts the reclaims refused in a row with no spent stamp
+	// named; at refuseSplit, each sheet is tried alone.
+	Refusals int `json:"refusals,omitempty"`
 }
+
+// takenKeep is how many txids Taken keeps.
+const takenKeep = 64
 
 // The parts of a closed sheet: its unused stamps (Next to Count), whose coin
 // can come back at once, and its used ones (0 to Next), once FreeAt and the
@@ -69,6 +84,9 @@ type reclaimRecord struct {
 	Sats  uint64      `json:"sats"`
 	Sent  int64       `json:"sent,omitempty"` // when last sent, unix seconds
 	Tries int         `json:"tries,omitempty"`
+	// Alone is a reclaim of one sheet, tried after refusals in a row:
+	// refused again with nothing named, its parts are abandoned.
+	Alone bool `json:"alone,omitempty"`
 }
 
 type spentRecord struct {
@@ -237,6 +255,12 @@ func (s *state) displaced(txid string) error {
 	}
 	delete(s.FreeAt, txid)
 	delete(s.Retired, txid)
+	delete(s.Excluded, txid)
+	delete(s.Abandoned, txid)
+	// A reclaim spending a displaced sheet's stamps can never mine.
+	if s.Reclaim != nil && slices.ContainsFunc(s.Reclaim.Parts, func(p sheetPart) bool { return p.Sheet == txid }) {
+		s.Reclaim = nil
+	}
 	return s.save()
 }
 

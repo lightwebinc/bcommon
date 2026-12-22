@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -177,7 +178,11 @@ type Host struct {
 	reclaimAt    time.Time
 	reclaimAfter time.Time
 	reclaimWait  time.Duration
+	running      atomic.Bool
 }
+
+// ErrRunning is RetireAll called while Run is active.
+var ErrRunning = errors.New("hoststamp: RetireAll needs Run stopped")
 
 // SheetKeyID is what a host's stamp keys derive from: the first 16 bytes of
 // SHA-256("host stamp sheet" || identity). One per home, so every sheet of
@@ -399,6 +404,8 @@ func (h *Host) Evidence() (sheets [][]byte, carriers map[[32]byte][]byte) {
 
 // Run keeps a carrier live for each wanted topic until ctx is done.
 func (h *Host) Run(ctx context.Context) {
+	h.running.Store(true)
+	defer h.running.Store(false)
 	t := time.NewTicker(h.cfg.Every)
 	defer t.Stop()
 	for {

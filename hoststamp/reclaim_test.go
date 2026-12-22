@@ -1,6 +1,8 @@
 package hoststamp
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -8,6 +10,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bcommon/funding"
+	"github.com/lightwebinc/bcommon/nodeapi"
+	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
 )
 
@@ -169,8 +173,10 @@ func TestReclaimRestart(t *testing.T) {
 	}
 }
 
-// A reclaim the network refuses (a stamp spent elsewhere) is dropped: its
-// stamps are the sheet's again, tried after a wait.
+// A reclaim the network refuses for a stamp spent elsewhere is dropped,
+// that stamp is left out from then on, and the rest come back at once.
+// The spender pays the home's fund script (a reclaim of ours), so its
+// output is taken into the pool, once.
 func TestReclaimRefused(t *testing.T) {
 	r := newRig(t)
 	leg := &failLeg{Settler: &publish.RPCSettler{RPC: r.rpc}}
@@ -195,30 +201,151 @@ func TestReclaimRefused(t *testing.T) {
 	}
 	r.mine(1)
 	r.clock.add(time.Minute)
-	h.reclaimWait = 2 * time.Minute // the next wait is 4
 	h.Step(r.ctx)
 	if h.state.reclaiming() != nil {
 		t.Fatal("a refused reclaim is kept")
 	}
-	if reclaimed(h, first) != 0 || h.reclaimAfter.IsZero() {
-		t.Fatalf("parts %d, wait %v", reclaimed(h, first), h.reclaimAfter)
+	if ex := h.state.excluded()[first]; len(ex) != 1 || ex[0] != 0 {
+		t.Fatalf("excluded %v, want stamp 0", ex)
 	}
-	if len(h.state.due(r.clock.now().Unix(), true)) == 0 {
-		t.Fatal("the stamps are not the sheet's again")
+	if !h.state.isTaken(other.TxID().String()) || !h.reclaimAfter.IsZero() {
+		t.Fatalf("taken %v, wait %v", h.state.isTaken(other.TxID().String()), h.reclaimAfter)
 	}
-	if r.home.Pool.Balance() != pool {
-		t.Fatal("the pool moved on a refused reclaim")
+	back := pool + other.Outputs[0].Satoshis
+	if got := r.home.Pool.Balance(); got != back {
+		t.Fatalf("pool %d, want %d", got, back)
 	}
+	// Named again, the spender is not taken twice.
+	h.spentElsewhere(r.ctx, other, &nodeapi.SpentError{Outpoint: first + ".0", By: other.TxID().String()}, outpoint{sheet: first})
+	if got := r.home.Pool.Balance(); got != back {
+		t.Fatalf("the spender was taken twice: pool %d, want %d", got, back)
+	}
+	// The rest of the batch comes back without the spent stamp.
 	leg.fail.Store(false)
 	r.clock.add(2 * time.Minute)
 	h.Step(r.ctx)
-	if h.state.reclaiming() != nil {
-		t.Fatal("tried again before the wait")
+	again := h.state.reclaiming()
+	if again == nil {
+		t.Fatal("the rest of the batch was not tried again")
 	}
-	r.clock.add(3 * time.Minute)
+	tx, err := transaction.NewTransactionFromHex(again.Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.Inputs) != 1 || tx.Inputs[0].SourceTxOutIndex != 1 {
+		t.Fatalf("%d inputs, want stamp 1 alone", len(tx.Inputs))
+	}
+}
+
+// A mined reclaim seen twice is taken into the pool once.
+func TestReclaimTakenOnce(t *testing.T) {
+	r := newRig(t)
+	h := r.host(func(c *Config) { c.Sats = 1000 })
+	first := closedSheet(r, h)
+	r.clock.set(time.Unix(h.state.FreeAt[first], 0).Add(DefaultReclaimMargin + time.Minute))
+	h.Step(r.ctx)
+	rec := h.state.reclaiming()
+	if rec == nil {
+		t.Fatal("no reclaim")
+	}
+	tx, err := h.reclaimTxOf(*rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.mine(1)
+	r.clock.add(2 * time.Minute)
+	h.Step(r.ctx)
+	pool := r.home.Pool.Balance()
+	if h.state.reclaiming() != nil || !h.state.isTaken(tx.TxID().String()) {
+		t.Fatal("not recorded as taken")
+	}
+	mp, height, err := h.proofs.OfTx(r.ctx, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.reclaimMined(tx, *rec, height, mp)
+	if got := r.home.Pool.Balance(); got != pool {
+		t.Fatalf("taken twice: pool %d, want %d", got, pool)
+	}
+}
+
+// Refusals naming no stamp hold off the next try; after refuseSplit in a
+// row the sheet is tried alone, and refused again it is abandoned.
+func TestReclaimRefusedUnnamed(t *testing.T) {
+	r := newRig(t)
+	leg := &failLeg{Settler: &publish.RPCSettler{RPC: r.rpc}}
+	h := r.host(func(c *Config) { c.Sats = 1000; c.Settler = leg })
+	first := closedSheet(r, h)
+	leg.fail.Store(true)
+	r.clock.set(time.Unix(h.state.FreeAt[first], 0).Add(DefaultReclaimMargin + time.Minute))
+	refuse := func() reclaimRecord {
+		t.Helper()
+		h.reclaimAfter = time.Time{}
+		r.clock.add(2 * time.Minute)
+		h.Step(r.ctx)
+		rec := h.state.reclaiming()
+		if rec == nil {
+			t.Fatal("no reclaim")
+		}
+		tx, err := h.reclaimTxOf(*rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.reclaimRefused(r.ctx, tx, *rec, r.clock.now(), fmt.Errorf("%w: arcade said no", producer.ErrRefused))
+		return *rec
+	}
+	for i := 1; i <= refuseSplit; i++ {
+		if rec := refuse(); rec.Alone {
+			t.Fatalf("try %d alone", i)
+		}
+		if h.reclaimAfter.IsZero() || h.state.refusals() != i {
+			t.Fatalf("try %d: wait %v, refusals %d", i, h.reclaimAfter, h.state.refusals())
+		}
+	}
+	if rec := refuse(); !rec.Alone {
+		t.Fatal("not tried alone after refusals in a row")
+	}
+	if h.state.Abandoned[first] != partUsed || len(h.state.due(r.clock.now().Unix(), true)) != 0 {
+		t.Fatalf("abandoned %d", h.state.Abandoned[first])
+	}
+	if len(r.notesWith("abandoned")) != 1 {
+		t.Fatal("no warning for the abandoned sheet")
+	}
+}
+
+// A displaced sheet takes the reclaim spending its stamps with it.
+func TestDisplacedDropsReclaim(t *testing.T) {
+	r := newRig(t)
+	leg := &failLeg{Settler: &publish.RPCSettler{RPC: r.rpc}}
+	h := r.host(func(c *Config) { c.Sats = 1000; c.Settler = leg })
+	first := closedSheet(r, h)
+	leg.fail.Store(true)
+	r.clock.set(time.Unix(h.state.FreeAt[first], 0).Add(DefaultReclaimMargin + time.Minute))
 	h.Step(r.ctx)
 	if h.state.reclaiming() == nil {
-		t.Fatal("not tried again after the wait")
+		t.Fatal("no reclaim")
+	}
+	if err := h.state.displaced(h.state.Current().Txid); err != nil {
+		t.Fatal(err)
+	}
+	if h.state.reclaiming() == nil {
+		t.Fatal("a reclaim of another sheet was dropped")
+	}
+	if err := h.state.displaced(first); err != nil {
+		t.Fatal(err)
+	}
+	if h.state.reclaiming() != nil {
+		t.Fatal("the reclaim of a displaced sheet is kept")
+	}
+}
+
+// RetireAll refuses while Run is active.
+func TestRetireAllWhileRunning(t *testing.T) {
+	r := newRig(t)
+	h := r.host()
+	h.running.Store(true)
+	if _, err := h.RetireAll(r.ctx); !errors.Is(err, ErrRunning) {
+		t.Fatalf("%v, want ErrRunning", err)
 	}
 }
 

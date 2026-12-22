@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -13,6 +15,7 @@ import (
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/nodeapi"
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
 )
@@ -29,11 +32,21 @@ import (
 // The reclaim is recorded before it is first sent and asked about until it
 // mines, so a stop at any point neither loses it nor sends a second one
 // over the same stamps. A reclaim the leg does not take is sent again,
-// longer apart each time; one the network refuses (a stamp spent by
-// another transaction) is dropped, and its stamps are tried again after a
-// wait. While Run keeps a sheet current, nothing is reclaimed while the
-// current sheet is short of MinConf: the sheet before it is the one a
-// rotation would fall back on.
+// longer apart each time. One the network refuses is dropped. When the
+// refusal names a stamp spent by another transaction, that stamp is left
+// out of every later reclaim and the rest come back at once; when that
+// transaction pays the home's fund script (a reclaim of ours that mined),
+// its output is taken into the pool, once. A refusal that names nothing
+// holds off the next try, longer each time; after refuseSplit of them in a
+// row each sheet is tried alone, and a sheet refused alone is abandoned,
+// with a warning. While Run keeps a sheet current, nothing is reclaimed
+// while the current sheet is short of MinConf: the sheet before it is the
+// one a rotation would fall back on.
+//
+// Stamps whose value cannot pay a reclaim's fee and leave an output at the
+// dust threshold (carrier.ErrTooLittle) are left on the chain and recorded
+// as back: what is lost is under the fee floor plus the dust threshold for
+// each reclaim that would have been built, a few hundred sat at most.
 
 // DefaultReclaimMargin is how long after a sheet's last carrier ends its
 // used stamps are reclaimed, for Config.ReclaimMargin 0.
@@ -47,7 +60,11 @@ const (
 	reclaimResend = 10 * time.Minute
 	reclaimHold   = time.Hour
 	reclaimInputs = 1000
+	refuseSplit   = 5
 )
+
+// errNoStamps is a reclaim whose every stamp is excluded.
+var errNoStamps = errors.New("hoststamp: every stamp of the reclaim is excluded")
 
 // reclaimWhat names a reclaim in the Payer's notes and errors.
 const reclaimWhat = "reclaim of host stamps"
@@ -95,12 +112,29 @@ func (h *Host) successorReady() bool {
 // record, or nil when none was recorded.
 func (h *Host) startReclaim(ctx context.Context, now time.Time, running bool) (*reclaimRecord, bool) {
 	parts := h.state.due(now.Add(-h.cfg.ReclaimMargin).Unix(), running)
+	alone := h.state.refusals() >= refuseSplit
+	if alone && len(parts) == 0 {
+		// Every sheet was tried alone: whole batches again.
+		_ = h.state.setRefusals(0)
+	}
 	if len(parts) == 0 {
 		return nil, false
 	}
+	if alone {
+		sheet := parts[0].tree.Txid
+		parts = slices.DeleteFunc(parts, func(p duePart) bool { return p.tree.Txid != sheet })
+	}
 	tx, sats, err := h.reclaimTx(ctx, parts)
+	if errors.Is(err, errNoStamps) {
+		if err := h.state.abandon(partsOf(parts)); err != nil {
+			h.reclaimFailed(now, err)
+		}
+		return nil, false
+	}
+	// Abandoned, a loss bounded by the fee floor plus the dust threshold:
+	// what cannot pay for its own reclaim is worth less than that.
 	if errors.Is(err, carrier.ErrTooLittle) {
-		if err := h.state.endReclaim(partsOf(parts), true); err != nil {
+		if err := h.state.endReclaim(partsOf(parts), true, ""); err != nil {
 			h.reclaimFailed(now, err)
 			return nil, false
 		}
@@ -111,7 +145,7 @@ func (h *Host) startReclaim(ctx context.Context, now time.Time, running bool) (*
 		h.reclaimFailed(now, err)
 		return nil, false
 	}
-	r := reclaimRecord{Raw: tx.Hex(), Parts: partsOf(parts), Sats: sats}
+	r := reclaimRecord{Raw: tx.Hex(), Parts: partsOf(parts), Sats: sats, Alone: alone}
 	if err := h.state.startReclaim(r); err != nil {
 		h.reclaimFailed(now, err)
 		return nil, false
@@ -135,6 +169,7 @@ func (h *Host) reclaimTx(ctx context.Context, parts []duePart) (*transaction.Tra
 		return nil, 0, err
 	}
 	var stamps []carrier.Stamp
+	excluded := h.state.excluded()
 	for _, p := range parts {
 		tx, err := funding.Rebuild(p.tree.RawHex, p.tree.BumpHex, p.tree.BeefHex)
 		if err != nil {
@@ -144,8 +179,13 @@ func (h *Host) reclaimTx(ctx context.Context, parts []duePart) (*transaction.Tra
 			return nil, 0, fmt.Errorf("sheet %s: the record does not match its transaction", p.tree.Txid)
 		}
 		for v := p.from; v < p.to; v++ {
-			stamps = append(stamps, carrier.Stamp{Tree: tx, Vout: v})
+			if !slices.Contains(excluded[p.tree.Txid], v) {
+				stamps = append(stamps, carrier.Stamp{Tree: tx, Vout: v})
+			}
 		}
+	}
+	if len(stamps) == 0 {
+		return nil, 0, errNoStamps
 	}
 	sg := h.cfg.Signer
 	return carrier.Reclaim(ctx, sg, sg.Originator, h.params, stamps, to, h.cfg.Fees)
@@ -216,7 +256,7 @@ func (h *Host) settleReclaim(ctx context.Context, r reclaimRecord, now time.Time
 		return
 	}
 	if errors.Is(err, producer.ErrRefused) {
-		h.reclaimRefused(tx, r, now, err)
+		h.reclaimRefused(ctx, tx, r, now, err)
 		return
 	}
 	wait := reclaimResend << min(max(r.Tries-1, 0), 4)
@@ -229,12 +269,15 @@ func (h *Host) settleReclaim(ctx context.Context, r reclaimRecord, now time.Time
 	h.sendReclaim(ctx, tx, r, now)
 }
 
-// reclaimMined takes a mined reclaim's output into the pool and records its
-// parts as back.
+// reclaimMined takes a mined reclaim's output into the pool, unless taken
+// already, and records its parts as back with the txid as taken.
 func (h *Host) reclaimMined(tx *transaction.Transaction, r reclaimRecord, height uint32, mp *transaction.MerklePath) {
 	tx.MerklePath = mp
-	h.trees.Payer.Change(tx, height, mp)
-	if err := h.state.endReclaim(r.Parts, true); err != nil {
+	txid := tx.TxID().String()
+	if !h.state.isTaken(txid) {
+		h.trees.Payer.Change(tx, height, mp)
+	}
+	if err := h.state.endReclaim(r.Parts, true, txid); err != nil {
 		h.note("HOSTSTAMP: cannot record the %s %s as mined: %v", reclaimWhat, tx.TxID(), err)
 		return
 	}
@@ -242,14 +285,119 @@ func (h *Host) reclaimMined(tx *transaction.Transaction, r reclaimRecord, height
 	h.note("hoststamp: %s %s mined at height %d: %d sat back in the pool", reclaimWhat, tx.TxID(), height, r.Sats)
 }
 
-// reclaimRefused drops a reclaim the network will never mine: its stamps
-// stay the sheets', tried again after a wait.
-func (h *Host) reclaimRefused(tx *transaction.Transaction, r reclaimRecord, now time.Time, err error) {
-	if e := h.state.endReclaim(r.Parts, false); e != nil {
+// reclaimRefused drops a reclaim the network will never mine. A stamp the
+// refusal names as spent elsewhere is left out from then on, and the rest
+// come back at the next look; when the spender pays the home's fund
+// script, its output is taken into the pool, once. A refusal naming
+// nothing holds off the next try; a sheet tried alone and refused so is
+// abandoned.
+func (h *Host) reclaimRefused(ctx context.Context, tx *transaction.Transaction, r reclaimRecord, now time.Time, err error) {
+	var se *nodeapi.SpentError
+	if errors.As(err, &se) {
+		if out, ok := parseOutpoint(se.Outpoint); ok {
+			h.spentElsewhere(ctx, tx, se, out)
+			return
+		}
+	}
+	n, e := h.state.refused(r.Parts, r.Alone)
+	if e != nil {
 		h.note("HOSTSTAMP: cannot drop the refused %s %s: %v", reclaimWhat, tx.TxID(), e)
 		return
 	}
-	h.reclaimFailed(now, fmt.Errorf("the %s %s was refused: %w", reclaimWhat, tx.TxID(), err))
+	if r.Alone {
+		h.note("HOSTSTAMP: WARNING: the %s %s, of one sheet, was refused again with no spent stamp named: its stamps are abandoned: %v", reclaimWhat, tx.TxID(), err)
+		return
+	}
+	h.reclaimFailed(now, fmt.Errorf("the %s %s was refused (%d in a row): %w", reclaimWhat, tx.TxID(), n, err))
+}
+
+// outpoint is a sheet's stamp.
+type outpoint struct {
+	sheet string
+	vout  uint32
+}
+
+// parseOutpoint reads txid.vout.
+func parseOutpoint(s string) (outpoint, bool) {
+	i := strings.LastIndexByte(s, '.')
+	if i < 0 {
+		return outpoint{}, false
+	}
+	v, err := strconv.ParseUint(s[i+1:], 10, 32)
+	if err != nil {
+		return outpoint{}, false
+	}
+	return outpoint{sheet: s[:i], vout: uint32(v)}, true
+}
+
+// spentElsewhere leaves out of later reclaims the stamp se names and,
+// when the spender has mined and pays the home's fund script, every stamp
+// it spends, taking its output into the pool unless taken already.
+func (h *Host) spentElsewhere(ctx context.Context, tx *transaction.Transaction, se *nodeapi.SpentError, out outpoint) {
+	stamps := []outpoint{out}
+	taken := ""
+	if by, height, mp := h.spender(ctx, se.By); by != nil && h.paysFund(by) {
+		for _, in := range by.Inputs {
+			if in.SourceTXID != nil && h.state.tree(in.SourceTXID.String()) != nil {
+				stamps = append(stamps, outpoint{sheet: in.SourceTXID.String(), vout: in.SourceTxOutIndex})
+			}
+		}
+		if !h.state.isTaken(se.By) {
+			by.MerklePath = mp
+			h.trees.Payer.Change(by, height, mp)
+			h.note("hoststamp: %s's stamp %s was spent by %s, which pays the pool: taken into it", reclaimWhat, se.Outpoint, se.By)
+		}
+		taken = se.By
+	}
+	if err := h.state.exclude(stamps, taken); err != nil {
+		h.note("HOSTSTAMP: cannot drop the refused %s %s: %v", reclaimWhat, tx.TxID(), err)
+		return
+	}
+	h.note("HOSTSTAMP: the %s %s was refused: stamp %s is spent by %s; left out, the rest tried again", reclaimWhat, tx.TxID(), se.Outpoint, se.By)
+}
+
+// spender is a mined transaction, or nil when it cannot be read or has not
+// mined.
+func (h *Host) spender(ctx context.Context, txid string) (*transaction.Transaction, uint32, *transaction.MerklePath) {
+	type rawSource interface {
+		TxRaw(ctx context.Context, txid string) ([]byte, error)
+	}
+	var src rawSource
+	if h.cfg.Asset != nil {
+		src = h.cfg.Asset
+	} else if s, ok := h.cfg.Chain.(rawSource); ok {
+		src = s
+	}
+	if src == nil {
+		return nil, 0, nil
+	}
+	b, err := src.TxRaw(ctx, txid)
+	if err != nil {
+		return nil, 0, nil
+	}
+	tx, err := guard.ParseTransaction(b, len(b))
+	if err != nil || tx.TxID().String() != txid {
+		return nil, 0, nil
+	}
+	mp, height, err := h.proofs.OfTx(ctx, tx)
+	if err != nil || mp == nil {
+		return nil, 0, nil
+	}
+	return tx, height, mp
+}
+
+// paysFund reports whether an output of tx pays the home's fund script.
+func (h *Host) paysFund(tx *transaction.Transaction) bool {
+	to, err := h.cfg.Signer.FundScript()
+	if err != nil {
+		return false
+	}
+	for _, o := range tx.Outputs {
+		if o.LockingScript != nil && o.LockingScript.Equals(to) {
+			return true
+		}
+	}
+	return false
 }
 
 // reclaimFailed holds off the next reclaim, longer each time.
@@ -294,7 +442,13 @@ type Waiting struct {
 // reclaim is waited for, up to ProofWait or ctx. It is for a withdrawal:
 // call it with Run stopped, then pay out the pool; a later Run mints a new
 // sheet. Called again later, it takes what was waiting.
+//
+// The caller must stop Run first: RetireAll retires the sheet Run takes
+// stamps from. While Run is active it returns ErrRunning.
 func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
+	if h.running.Load() {
+		return Retirement{}, ErrRunning
+	}
 	h.rmu.Lock()
 	defer h.rmu.Unlock()
 	var out Retirement
@@ -334,7 +488,7 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 		}
 		mp, height, err := h.trees.Payer.Await(ctx, reclaimWhat, tx)
 		if errors.Is(err, producer.ErrRefused) {
-			h.reclaimRefused(tx, *r, now, err)
+			h.reclaimRefused(ctx, tx, *r, now, err)
 			break
 		}
 		if err != nil {
@@ -449,7 +603,7 @@ func (s *state) due(by int64, running bool) []duePart {
 		if t.Count == 0 || !s.closedLocked(t) || (running && s.Cur != nil && s.Cur.Txid == t.Txid) {
 			continue
 		}
-		done := s.Reclaimed[t.Txid]
+		done := s.Reclaimed[t.Txid] | s.Abandoned[t.Txid]
 		if t.Next < t.Count && done&partUnused == 0 {
 			if !add(duePart{tree: t, part: partUnused, from: t.Next, to: t.Count}) {
 				break
@@ -471,7 +625,7 @@ func (s *state) waiting(by int64, margin time.Duration) []Waiting {
 	defer s.mu.Unlock()
 	var out []Waiting
 	for _, t := range s.sheetsLocked() {
-		if t.Count == 0 || t.Next == 0 || !s.closedLocked(t) || s.Reclaimed[t.Txid]&partUsed != 0 || s.FreeAt[t.Txid] <= by {
+		if t.Count == 0 || t.Next == 0 || !s.closedLocked(t) || (s.Reclaimed[t.Txid]|s.Abandoned[t.Txid])&partUsed != 0 || s.FreeAt[t.Txid] <= by {
 			continue
 		}
 		if s.Reclaim != nil && slices.Contains(s.Reclaim.Parts, sheetPart{Sheet: t.Txid, Part: partUsed}) {
@@ -540,9 +694,9 @@ func (s *state) updateReclaim(r reclaimRecord) error {
 	return s.save()
 }
 
-// endReclaim drops the recorded reclaim, if any, and records parts as back
-// when done.
-func (s *state) endReclaim(parts []sheetPart, done bool) error {
+// endReclaim drops the recorded reclaim, if any, records parts as back
+// when done, and records taken, when set, as taken into the pool.
+func (s *state) endReclaim(parts []sheetPart, done bool, taken string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if done {
@@ -552,7 +706,103 @@ func (s *state) endReclaim(parts []sheetPart, done bool) error {
 		for _, p := range parts {
 			s.Reclaimed[p.Sheet] |= p.Part
 		}
+		s.Refusals = 0
+	}
+	s.takeLocked(taken)
+	s.Reclaim = nil
+	return s.save()
+}
+
+func (s *state) takeLocked(txid string) {
+	if txid == "" || slices.Contains(s.Taken, txid) {
+		return
+	}
+	s.Taken = append(s.Taken, txid)
+	if n := len(s.Taken) - takenKeep; n > 0 {
+		s.Taken = slices.Delete(s.Taken, 0, n)
+	}
+}
+
+func (s *state) isTaken(txid string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.Taken, txid)
+}
+
+// excluded is a copy of the stamps left out, by sheet.
+func (s *state) excluded() map[string][]uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string][]uint32, len(s.Excluded))
+	for k, v := range s.Excluded {
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
+// exclude drops the recorded reclaim, leaves stamps out of later ones,
+// and records taken, when set, as taken into the pool.
+func (s *state) exclude(stamps []outpoint, taken string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Excluded == nil {
+		s.Excluded = map[string][]uint32{}
+	}
+	for _, o := range stamps {
+		if !slices.Contains(s.Excluded[o.sheet], o.vout) {
+			s.Excluded[o.sheet] = append(s.Excluded[o.sheet], o.vout)
+		}
+	}
+	s.takeLocked(taken)
+	s.Reclaim = nil
+	s.Refusals = 0
+	return s.save()
+}
+
+// refused drops the recorded reclaim, refused with nothing named. Alone,
+// its parts are abandoned; otherwise it counts one more refusal in a row,
+// and returns the count.
+func (s *state) refused(parts []sheetPart, alone bool) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if alone {
+		s.abandonLocked(parts)
+	} else {
+		s.Refusals++
 	}
 	s.Reclaim = nil
+	return s.Refusals, s.save()
+}
+
+func (s *state) abandonLocked(parts []sheetPart) {
+	if s.Abandoned == nil {
+		s.Abandoned = map[string]uint8{}
+	}
+	for _, p := range parts {
+		s.Abandoned[p.Sheet] |= p.Part
+	}
+}
+
+// abandon gives parts up whole.
+func (s *state) abandon(parts []sheetPart) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.abandonLocked(parts)
+	return s.save()
+}
+
+func (s *state) refusals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Refusals
+}
+
+func (s *state) setRefusals(n int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Refusals == n {
+		return nil
+	}
+	s.Refusals = n
 	return s.save()
 }
