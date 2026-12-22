@@ -39,7 +39,11 @@
 // (SignOutpoint). Without it a stranger who copied the lock, and who knows a
 // modifier from any certificate shown, could present an address the key's
 // holder never made, and in a network that checks source addresses alone,
-// send from it in the holder's name. The key is the
+// send from it in the holder's name. A registration commits its holder to
+// every address its modifiers give: each modifier at collision counts 0 to
+// 2, under the header of whichever block holds the transaction (a
+// reorganization that mines it again gives others), and the acceptance
+// covers them all. The key is the
 // registration's own, not a stamp's or a payment's, so a station registers
 // once and its address outlives the sheets of stamps that pay for its
 // traffic. Spending the output withdraws the address: a checker with a view

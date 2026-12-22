@@ -108,7 +108,9 @@ func Hash1(c *Cert) [8]byte {
 // to every field the address depends on, so a checker may key a cache of
 // verified certificates by it and the identity key. A cache hit skips
 // Verify's step 11: a checker that refuses withdrawn registrations asks its
-// view of spends again on a hit.
+// view of spends again on a hit. It does not cover the acceptance, and need
+// not: it covers the transaction, so the outpoint, and an entry exists only
+// once a valid acceptance of that outpoint was seen.
 func Digest(c *Cert) [32]byte {
 	h := sha256.New()
 	h.Write(c.Modifier[:])

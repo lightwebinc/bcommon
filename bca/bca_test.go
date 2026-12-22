@@ -343,6 +343,7 @@ func TestRefusals(t *testing.T) {
 		{"a copy of the lock, with the first registration's acceptance", mustAddr(t, &replayed), r.identity, &replayed, r.params(), bca.ErrAcceptance},
 		{"a copy of the lock, accepted by a stranger's key", mustAddr(t, &strangers), r.identity, &strangers, r.params(), bca.ErrAcceptance},
 		{"an acceptance of another output", mustAddr(t, &elsewhere), r.identity, &elsewhere, r.params(), bca.ErrAcceptance},
+		{"an acceptance with a high S", r.addr, r.identity, mut(func(c *bca.Cert) { c.Acceptance = highS(t, c.Acceptance) }), r.params(), bca.ErrAcceptance},
 		{"no acceptance", r.addr, r.identity, mut(func(c *bca.Cert) { c.Acceptance = nil }), r.params(), bca.ErrAcceptance},
 		{"a path to another root", r.addr, r.identity, rootless, r.params(), bca.ErrTxProof},
 		{"another hash bit in the first byte", flip(r.addr, 8, 0x10), r.identity, r.cert, r.params(), bca.ErrMismatch},

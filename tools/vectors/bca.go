@@ -446,6 +446,18 @@ func bcas() (*bcaVector, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The registration at output 1, accepted there: the output index is
+	// signed little-endian.
+	p2pkh, _ := script.NewFromHex("76a914" + "0102030405060708090a0b0c0d0e0f1011121314" + "88ac")
+	atOne := bcaTx(p2pkh, good)
+	second1, err := cert(atOne, 2, 0)
+	if err != nil {
+		return nil, err
+	}
+	if second1.sig, err = accept(reg, atOne, 1); err != nil {
+		return nil, err
+	}
+	add(&cases, "a registration at output 1", second1, bcaAddress(second1), idHex, "lab", "VERIFIED")
 	add(&cases, "the registrant's second registration of the same lock", copied, bcaAddress(copied), idHex, "lab", "VERIFIED")
 	replayed := copied
 	replayed.sig = main.sig
