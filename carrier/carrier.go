@@ -205,7 +205,7 @@ func Decode(tx *transaction.Transaction, classify Classify) (*Carrier, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: output %d: %v", ErrShape, i, err)
 		}
-		if err := pushdrop.CheckCanonical(out.LockingScript); err != nil {
+		if err := pushdrop.CheckCanonicalLoose(out.LockingScript, d); err != nil {
 			return nil, fmt.Errorf("%w: output %d: %v", ErrShape, i, err)
 		}
 		if found != nil {
@@ -455,7 +455,7 @@ func DecodeFunding(s *script.Script, tag []byte) (*ec.PublicKey, bool) {
 	if d == nil || d.LockingPublicKey == nil || len(d.Fields) != 1 || !bytes.Equal(d.Fields[0], tag) {
 		return nil, false
 	}
-	if pushdrop.CheckCanonical(s) != nil {
+	if pushdrop.CheckCanonicalLoose(s, d) != nil {
 		return nil, false
 	}
 	return d.LockingPublicKey, true

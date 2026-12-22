@@ -94,3 +94,40 @@ func FuzzParsePubKey(f *testing.F) {
 		}
 	})
 }
+
+// TestIsPubKey: for a key the SDK already parsed from the bytes, IsPubKey
+// gives ParsePubKey's verdict on them; a key that is not theirs is refused.
+func TestIsPubKey(t *testing.T) {
+	var good [][]byte
+	for _, c := range readPubkeyVector(t).Cases {
+		b := unhex(t, c.KeyHex)
+		_, want := ParsePubKey(b)
+		k, err := ec.PublicKeyFromBytes(b)
+		if err != nil {
+			k = nil
+		}
+		got := IsPubKey(b, k)
+		if (want == nil) != (got == nil) {
+			t.Errorf("%s: ParsePubKey %v, IsPubKey %v", c.Name, want, got)
+		}
+		if got != nil && !errors.Is(got, ErrPubKey) {
+			t.Errorf("%s: a refusal that is not ErrPubKey: %v", c.Name, got)
+		}
+		if want == nil {
+			good = append(good, b)
+		}
+	}
+	if len(good) < 2 {
+		t.Fatalf("%d accepted keys in the vector, want 2 or more", len(good))
+	}
+	other, _ := ParsePubKey(good[1])
+	if err := IsPubKey(good[0], other); !errors.Is(err, ErrPubKey) {
+		t.Errorf("another key's point: %v", err)
+	}
+	if err := IsPubKey(good[0], nil); !errors.Is(err, ErrPubKey) {
+		t.Errorf("no key: %v", err)
+	}
+	if err := IsPubKey(good[0], &ec.PublicKey{}); !errors.Is(err, ErrPubKey) {
+		t.Errorf("an empty key: %v", err)
+	}
+}

@@ -33,14 +33,8 @@ var fieldPrime, _ = new(big.Int).SetString("ffffffffffffffffffffffffffffffffffff
 // check stays, so the rule does not depend on the SDK an application builds
 // with.
 func ParsePubKey(b []byte) (*ec.PublicKey, error) {
-	if len(b) != 33 {
-		return nil, fmt.Errorf("%w: %d bytes, want 33 (compressed)", ErrPubKey, len(b))
-	}
-	if b[0] != 0x02 && b[0] != 0x03 {
-		return nil, fmt.Errorf("%w: prefix 0x%02x, want 0x02 or 0x03", ErrPubKey, b[0])
-	}
-	if new(big.Int).SetBytes(b[1:]).Cmp(fieldPrime) >= 0 {
-		return nil, fmt.Errorf("%w: x is not below the field prime", ErrPubKey)
+	if err := checkEncoding(b); err != nil {
+		return nil, err
 	}
 	k, err := ec.PublicKeyFromBytes(b)
 	if err != nil {
@@ -52,6 +46,37 @@ func ParsePubKey(b []byte) (*ec.PublicKey, error) {
 		return nil, fmt.Errorf("%w: not a canonical point", ErrPubKey)
 	}
 	return k, nil
+}
+
+// checkEncoding is ParsePubKey's rule on the bytes alone: 33 of them, the
+// prefix 0x02 or 0x03, x below the field prime.
+func checkEncoding(b []byte) error {
+	if len(b) != 33 {
+		return fmt.Errorf("%w: %d bytes, want 33 (compressed)", ErrPubKey, len(b))
+	}
+	if b[0] != 0x02 && b[0] != 0x03 {
+		return fmt.Errorf("%w: prefix 0x%02x, want 0x02 or 0x03", ErrPubKey, b[0])
+	}
+	if new(big.Int).SetBytes(b[1:]).Cmp(fieldPrime) >= 0 {
+		return fmt.Errorf("%w: x is not below the field prime", ErrPubKey)
+	}
+	return nil
+}
+
+// IsPubKey reports, as ParsePubKey would, whether b is the one accepted
+// encoding of k, for a caller that already holds the key parsed from b and
+// would otherwise parse it a second time: b passes the rule on the bytes,
+// and k is a point on the curve that writes back as b. A compressed
+// encoding with x below the prime names at most one point, so a k that
+// passes is the key ParsePubKey(b) returns.
+func IsPubKey(b []byte, k *ec.PublicKey) error {
+	if err := checkEncoding(b); err != nil {
+		return err
+	}
+	if k == nil || k.X == nil || k.Y == nil || !k.Validate() || !bytes.Equal(k.Compressed(), b) {
+		return fmt.Errorf("%w: not a canonical point", ErrPubKey)
+	}
+	return nil
 }
 
 // ParsePubKeyHex is ParsePubKey over a hex string, which must be exactly the

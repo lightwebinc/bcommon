@@ -59,7 +59,7 @@ func DecodeTagged(s *script.Script, tag []byte, nfields int) (*Tagged, error) {
 	}
 	// Only once the script is known to be the caller's: a foreign script is
 	// not tagged, while one of the caller's written another way is refused.
-	if err := CheckCanonical(s); err != nil {
+	if err := CheckCanonicalLoose(s, d); err != nil {
 		return nil, err
 	}
 	return &Tagged{Fields: d.Fields[:nfields], LockingKey: d.LockingPublicKey, Signature: d.Fields[nfields]}, nil
