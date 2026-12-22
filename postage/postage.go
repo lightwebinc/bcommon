@@ -90,7 +90,8 @@ type TipRange interface {
 
 // Binder recomputes, with the door's own wallet, the key the minter's
 // identity derives under d with the door as counterparty: the key of a
-// stamp made out to this door.
+// stamp made out to this door. It only reads minter, which other checks
+// may share.
 type Binder func(ctx context.Context, d pushdrop.Derivation, minter *ec.PublicKey) (*ec.PublicKey, error)
 
 // WalletBinder is the Binder of the door whose wallet is w.

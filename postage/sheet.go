@@ -28,7 +28,8 @@ import (
 // identity (the record key and the stamp key), so the next carrier of that
 // identity under the same derivation does not derive them again. A few
 // identities and derivations are remembered per sheet, and only from
-// carriers that passed. A stamp made out to a door is derived each time.
+// carriers that passed. The key of a stamp made out to a door is derived
+// each time.
 type Sheet struct {
 	tx     *transaction.Transaction
 	id     chainhash.Hash

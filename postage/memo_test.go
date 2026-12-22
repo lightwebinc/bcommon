@@ -3,6 +3,7 @@ package postage
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -98,6 +99,17 @@ func TestSheetMemo(t *testing.T) {
 		t.Fatalf("%d keys remembered from a carrier that did not pass", n)
 	}
 
+	// Nor does one refused later, after both of its keys were derived and
+	// matched: here the stamp is worth less than the door asks.
+	v.Policy.MinValue = 6
+	if _, code, why := v.CheckOn(ctx, s, first, p); code == verify.Verified {
+		t.Fatalf("a stamp under the door's value passed (%s)", why)
+	}
+	v.Policy.MinValue = 0
+	if n := len(s.memo.m); n != 0 {
+		t.Fatalf("%d keys remembered from a carrier refused on value", n)
+	}
+
 	// The first carrier that passes is remembered: the record derivation
 	// (with the parsed identity) and the stamp derivation.
 	st, code, why := v.CheckOn(ctx, s, first, p)
@@ -130,6 +142,39 @@ func TestSheetMemo(t *testing.T) {
 	}
 	if n := len(s.memo.m); n != 2 {
 		t.Fatalf("%d keys remembered at the end, want 2", n)
+	}
+}
+
+// TestSheetMemoKeyCompared: a remembered record key is still compared with
+// the carrier's. A carrier locked by another wallet that names a
+// remembered identity is refused as it is with nothing remembered.
+func TestSheetMemoKeyCompared(t *testing.T) {
+	ctx := context.Background()
+	named := goldentest.FixedKey()
+	other, _ := ec.PrivateKeyFromBytes(bytes.Repeat([]byte{0x37}, 32))
+	id := [16]byte{9}
+	p := HostProfile()
+	v, s, sheet, w := hostSheet(t, other, id, 2)
+	raw := hostCarrier(t, w, named.PubKey(), id, sheet, 0)
+
+	// The reason is compared too: the stamp's key gives the same code a
+	// step later.
+	_, cold, coldWhy := v.CheckOn(ctx, s, raw, p)
+	if cold != verify.RefusedKeyDerive || !strings.Contains(coldWhy, "the record is not locked") {
+		t.Fatalf("with nothing remembered: %s (%s), want %s on the record's key", cold, coldWhy, verify.RefusedKeyDerive)
+	}
+	// What a carrier of the named identity would have left.
+	recK, ok := memoKeyOf(named.PubKey().Compressed(), p.Carrier.Derivation)
+	rec, err := p.Carrier.Derivation.ExpectedLockingKey(named.PubKey())
+	if err != nil || !ok {
+		t.Fatal(err, ok)
+	}
+	s.memo.keep(recK, named.PubKey(), rec)
+	if identity, _ := s.memo.record(recK, ok); identity == nil {
+		t.Fatal("the record key was not kept")
+	}
+	if _, warm, why := v.CheckOn(ctx, s, raw, p); warm != cold || why != coldWhy {
+		t.Fatalf("with the identity remembered: %s (%s), want %s (%s)", warm, why, cold, coldWhy)
 	}
 }
 
