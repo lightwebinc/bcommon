@@ -609,8 +609,9 @@ func minting(ctx context.Context, tr *producer.Trees) bool {
 // while a mint waited for want of it is used at once. The first Step only
 // learns the pool.
 func (h *Host) newCoin() {
-	first := h.seen == nil
-	if first || len(h.seen) > maxSeen {
+	// The first Step, and a record past maxSeen, only learn the pool.
+	first := h.seen == nil || len(h.seen) > maxSeen
+	if first {
 		h.seen = map[string]bool{}
 	}
 	grew := false
@@ -634,7 +635,7 @@ func (h *Host) newCoin() {
 }
 
 // maxSeen bounds the record of coins seen; past it the record starts again
-// from the pool as it is, which ends a wait at most once.
+// from the pool as it is, ending no wait.
 const maxSeen = 4096
 
 // fail holds off the next mint, longer each time, and logs a new failure
