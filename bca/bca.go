@@ -100,7 +100,9 @@ func Hash1(c *Cert) [8]byte {
 
 // Digest is the whole SHA-256 whose leftmost 64 bits are Hash1. It commits
 // to every field the address depends on, so a checker may key a cache of
-// verified certificates by it and the identity key.
+// verified certificates by it and the identity key. A cache hit skips
+// Verify's step 11: a checker that refuses withdrawn registrations asks its
+// view of spends again on a hit.
 func Digest(c *Cert) [32]byte {
 	h := sha256.New()
 	h.Write(c.Modifier[:])
@@ -233,8 +235,8 @@ func Verify(ctx context.Context, addr netip.Addr, key *ec.PublicKey, c *Cert, p 
 		return fmt.Errorf("%w: %d", ErrCollisionCount, c.CollisionCount)
 	}
 	// 2.
-	if !addr.Is6() || addr.Is4In6() {
-		return fmt.Errorf("%w: %v is not an IPv6 address", ErrPrefix, addr)
+	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		return fmt.Errorf("%w: %v is not an IPv6 address without a zone", ErrPrefix, addr)
 	}
 	a := addr.As16()
 	if [PrefixSize]byte(a[:8]) != c.Prefix {

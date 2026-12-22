@@ -329,6 +329,21 @@ func bcas() (*bcaVector, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The registrant's lock with its tag pushed by OP_PUSHDATA2, beside the
+	// lock as written: a registration written another way, refused.
+	gb := []byte(*good)
+	at := bytes.Index(gb, append([]byte{3}, bcaTag...))
+	pd2 := script.Script(append(append(append([]byte(nil), gb[:at]...), 0x4d, 3, 0), gb[at+1:]...))
+	pd2C, err := cert(bcaTx(good, &pd2), 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	// The identity hash one byte short, signed by the registrant.
+	shortLock, err := lockFor(reg, [][]byte{bcaTag, idHash[:31], root[:], bcaPrefix[:]})
+	if err != nil {
+		return nil, err
+	}
+	shortC, _ := cert(bcaTx(shortLock), 0, 0)
 	none, _ := cert(bcaTx(), 0, 0)
 	twice, _ := cert(bcaTx(good, good), 0, 0)
 	foreignC, _ := cert(bcaTx(foreign), 0, 0)
@@ -357,6 +372,25 @@ func bcas() (*bcaVector, error) {
 	add(&cases, "two registrations", twice, bcaAddress(twice), idHex, "lab", "registration")
 	add(&cases, "locked to another wallet's registration key", foreignC, bcaAddress(foreignC), idHex, "lab", "consent")
 	add(&cases, "a signature over other fields' key", badSigC, bcaAddress(badSigC), idHex, "lab", "consent")
+	add(&cases, "a registration's tag pushed another way", pd2C, bcaAddress(pd2C), idHex, "lab", "registration")
+	add(&cases, "a field one byte short", shortC, bcaAddress(shortC), idHex, "lab", "registration")
+	otherPfx := main
+	otherPfx.prefix[7] ^= 1
+	add(&cases, "the certificate and address in another prefix than the registration's", otherPfx, bcaAddress(otherPfx), idHex, "lab", "prefix")
+	// The transaction's own txid on a path with another sibling: it climbs
+	// to a root that is not the header's.
+	{
+		txid := chainhash.DoubleHashH(main.tx)
+		sib := chainhash.Hash(bytes.Repeat([]byte{0x44}, 32))
+		yes := true
+		mp := transaction.NewMerklePath(ch.next-uint32(len(ch.blocks))+1, [][]*transaction.PathElement{{
+			{Offset: 0, Hash: &txid, Txid: &yes},
+			{Offset: 1, Hash: &sib},
+		}})
+		rootless := main
+		rootless.bump = mp.Bytes()
+		add(&cases, "a path to another root", rootless, bcaAddress(rootless), idHex, "lab", "tx-proof")
+	}
 	stolen := main
 	stolen.bump = none.bump
 	add(&cases, "the Merkle path of another transaction", stolen, bcaAddress(stolen), idHex, "lab", "tx-proof")
@@ -375,6 +409,7 @@ func bcas() (*bcaVector, error) {
 	add(&cases, "a modifier outside the tree", notIn, bcaAddress(notIn), idHex, "lab", "modifier-proof")
 	add(&cases, "the mainnet rule on a lab header", main, bcaAddress(main), idHex, "mainnet", "work")
 	add(&cases, "another interface id", main, flip(bcaAddress(main), 15, 0x01), idHex, "lab", "mismatch")
+	add(&cases, "another hash bit in the first byte of the interface id", main, flip(bcaAddress(main), 8, 0x10), idHex, "lab", "mismatch")
 
 	enc := bcaEncode(main)
 	txAt := len(bcaMagic) + 16 + 33 + 8 + 1 + 80
@@ -395,7 +430,22 @@ func bcas() (*bcaVector, error) {
 		{"a byte after the last field", hex.EncodeToString(append(bytes.Clone(enc), 0))},
 		{"one byte short", hex.EncodeToString(enc[:len(enc)-1])},
 		{"modifier index past the count", mutate(len(enc)-1-32*len(main.path)-2, byte(len(mods)))},
+		{"six modifier proof steps", hex.EncodeToString(append(bytes.Clone(enc[:len(enc)-32*len(main.path)-1]), append([]byte{6}, make([]byte, 32*6)...)...))},
 	}
+	// The proof's length as a non-minimal 0xfd VarInt, and the proof with
+	// its block height written as one.
+	proofAt := txAt + 3 + len(main.tx)
+	pl := int(enc[proofAt])
+	if pl >= 0xfd || enc[proofAt+1] != 0xfd {
+		return nil, fmt.Errorf("bca: the proof is not shaped for the non-minimal cases")
+	}
+	proof := enc[proofAt+1 : proofAt+1+pl]
+	tail := enc[proofAt+1+pl:]
+	loose := append([]byte{0xfe, proof[1], proof[2], 0, 0}, proof[3:]...)
+	decode = append(decode,
+		bcaDecode{"a non-minimal 0xfd proof length", hex.EncodeToString(append(append(append(bytes.Clone(enc[:proofAt]), 0xfd, byte(pl), 0), proof...), tail...))},
+		bcaDecode{"a proof whose height is a non-minimal VarInt", hex.EncodeToString(append(append(append(bytes.Clone(enc[:proofAt]), byte(len(loose))), loose...), tail...))},
+	)
 
 	var secs []bcaSec
 	for _, b := range []uint32{0x207fffff, 0x1d00ffff, 0x1c00ffff, 0x1b00ffff, 0x1b00fffe, 0x1800ffff, 0x1a00ffff, 0x0300ffff} {
@@ -455,7 +505,9 @@ func lockWithSig(k *ec.PublicKey, fields [][]byte, sig []byte) (*script.Script, 
 	if err := s.AppendPushData(k.Compressed()); err != nil {
 		return nil, err
 	}
-	s.AppendOpcodes(script.OpCHECKSIG)
+	if err := s.AppendOpcodes(script.OpCHECKSIG); err != nil {
+		return nil, err
+	}
 	all := append(append([][]byte(nil), fields...), sig)
 	for _, f := range all {
 		if err := s.AppendPushData(f); err != nil {
@@ -463,10 +515,12 @@ func lockWithSig(k *ec.PublicKey, fields [][]byte, sig []byte) (*script.Script, 
 		}
 	}
 	for n := len(all); n > 0; n -= 2 {
+		op := script.OpDROP
 		if n >= 2 {
-			s.AppendOpcodes(script.Op2DROP)
-		} else {
-			s.AppendOpcodes(script.OpDROP)
+			op = script.Op2DROP
+		}
+		if err := s.AppendOpcodes(op); err != nil {
+			return nil, err
 		}
 	}
 	return s, nil

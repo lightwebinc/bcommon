@@ -16,11 +16,24 @@ func (c *Cert) MarshalBinary() ([]byte, error) {
 	if c == nil || c.TxProof == nil {
 		return nil, fmt.Errorf("%w: nil certificate or transaction proof", ErrParams)
 	}
+	// Write only what UnmarshalBinary reads back.
+	if c.CollisionCount > MaxCollisionCount {
+		return nil, fmt.Errorf("%w: collision count %d", ErrParams, c.CollisionCount)
+	}
+	if _, err := guard.ParsePubKey(c.PublicKey[:]); err != nil {
+		return nil, fmt.Errorf("%w: identity key: %v", ErrParams, err)
+	}
+	if len(c.Tx) > DefaultMaxTxBytes {
+		return nil, fmt.Errorf("%w: transaction of %d bytes", ErrParams, len(c.Tx))
+	}
 	p := c.ModifierProof
 	if p.Size < 1 || p.Size > MaxModifiers || p.Index >= p.Size || len(p.Path) > MaxModifierProofHeight {
 		return nil, fmt.Errorf("%w: modifier proof index %d of %d, %d steps", ErrParams, p.Index, p.Size, len(p.Path))
 	}
 	proof := c.TxProof.Bytes()
+	if len(proof) > maxTxProofBytes {
+		return nil, fmt.Errorf("%w: transaction proof of %d bytes", ErrParams, len(proof))
+	}
 	b := make([]byte, 0, len(Magic)+ModifierSize+PublicKeySize+PrefixSize+1+HeaderSize+18+len(c.Tx)+len(proof)+3+32*len(p.Path))
 	b = append(b, Magic[:]...)
 	b = append(b, c.Modifier[:]...)

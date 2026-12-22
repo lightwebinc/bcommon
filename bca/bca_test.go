@@ -217,6 +217,19 @@ func TestRefusals(t *testing.T) {
 	foreignCert := r.certFor(t, registering(t, foreign), 0)
 	badSigCert := r.certFor(t, registering(t, script.NewFromBytes(badSig)), 0)
 
+	// The tag pushed with OP_PUSHDATA2 beside a good registration: the
+	// registrant's own output written another way, refused.
+	pd2 := append([]byte(nil), *good...)
+	at := bytes.Index(pd2, append([]byte{3}, bca.Tag...))
+	pd2 = append(append(append([]byte(nil), pd2[:at]...), 0x4d, 3, 0), pd2[at+1:]...)
+	pd2Cert := r.certFor(t, registering(t, good, script.NewFromBytes(pd2)), 0)
+	// A field one byte short, signed by the right key.
+	shortLock, err := bca.Derivation().Lock(ctx, r.w, originator, [][]byte{bca.Tag, reg.IdentityHash[:31], reg.ModifierRoot[:], reg.Prefix[:]}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCert := r.certFor(t, registering(t, shortLock), 0)
+
 	mut := func(f func(c *bca.Cert)) *bca.Cert {
 		c := *r.cert
 		c.Tx = append([]byte(nil), r.cert.Tx...)
@@ -224,6 +237,20 @@ func TestRefusals(t *testing.T) {
 		return &c
 	}
 	empty := headerwork.NewStore()
+	// The registration's own transaction on a path with another sibling: a
+	// root that is not the header's.
+	rootless := mut(func(c *bca.Cert) {
+		txid := chainhash.DoubleHashH(c.Tx)
+		other := chainhash.Hash(bytes.Repeat([]byte{0x44}, 32))
+		yes := true
+		c.TxProof = transaction.NewMerklePath(c.TxProof.BlockHeight, [][]*transaction.PathElement{{
+			{Offset: 0, Hash: &txid, Txid: &yes},
+			{Offset: 1, Hash: &other},
+		}})
+	})
+	// Another prefix in the certificate and in the address alike, so only
+	// the registration's own prefix refuses it.
+	otherPrefix := mut(func(c *bca.Cert) { c.Prefix[7] ^= 1 })
 	// The attack the chain check stops: the real Merkle root under another
 	// header with the work the rule asks, so another address for the same
 	// modifier.
@@ -247,7 +274,12 @@ func TestRefusals(t *testing.T) {
 		{"another key", r.addr, otherID.PublicKey, r.cert, r.params(), bca.ErrKey},
 		{"the certificate claims another identity", r.addr, otherID.PublicKey,
 			mut(func(c *bca.Cert) { copy(c.PublicKey[:], otherID.PublicKey.Compressed()) }), r.params(), bca.ErrKey},
-		{"a registration of another prefix", r.addr, r.identity, mut(func(c *bca.Cert) { c.Prefix[7] ^= 1 }), r.params(), bca.ErrPrefix},
+		{"a registration of another prefix", mustAddr(t, otherPrefix), r.identity, otherPrefix, r.params(), bca.ErrPrefix},
+		{"a zoned address", r.addr.WithZone("eth0"), r.identity, r.cert, r.params(), bca.ErrPrefix},
+		{"a registration's tag pushed another way", mustAddr(t, pd2Cert), r.identity, pd2Cert, r.params(), bca.ErrRegistration},
+		{"a field one byte short", mustAddr(t, shortCert), r.identity, shortCert, r.params(), bca.ErrRegistration},
+		{"a path to another root", r.addr, r.identity, rootless, r.params(), bca.ErrTxProof},
+		{"another hash bit in the first byte", flip(r.addr, 8, 0x10), r.identity, r.cert, r.params(), bca.ErrMismatch},
 		{"a transaction that does not parse", r.addr, r.identity, mut(func(c *bca.Cert) { c.Tx = c.Tx[:20] }), r.params(), bca.ErrMalformed},
 		{"no registration", mustAddr(t, none), r.identity, none, r.params(), bca.ErrRegistration},
 		{"two registrations", mustAddr(t, twice), r.identity, twice, r.params(), bca.ErrRegistration},
@@ -334,6 +366,31 @@ func TestEncoding(t *testing.T) {
 	}
 	if len(r.cert.Tx) < 0xfd {
 		t.Fatal("the rig's transaction is too short for the non-minimal case")
+	}
+	proofAt := txAt + 3 + len(r.cert.Tx)
+	proofLen := int(b[proofAt])
+	if proofLen >= 0xfd {
+		t.Fatal("the rig's proof is too long for the short non-minimal case")
+	}
+	bad["a non-minimal 0xfd size"] = append(append(append([]byte(nil), b[:proofAt]...), 0xfd, byte(proofLen), 0), b[proofAt+1:]...)
+	modAt := proofAt + 1 + proofLen
+	steps := int(b[modAt+2])
+	bad["six proof steps"] = append(set(b, modAt+2, 6), make([]byte, 32*(6-steps))...)
+	// The proof with its block height written as a non-minimal VarInt:
+	// it parses, but is not written the one way.
+	proof := b[proofAt+1 : proofAt+1+proofLen]
+	if proof[0] != 0xfd {
+		t.Fatal("the rig's height is not a three-byte VarInt")
+	}
+	loose := append([]byte{0xfe, proof[1], proof[2], 0, 0}, proof[3:]...)
+	bad["a proof written another way"] = append(append(append(append([]byte(nil), b[:proofAt]...), byte(len(loose))), loose...), b[proofAt+1+proofLen:]...)
+	bad["no modifiers"] = set(set(b, modAt, 0), modAt+1, 0)
+	bad["33 modifiers"] = set(b, modAt+1, 33)
+	bad["index at the count"] = set(b, modAt, b[modAt+1])
+	nine := *r.cert
+	nine.CollisionCount = 9
+	if _, err := nine.MarshalBinary(); !errors.Is(err, bca.ErrParams) {
+		t.Errorf("a collision count of 9 written: %v", err)
 	}
 	for name, v := range bad {
 		if _, err := bca.ParseCert(v, 0); !errors.Is(err, bca.ErrEncoding) {

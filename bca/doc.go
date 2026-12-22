@@ -22,7 +22,18 @@
 //	signature      the registration key's DER signature over SHA-256 of the
 //	               four fields above concatenated
 //
-// A transaction holds at most one registration. The key is the
+// The script is the lock-before form go-sdk's PushDrop writes: the
+// registration key (compressed, canonical) and OP_CHECKSIG, the five fields
+// as minimal pushes, then OP_2DROP OP_2DROP OP_DROP. An output whose first
+// field is the tag but which is written any other way is refused, not passed
+// over. A transaction holds at most one registration.
+//
+// The signature covers the fields, not the transaction. Anyone may copy a
+// registration's lock into a transaction of their own; that is another
+// transaction, so another set of addresses for the same key, which only the
+// key's holder can use (its packets are signed by the key), as if the holder
+// had registered again. Withdrawing one registration withdraws its own
+// addresses and no copy's. The key is the
 // registration's own, not a stamp's or a payment's, so a station registers
 // once and its address outlives the sheets of stamps that pay for its
 // traffic. Spending the output withdraws the address: a checker with a view
@@ -32,8 +43,9 @@
 //
 // 1 to 32 random 16-byte modifiers, committed by an RFC 6962 tree: leaf
 // SHA-256(0x00 || modifier), node SHA-256(0x01 || left || right), split at
-// the largest power of two below the count. A proof is the leaf index, the
-// tree size and the audit path, verified as RFC 9162 section 2.1.3.2.
+// the largest power of two below the count. A proof is the leaf index (below
+// the count), the tree size and the audit path, leaf first, verified as RFC
+// 9162 section 2.1.3.2.
 // Rotating to the next modifier gives a new address under the same
 // registration.
 //
@@ -48,11 +60,17 @@
 // header is the 80-byte header of the block that mined tx, tx the raw
 // registering transaction, the collision count 0, 1 or 2 (RFC 3972). sec is
 // floor(log2(difficulty) / 16) clamped to 0 to 7, from the header's bits.
+// The address must carry no zone. A checker compares Hash1 with the
+// interface id ignoring sec, u and g, as RFC 3972 does, so one certificate
+// is accepted for up to 32 addresses that differ only in those bits; the
+// work rule reads sec from the address it is given.
 //
 // # The work rule
 //
 // RuleMainnet, the paper's: the header's hash has at least 16 x (sec + 2)
-// leading zero bits, sec read from the address. RuleLab, only by explicit
+// leading zero bits, sec read from the address. Leading zero bits are
+// counted with the double SHA-256 read as a number, as a difficulty target
+// compares it: from the hash's last byte. RuleLab, only by explicit
 // parameter: at least Params.LabZeroBits, for a lab chain whose headers
 // carry almost no work; an address under it costs a registering
 // transaction and nothing more.
@@ -64,7 +82,10 @@
 // certificate's, byte for byte. The paper checks only the header's work;
 // without this check anyone who grinds another header over the real Merkle
 // root gets a new address for the same modifier. A header source is
-// required.
+// required. Every Verify asks it for one header at a height the certificate
+// names, after parsing a transaction of up to the bound: a checker facing
+// strangers fronts a network source with a cache, or loads headers into a
+// store (FromStore).
 //
 // # The certificate
 //

@@ -1,7 +1,6 @@
 package bca
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -26,10 +25,6 @@ const (
 
 // Tag is the registration output's first field: the prefix "ca" and type 1.
 var Tag = []byte{'c', 'a', 0x01}
-
-// tagPush is Tag as the lock pushes it, to pass over outputs that cannot be
-// a registration without decoding them.
-var tagPush = append([]byte{byte(len(Tag))}, Tag...)
 
 // registrationFields is the field count after the tag is counted: tag,
 // identity hash, modifier root, prefix.
@@ -91,7 +86,10 @@ func FindRegistration(tx *transaction.Transaction) (*Registration, uint32, error
 	var found *Registration
 	var at uint32
 	for i, out := range tx.Outputs {
-		if out == nil || out.LockingScript == nil || !bytes.Contains(*out.LockingScript, tagPush) {
+		// Every output reaches DecodeTagged: a registration written another
+		// way (its tag pushed with OP_PUSHDATA2, say) must be refused, not
+		// passed over as somebody else's output.
+		if out == nil || out.LockingScript == nil {
 			continue
 		}
 		t, err := pushdrop.DecodeTagged(out.LockingScript, Tag, registrationFields)
