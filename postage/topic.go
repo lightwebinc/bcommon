@@ -258,7 +258,7 @@ func (v *Verifier) ProveTopic(ctx context.Context, proof []byte, want *[32]byte)
 		t = &Topic{Name: TopicName(o.Sheet, o.N), ID: id, Sheet: o.Sheet, N: o.N, Owner: o.Identity}
 		return "", ""
 	}
-	s, code, why := v.check(ctx, tx, txid, sheet, OwnerProfile(), true, match)
+	s, code, why := v.check(ctx, tx, txid, sheet, OwnerProfile(), true, match, nil)
 	if code != verify.Verified {
 		return refuseTopic(code, "%s", why)
 	}

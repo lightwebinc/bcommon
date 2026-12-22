@@ -23,12 +23,19 @@ import (
 // one, and drops the sheets a reorg took.
 // Each CheckOn still hashes the sheet to run the carrier's script, so its
 // cost grows with the sheet; Verifier.MaxBytes bounds both.
+//
+// A sheet remembers the keys a carrier that passed on it derived from its
+// identity (the record key and the stamp key), so the next carrier of that
+// identity under the same derivation does not derive them again. A few
+// identities and derivations are remembered per sheet, and only from
+// carriers that passed. A stamp made out to a door is derived each time.
 type Sheet struct {
 	tx     *transaction.Transaction
 	id     chainhash.Hash
 	height uint32
 	root   chainhash.Hash
 	stamps []uint32
+	memo   memo
 }
 
 // ID is the sheet's txid.
@@ -211,5 +218,5 @@ func (v *Verifier) CheckOn(ctx context.Context, s *Sheet, carrierTx []byte, p Pr
 		return refuse(verify.RefusedDecode, "the carrier does not spend sheet %s", s.id)
 	}
 	in.SourceTransaction = s.tx
-	return v.check(ctx, tx, *tx.TxID(), s.tx, p, false, nil)
+	return v.check(ctx, tx, *tx.TxID(), s.tx, p, false, nil, &s.memo)
 }
