@@ -172,6 +172,9 @@ type Host struct {
 	overBudget  bool
 	rotateAfter time.Time
 	rotateWait  time.Duration
+	// The largest proven coin the pool held at the last Step: a larger one
+	// ends the waits after failures, which were most likely for want of it.
+	largest uint64
 
 	// The reclaim's: Step's and RetireAll's, one at a time.
 	rmu          sync.Mutex
@@ -431,6 +434,7 @@ func (h *Host) Step(ctx context.Context) {
 	if !h.recover(ctx) {
 		return
 	}
+	h.newCoin()
 	now := h.cfg.Now()
 	h.mu.Lock()
 	if now.Before(h.after) {
@@ -596,6 +600,27 @@ func minting(ctx context.Context, tr *producer.Trees) bool {
 	wctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
 	return tr.Wait(wctx) == context.DeadlineExceeded //nolint:errorlint // the value itself: see producer.Trees.Wait
+}
+
+// newCoin ends the waits after failures when the pool holds a proven coin
+// larger than any it held at the last Step: a coin funded, or one that
+// mined, while a mint waited for want of it is used at once.
+func (h *Host) newCoin() {
+	var big uint64
+	for _, o := range h.cfg.Home.Pool.Outputs() {
+		if !o.Unproven && o.Satoshis > big {
+			big = o.Satoshis
+		}
+	}
+	grew := big > h.largest
+	h.largest = big
+	if !grew {
+		return
+	}
+	h.rotateWait, h.rotateAfter = 0, time.Time{}
+	h.mu.Lock()
+	h.wait, h.after = 0, time.Time{}
+	h.mu.Unlock()
 }
 
 // fail holds off the next mint, longer each time, and logs a new failure

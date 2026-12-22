@@ -769,3 +769,35 @@ func TestUnprovenHeldIsComing(t *testing.T) {
 		t.Fatal("another sheet was started while one held was on its way")
 	}
 }
+
+// A proven coin larger than the pool held ends the waits after failures;
+// an unproven one, or none, leaves them (R225).
+func TestNewCoinEndsWait(t *testing.T) {
+	r := newRig(t)
+	h := r.host()
+	h.newCoin()
+	for range 6 {
+		h.fail(errors.New("no coin"))
+	}
+	h.rotateWait, h.rotateAfter = retryLast, r.clock.now().Add(retryLast)
+	waiting := func() bool { return h.wait > 0 && !h.after.IsZero() && h.rotateWait > 0 && !h.rotateAfter.IsZero() }
+	h.newCoin()
+	if !waiting() {
+		t.Fatal("waits ended with no new coin")
+	}
+	big := h.largest + 1000
+	if _, err := r.home.Pool.Add(bwallet.Output{TxID: strings.Repeat("ab", 32), Satoshis: big, Unproven: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.newCoin()
+	if !waiting() {
+		t.Fatal("waits ended for an unproven coin")
+	}
+	if _, err := r.home.Pool.Add(bwallet.Output{TxID: strings.Repeat("cd", 32), Satoshis: big}); err != nil {
+		t.Fatal(err)
+	}
+	h.newCoin()
+	if h.wait != 0 || !h.after.IsZero() || h.rotateWait != 0 || !h.rotateAfter.IsZero() {
+		t.Fatalf("waits kept after a new coin: %v %v %v %v", h.wait, h.after, h.rotateWait, h.rotateAfter)
+	}
+}
