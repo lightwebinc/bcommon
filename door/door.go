@@ -98,7 +98,8 @@ type Config struct {
 	// twice. Admit is called with the receiver's lock held, so its header
 	// source should answer the tip from memory.
 	Verifier *postage.Verifier
-	// Door is the door's identity key, D.
+	// Door is the door's identity key, D. A door of channels alone (no
+	// Verifier) may have none: its terms then name no door.
 	Door *ec.PublicKey
 	// Period is how long one stamp holds a topic; 0 is DefaultPeriod.
 	Period time.Duration
@@ -279,7 +280,7 @@ func New(cfg Config) (*Door, error) {
 	case cfg.Verifier != nil && cfg.Verifier.Policy.Seen == nil:
 		return nil, errors.New("door: a verifier with a record of stamps used (Policy.Seen) is required")
 	}
-	if cfg.Door == nil {
+	if cfg.Door == nil && cfg.Verifier != nil {
 		return nil, errors.New("door: the door's key is required")
 	}
 	if cfg.Hosts != nil && (cfg.Hosts.Policy.To != nil || cfg.Hosts.Policy.Seen == nil) {
@@ -329,7 +330,9 @@ func New(cfg Config) (*Door, error) {
 		owned: map[ownKey]ownHeld{}, ownedBy: map[string]int{},
 		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{},
 		waiting: map[chainhash.Hash][]waitingEvidence{}, waitingBy: map[string]int{}}
-	copy(d.door[:], cfg.Door.Compressed())
+	if cfg.Door != nil {
+		copy(d.door[:], cfg.Door.Compressed())
+	}
 	if cfg.Grants != "" {
 		gs, err := loadGrants(cfg.Grants, cfg.Now(), cfg.Period)
 		if err != nil {

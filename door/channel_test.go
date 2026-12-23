@@ -94,6 +94,13 @@ func TestChannelNew(t *testing.T) {
 	if _, err := door.New(door.Config{Door: dk, Channels: src}); err != nil {
 		t.Fatalf("a door of channels alone: %v", err)
 	}
+	d, err := door.New(door.Config{Channels: src})
+	if err != nil {
+		t.Fatalf("a door of channels alone, no key: %v", err)
+	}
+	if tm, _ := door.ParseTerms(d.Terms("")); tm.Door != ([33]byte{}) {
+		t.Fatal("terms name a door")
+	}
 }
 
 func TestChannelTerms(t *testing.T) {
