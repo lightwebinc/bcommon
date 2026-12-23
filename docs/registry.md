@@ -622,3 +622,12 @@ Every bcommon package that derives, tags or names takes the value from its
 caller; the library's own entries are those under [bcommon](#bcommon). Its
 test vectors use `[1, "vector sample"]` and the prefix `vx` (`vx` `0x01`,
 `vx` `0x02`); both are reserved for tests and no application may use them.
+
+## Outside registries
+
+Numbers an outside authority assigned, recorded here so that every
+repository reads one place.
+
+| Registry | Number | Holder | Use |
+|---|---|---|---|
+| IANA private enterprise numbers (`1.3.6.1.4.1`) | 68229 | Lightweb Inc. | vendor-specific fields in existing protocols; nothing uses it yet |
