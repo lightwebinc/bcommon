@@ -13,6 +13,11 @@
 // its header source, and the topic is held until the period ends, however
 // often it is refreshed. A withdrawal frees the topic, not the stamp.
 //
+// A sender may instead fund a payment channel with the hop (Config.Channels,
+// ProofChannel): a topic is then held while the hop's channel source vouches
+// that the channel is funded for the sender's key, asked again on every
+// refresh (channel.go).
+//
 // Under the owned-topic policy (Config.OwnedTopic) a bought topic must be
 // a provable topic (postage.TopicName) the sender owns: the sender hands
 // the door its ownership proof (ObjectTopic) before its first carrier for
@@ -167,6 +172,15 @@ type Config struct {
 	// sender over all its topics, so no sender fills the door; 0 is
 	// DefaultMaxSenderEvidence.
 	MaxSenderEvidence int
+	// Channels, when set, takes channel proofs (ProofChannel): a sender
+	// that funds a payment channel with this hop, answered by the hop's
+	// channel agent through this source. The terms carry ModeChannel. Nil
+	// takes none.
+	Channels ChannelSource
+	// ChannelMaxAge bounds how long a source's answer stands (the answer's
+	// own window, when shorter, is taken); 0 is DefaultChannelMaxAge. An
+	// older answer is refused for now (PROOF-UNKNOWN).
+	ChannelMaxAge time.Duration
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 }
@@ -231,6 +245,7 @@ type Door struct {
 	perKeyHost map[string]int
 	hostSheets int
 	grants     map[grantKey]grant
+	chanGrants map[grantKey]chanGrant // topics channels hold
 	pending    map[[32]byte]pending
 	owned      map[ownKey]ownHeld
 	ownedBy    map[string]int
@@ -254,10 +269,14 @@ type Door struct {
 
 // New is a door under cfg.
 func New(cfg Config) (*Door, error) {
-	if cfg.Verifier == nil || cfg.Verifier.Policy.To == nil {
+	switch {
+	case cfg.Verifier == nil && cfg.Channels == nil:
+		return nil, errors.New("door: a verifier whose stamps are made out to the door, or a channel source, is required")
+	case cfg.Verifier == nil && (cfg.Hosts != nil || cfg.OwnedTopic):
+		return nil, errors.New("door: host evidence and the owned-topic policy need a verifier")
+	case cfg.Verifier != nil && cfg.Verifier.Policy.To == nil:
 		return nil, errors.New("door: a verifier whose stamps are made out to the door is required")
-	}
-	if cfg.Verifier.Policy.Seen == nil {
+	case cfg.Verifier != nil && cfg.Verifier.Policy.Seen == nil:
 		return nil, errors.New("door: a verifier with a record of stamps used (Policy.Seen) is required")
 	}
 	if cfg.Door == nil {
@@ -299,10 +318,13 @@ func New(cfg Config) (*Door, error) {
 	if cfg.MaxTopicsTotal <= 0 {
 		cfg.MaxTopicsTotal = DefaultMaxTopicsTotal
 	}
+	if cfg.ChannelMaxAge <= 0 {
+		cfg.ChannelMaxAge = DefaultChannelMaxAge
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	d := &Door{cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
+	d := &Door{chanGrants: map[grantKey]chanGrant{}, cfg: cfg, profile: postage.InterestProfile(), sheets: map[chainhash.Hash]*heldSheet{},
 		perKey: map[string]int{}, perKeyHost: map[string]int{}, grants: map[grantKey]grant{}, pending: map[[32]byte]pending{},
 		owned: map[ownKey]ownHeld{}, ownedBy: map[string]int{},
 		evidence: map[evKey]map[string][32]byte{}, carriers: map[[32]byte]*hostEvidence{}, bySender: map[string]int{},
@@ -322,23 +344,29 @@ func New(cfg Config) (*Door, error) {
 	if t.Period == 0 {
 		t.Period = uint32(cfg.Period / time.Second) //nolint:gosec // a period in seconds
 	}
-	if t.Floor == 0 {
-		t.Floor = cfg.Verifier.Policy.MinValue
-	}
-	if t.MaxAge == 0 {
-		t.MaxAge = cfg.Verifier.Policy.MaxAge
-	}
 	if t.MaxObject == 0 {
 		t.MaxObject = DefaultMaxObject
 	}
-	t.Flags |= FlagMadeOut
+	if v := cfg.Verifier; v != nil {
+		if t.Floor == 0 {
+			t.Floor = v.Policy.MinValue
+		}
+		if t.MaxAge == 0 {
+			t.MaxAge = v.Policy.MaxAge
+		}
+		t.Flags |= FlagMadeOut
+		t.Accepts |= ModePostage
+	}
 	if cfg.OwnedTopic {
 		t.Flags |= FlagOwnedTopic
 	}
-	// A stamp buys a topic for the key that signed the message, so the
-	// door takes signed messages; it does not require them, because a
-	// topic inside the free bound needs neither.
-	t.Accepts |= ModeSigned | ModePostage
+	if cfg.Channels != nil {
+		t.Accepts |= ModeChannel
+	}
+	// A stamp or a channel admits a topic for the key that signed the
+	// message, so the door takes signed messages; it does not require
+	// them, because a topic inside the free bound needs neither.
+	t.Accepts |= ModeSigned
 	d.terms = t.Bytes()
 	return d, nil
 }
@@ -361,7 +389,7 @@ func (d *Door) Object(_ string, key []byte, kind byte, object []byte) Status {
 	if kind == ObjectTopic {
 		return d.ownTopic(key, object)
 	}
-	if kind != ObjectSheet {
+	if kind != ObjectSheet || d.cfg.Verifier == nil {
 		return StatusUnsupported
 	}
 	if len(key) == 0 {
@@ -453,6 +481,9 @@ func (d *Door) addLocked(s *postage.Sheet, k string, host bool, added time.Time)
 
 // ownTopic takes an ownership proof from the sender whose key is key.
 func (d *Door) ownTopic(key, object []byte) Status {
+	if d.cfg.Verifier == nil {
+		return StatusUnsupported
+	}
 	if len(key) != 33 {
 		return StatusProofRefused
 	}
@@ -585,7 +616,9 @@ func (d *Door) usedSheets(now time.Time) map[chainhash.Hash]bool {
 
 // Admit decides a topic the receiver's bound counts against the quota.
 // proof is the record's proof extension value (its kind, then the
-// carrier), or nil on a refresh. The carrier must name this topic, this
+// carrier or the channel id), or nil on a refresh. A channel proof
+// (ProofChannel) is answered by AdmitChannel, and a refresh of a topic a
+// channel holds asks after the channel again. The carrier must name this topic, this
 // door and the key that signed the message, on a stamp of a sheet the
 // door holds; an unsigned sender buys nothing. A carrier that names
 // anything else is refused before its stamp is checked, so the stamp is
@@ -609,9 +642,15 @@ func (d *Door) Admit(principal string, key []byte, topic [32]byte, proof []byte)
 		if held && g.key == string(key) {
 			return d.standing(g, now)
 		}
+		if st, ok := d.channelRefresh(gk, key); ok {
+			return st
+		}
 		return StatusProofRequired
 	}
-	if proof[0] != ProofCarrier {
+	if proof[0] == ProofChannel {
+		return d.admitChannel(gk, key, proof[1:])
+	}
+	if proof[0] != ProofCarrier || d.cfg.Verifier == nil {
 		return StatusUnsupported
 	}
 	if len(key) != 33 {
@@ -724,10 +763,11 @@ func (d *Door) standing(g grant, now time.Time) Status {
 	return StatusOK
 }
 
-// Live is how many topics stamps hold for the principal now: what the
-// receiver's quota adds to the slots granted by hand. A topic the sender
-// withdrew still counts until its period ends, as the stamp was bought for
-// the period; every topic past the quota still needs its own grant.
+// Live is how many topics stamps and channels hold for the principal now:
+// what the receiver's quota adds to the slots granted by hand. A topic the
+// sender withdrew still counts until its period ends, as the stamp was
+// bought for the period (a channel's, until its grant ends); every topic
+// past the quota still needs its own grant.
 func (d *Door) Live(principal string) int {
 	now := d.cfg.Now()
 	d.mu.Lock()
@@ -738,10 +778,11 @@ func (d *Door) Live(principal string) int {
 			n++
 		}
 	}
-	return n
+	return n + d.liveChannelTopics(principal, now)
 }
 
-// Expire drops the grants whose period has ended, the pending stamps whose
+// Expire drops the grants whose period has ended, the channel grants that
+// have ended, the pending stamps whose
 // period has ended, and the sheets no grant rests on that were handed over
 // longer ago than keep. A hop calls it now and then; Admit and Object drop
 // what they meet ended in any case.
@@ -761,6 +802,7 @@ func (d *Door) Expire(keep time.Duration) {
 		}
 	}
 	d.expireEvidence(now)
+	d.expireChannels(now)
 }
 
 func sha256d(b []byte) [32]byte {
