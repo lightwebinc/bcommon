@@ -336,6 +336,9 @@ var ErrRecheck = errors.New("door: the header source could not answer for every 
 // its sheet is mined again in most reorgs. The header source is asked
 // once per block, outside the door's lock.
 func (d *Door) Recheck(ctx context.Context) (int, error) {
+	if d.cfg.Verifier == nil {
+		return 0, nil // a door of channels alone holds no blocks
+	}
 	type block struct {
 		root   chainhash.Hash
 		height uint32
