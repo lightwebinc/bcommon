@@ -374,3 +374,24 @@ func TestAdmitChannelEndingBoundary(t *testing.T) {
 		t.Fatalf("at the end: %v", st)
 	}
 }
+
+// Ending is judged on the grant left after the period's cap, not on the
+// answer's age alone: with a period shorter than the answer stands, a grant
+// capped to the period that has less than half of its span left is ending
+// although the answer is not yet half its age.
+func TestAdmitChannelEndingAfterPeriodCap(t *testing.T) {
+	r := newChanRig(t, func(c *door.Config) { c.Period = 20 * time.Second; c.ChannelMaxAge = time.Hour })
+	payer := key(0x51).PubKey().Compressed()
+	ch := chanID(5)
+	at := r.clock
+	r.src.set(payer, ch, door.ChannelAnswer{State: door.ChannelFunded, At: at, Window: time.Hour})
+	if g, st := r.d.AdmitChannel("p", payer, ch); st != door.StatusOK || !g.Until.Equal(at.Add(20*time.Second)) {
+		t.Fatalf("fresh: %v %v", st, g.Until)
+	}
+	// 25 minutes on: the answer stands 35 more, but the grant is capped to
+	// 20 s of a 25 min 20 s span.
+	r.clock = at.Add(25 * time.Minute)
+	if g, st := r.d.AdmitChannel("p", payer, ch); st != door.StatusProofEnding || !g.Until.Equal(r.clock.Add(20*time.Second)) {
+		t.Fatalf("capped: %v %v", st, g.Until)
+	}
+}

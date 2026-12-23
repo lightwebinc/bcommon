@@ -122,10 +122,10 @@ type chanGrant struct {
 //
 // The answers: OK, funded, the grant ends when the source's answer stops
 // standing (its At plus its window, at most ChannelMaxAge and one period
-// ahead); PROOF-ENDING, admitted but no more than half the answer's
-// standing time is left (a source that has gone quiet: the stamp's renewal
-// window, Config.Renew, plays no part), or the channel is lapsed
-// (Grant.Slow); PROOF-REFUSED, no such
+// ahead); PROOF-ENDING, admitted but no more than half the grant is left,
+// measured from the answer's time to the grant's end after the period's
+// cap (a source that has gone quiet; the stamp's renewal window,
+// Config.Renew, plays no part), or the channel is lapsed (Grant.Slow); PROOF-REFUSED, no such
 // channel for this key, or a stopped one, or a key that is not 33 bytes;
 // PROOF-UNKNOWN, the source's answer is too old or made in the future, so
 // the door cannot decide now (refused, as every answer but OK and
@@ -167,8 +167,9 @@ func (d *Door) AdmitChannel(_ string, key []byte, channel [32]byte) (Grant, Stat
 		g.Slow = true
 		return g, StatusProofEnding
 	}
-	if 2*age >= stand {
-		// No more than half the answer's standing time is left.
+	if 2*g.Until.Sub(now) <= g.Until.Sub(a.At) {
+		// No more than half the grant is left: the grant as given, from
+		// the answer's time to its end after the period's cap.
 		return g, StatusProofEnding
 	}
 	return g, StatusOK
