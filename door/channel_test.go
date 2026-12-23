@@ -327,3 +327,50 @@ func TestChannelBesideStamp(t *testing.T) {
 		t.Fatalf("live %d, want 1", n)
 	}
 }
+
+// With every default, a funded channel whose answer is fresh is OK: the
+// stamp's renewal window (a tenth of an hour) is longer than an answer
+// stands (a minute) and plays no part.
+func TestAdmitChannelDefaults(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	src := &chanSource{fresh: now}
+	d, err := door.New(door.Config{Channels: src, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payer := key(0x51).PubKey().Compressed()
+	ch := chanID(3)
+	src.set(payer, ch, door.ChannelAnswer{State: door.ChannelFunded, At: now})
+	if g, st := d.AdmitChannel("p", payer, ch); st != door.StatusOK || !g.Until.Equal(now.Add(door.DefaultChannelMaxAge)) {
+		t.Fatalf("defaults: %v %v", st, g.Until)
+	}
+	if st := d.Admit("p", payer, topicOf(1), chanProof(ch)); st != door.StatusOK {
+		t.Fatalf("topic with defaults: %v", st)
+	}
+}
+
+// Ending begins once half the answer's standing time has passed: at half,
+// not a moment before.
+func TestAdmitChannelEndingBoundary(t *testing.T) {
+	r := newChanRig(t)
+	payer := key(0x51).PubKey().Compressed()
+	ch := chanID(4)
+	at := r.clock
+	r.src.set(payer, ch, door.ChannelAnswer{State: door.ChannelFunded, At: at, Window: 20 * time.Second})
+	r.clock = at.Add(10*time.Second - time.Nanosecond)
+	if _, st := r.d.AdmitChannel("p", payer, ch); st != door.StatusOK {
+		t.Fatalf("before half: %v", st)
+	}
+	r.clock = at.Add(10 * time.Second)
+	if _, st := r.d.AdmitChannel("p", payer, ch); st != door.StatusProofEnding {
+		t.Fatalf("at half: %v", st)
+	}
+	r.clock = at.Add(20*time.Second - time.Nanosecond)
+	if _, st := r.d.AdmitChannel("p", payer, ch); st != door.StatusProofEnding {
+		t.Fatalf("just before the end: %v", st)
+	}
+	r.clock = at.Add(20 * time.Second)
+	if _, st := r.d.AdmitChannel("p", payer, ch); st != door.StatusProofUnknown {
+		t.Fatalf("at the end: %v", st)
+	}
+}

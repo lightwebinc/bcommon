@@ -14,6 +14,11 @@ import (
 //
 // The key that signs the sender's messages is the channel's payer key: one
 // registration. A channel funded by another key admits nothing.
+//
+// A topic has no slow tier: a lapsed channel's topic is held, answered
+// PROOF-ENDING, until its source reports the channel stopped. Only a hop
+// that admits per sender (AdmitChannel, Grant.Slow) can serve a lapsed
+// sender below its full rate.
 
 // ProofChannel is the proof extension's kind 2: the id of a funded payment
 // channel with this hop, 32 bytes.
@@ -112,13 +117,15 @@ type chanGrant struct {
 
 // AdmitChannel asks the door's channel source whether channel is funded for
 // the sender whose key is key, and returns the grant it admits. A hop that
-// admits by sender rather than by topic (a router) asks it per sender; a
-// topic's Admit with a proof of kind ProofChannel asks it too.
+// admits per sender rather than per topic asks it per sender; a topic's
+// Admit with a proof of kind ProofChannel asks it too.
 //
 // The answers: OK, funded, the grant ends when the source's answer stops
 // standing (its At plus its window, at most ChannelMaxAge and one period
-// ahead); PROOF-ENDING, admitted but the grant ends within the renewal
-// window, or the channel is lapsed (Grant.Slow); PROOF-REFUSED, no such
+// ahead); PROOF-ENDING, admitted but no more than half the answer's
+// standing time is left (a source that has gone quiet: the stamp's renewal
+// window, Config.Renew, plays no part), or the channel is lapsed
+// (Grant.Slow); PROOF-REFUSED, no such
 // channel for this key, or a stopped one, or a key that is not 33 bytes;
 // PROOF-UNKNOWN, the source's answer is too old or made in the future, so
 // the door cannot decide now (refused, as every answer but OK and
@@ -160,7 +167,8 @@ func (d *Door) AdmitChannel(_ string, key []byte, channel [32]byte) (Grant, Stat
 		g.Slow = true
 		return g, StatusProofEnding
 	}
-	if g.Until.Sub(now) <= d.cfg.Renew {
+	if 2*age >= stand {
+		// No more than half the answer's standing time is left.
 		return g, StatusProofEnding
 	}
 	return g, StatusOK
