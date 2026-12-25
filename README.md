@@ -22,6 +22,8 @@ the SPV check a reader runs. An
 application supplies its own schema, derivation, tags and wallet profile as
 parameters; nothing here names one.
 
+![An application supplies its own parameters, and bcommon gives it the building blocks a producer publishes a committed record with and a reader checks it with](docs/figures/building-blocks.svg)
+
 One tag versions both the Go module and the TypeScript package; what a v0
 minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 
