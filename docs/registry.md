@@ -123,7 +123,7 @@ uses them; what each is for is the application's own.
 
 | Kind | Value |
 |---|---|
-| Protocol | `[1, "bgateway"]` |
+| Protocol | `[1, "ip gateway"]` |
 | Key ids | `flow`, `fund`, `batch`, `grants` |
 | Tags | `gw` `0x01`, `gw` `0x04` |
 | Record magic | `gwr` `0x01`, `gwr` `0x02`, `gwf` `0x01`, `gwt` `0x01`, `gwg` `0x01`, `gwo` `0x01` |
@@ -138,9 +138,9 @@ uses them; what each is for is the application's own.
 
 | Kind | Value |
 |---|---|
-| Protocol | `[2, "pay per flow"]` |
+| Protocol | `[2, "metered channel"]` |
 | Key ids | `<channel id> ...`: derived per channel, each starting with the channel's id |
-| `OP_RETURN` tag | `PPF`, version `0x02` |
+| Commitment token payload tag | `MCH`, version `0x03` |
 
 ### blogs
 
