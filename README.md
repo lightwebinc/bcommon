@@ -124,10 +124,10 @@ Its commands' flags are in [devkit/README.md](devkit/README.md).
 ## Install
 
 Go, pinned to an exact tag. Use the latest release, listed in
-[docs/versioning.md](docs/versioning.md); the examples below show v0.57.0:
+[docs/versioning.md](docs/versioning.md); the examples below show v0.69.0:
 
 ```bash
-go get github.com/lightwebinc/bcommon@v0.57.0
+go get github.com/lightwebinc/bcommon@v0.69.0
 ```
 
 TypeScript: the package is packed from the same tag and vendored, so the
@@ -135,7 +135,7 @@ application's lockfile pins its bytes, and the application supplies the
 `@bsv/sdk` peer at the exact version the package names:
 
 ```bash
-git clone --depth 1 --branch v0.57.0 https://github.com/lightwebinc/bcommon
+git clone --depth 1 --branch v0.69.0 https://github.com/lightwebinc/bcommon
 cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.57.0.tgz
 # in the application, with the tarball copied to vendor/
 npm install ./vendor/lightwebinc-bcommon-0.57.0.tgz @bsv/sdk@4.1.2
