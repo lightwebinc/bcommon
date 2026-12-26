@@ -11,7 +11,7 @@ const (
 	ModeOpen    byte = 1 << 0 // no credential
 	ModeSigned  byte = 1 << 1 // a signed message (BRC-223 signed mode)
 	ModePostage byte = 1 << 2 // a stamp per topic beyond the free bound
-	ModeChannel byte = 1 << 3 // a funded channel (reserved)
+	ModeChannel byte = 1 << 3 // a funded payment channel
 	FlagMadeOut byte = 1 << 0 // stamps must be made out to the door
 	// FlagOwnedTopic: a bought topic must be the sender's own provable
 	// topic, proven by an ObjectTopic before its first carrier.
