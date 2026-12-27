@@ -1,7 +1,7 @@
 // Package principal is a wallet's organization of one in borg: the
 // principal's root key and hall, its device key, the organization it
-// belongs to, and the sealed index of the units it publishes (1bsv-ops
-// docs/apps/borg/identity-root-design.md, sections 9 and 10).
+// belongs to, and the sealed index of the units it publishes
+// (docs/principal.md).
 //
 // Ensure derives the root key and the hall and returns: an application
 // never waits on a block or a host to start. Finding, minting, joining and

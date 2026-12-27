@@ -13,7 +13,7 @@ import (
 	"github.com/lightwebinc/bcommon/verify"
 )
 
-// Host evidence (1bsv-ops docs/design/service/host-stamps.md): a host that
+// Host evidence: a host that
 // wants a topic shows, with an open stamp, that it tied coin to the chain
 // for it. The door checks the carrier against a sheet it holds and keeps it
 // per sender, topic and host. Evidence buys nothing: whether a topic needs

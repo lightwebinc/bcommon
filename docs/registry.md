@@ -550,7 +550,7 @@ by `postage.ProveTopic`, never by `Check`: it pays for nothing.
 | Record magic | `tio` `0x01` | The ownership payload, version 1: 73 bytes, the magic then the sheet's txid as hashed (32), `n` (4, big-endian), the owner's identity (33). It names the sheet the carrier's stamp is on |
 
 Host stamps are topic interest's own too: a host's evidence that it tied
-coin to a topic it wants (1bsv-ops `docs/design/service/host-stamps.md`).
+coin to a topic it wants (packages `postage` and `hoststamp`).
 The stamp is made out to no door, so any hop checks it, with a `Verifier`
 whose `Policy.To` is nil; it buys nothing. **Provisional** until its first
 use.

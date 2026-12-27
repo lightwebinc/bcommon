@@ -16,7 +16,7 @@ import (
 	"github.com/lightwebinc/bcommon/verify"
 )
 
-// Host stamps (1bsv-ops docs/design/service/host-stamps.md): a host that
+// Host stamps: a host that
 // wants a topic delivered shows, with an open stamp, that it tied coin to
 // the chain for it. The stamp is made out to no door, so any hop on the
 // path checks it from headers. It is evidence, not a fee: it buys nothing
