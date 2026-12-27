@@ -136,9 +136,9 @@ application's lockfile pins its bytes, and the application supplies the
 
 ```bash
 git clone --depth 1 --branch v0.69.0 https://github.com/lightwebinc/bcommon
-cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.57.0.tgz
+cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.69.0.tgz
 # in the application, with the tarball copied to vendor/
-npm install ./vendor/lightwebinc-bcommon-0.57.0.tgz @bsv/sdk@4.1.2
+npm install ./vendor/lightwebinc-bcommon-0.69.0.tgz @bsv/sdk@4.1.2
 ```
 
 ## Usage
@@ -207,9 +207,12 @@ in-process test chain.
 ## Documentation
 
 - [Architecture](docs/architecture.md): the package layers and import graph, what each package owns, the parse-and-guard rule, application-supplied constants, and the Go and TypeScript twins
-- [Configuration](docs/configuration.md): every caller-supplied parameter and option struct, the defaults, and the values frozen once used on chain
+- [Configuration](docs/configuration.md): the caller-supplied parameters and option structs, the defaults, and the values frozen once used on chain
+- [Host module](docs/host-module.md): what a host module built on the library serves, and the settings an operator gives it
 - [Examples](docs/examples.md): funding a wallet on mainnet or testnet, then task-by-task how-to backed by compiled example tests
 - [Registry](docs/registry.md): the derivation protocols, tags, record magic, topics and baskets that applications built on bcommon have chosen, so that no two collide
+- [Bindings](docs/bindings.md), [context keys](docs/context-keys.md) and [principal](docs/principal.md): the text form a service under a domain name is bound in, the key derived for one context and a wallet's organization of one
+- [devchain](docs/devchain.md): the local stand-in chain, its routes and its headers
 - [Vectors](docs/vectors.md): the tests compare the library's output byte for byte with vectors from an independent generator
 - [Dependencies](docs/dependencies.md): the one direct dependency and why its version is exact
 - [Versioning](docs/versioning.md): exact tags, one tag for both languages, and what a v0 minor may change

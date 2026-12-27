@@ -1,6 +1,6 @@
 # Architecture
 
-bcommon is a library, not a service: forty Go packages under one module,
+bcommon is a library, not a service: one Go module of small packages,
 one TypeScript package, and no process of its own. Each package owns one part of what an
 overlay application does when it publishes a committed record and when a
 reader checks one, and none of them names an application. This page covers
@@ -67,6 +67,7 @@ beside the standard library and, where noted, go-sdk.
 | 0 | `testchain` | none | yes |
 | 0 | `module` | none | yes |
 | 0 | `interestsig` | none | yes |
+| 0 | `binding` | none | no |
 | 1 | `jsonwallet` | `wirewallet` | yes |
 | 1 | `walletgate` | `wirewallet` | yes |
 | 1 | `store` | `cbor`, `commit` | no |
@@ -74,7 +75,7 @@ beside the standard library and, where noted, go-sdk.
 | 1 | `knownkeys` | `guard` | no |
 | 1 | `denylist` | `guard` | no |
 | 1 | `pushdrop` | `guard` | yes |
-| 1 | `nodeapi` | `guard` | yes |
+| 1 | `nodeapi` | `guard`, `headers` | yes |
 | 1 | `feepolicy` | `mint` | no |
 | 1 | `lookup` | `hostset` | no |
 | 2 | `carrier` | `guard`, `mint`, `pushdrop` | yes |
@@ -91,14 +92,18 @@ beside the standard library and, where noted, go-sdk.
 | 3 | `verify` | `carrier`, `guard` | yes |
 | 3 | `acceptance` | `chainview`, `nodeapi`, `publish` | yes |
 | 4 | `bwallet` | `funding`, `guard`, `nodeapi`, `pushdrop` | yes |
+| 4 | `postage` | `carrier`, `guard`, `pushdrop`, `verify` | yes |
+| 5 | `door` | `postage`, `verify` | yes |
+| 5 | `chaincfg` | `bwallet`, `feepolicy`, `headers`, `mint`, `nodeapi`, `publish` | yes |
 | 5 | `race` | `bwallet`, `mint` | yes |
 | 5 | `contextkey` | `bwallet` | yes |
 | 6 | `principal` | `contextkey` | yes |
 | 3 | `boxrec` | `carrier`, `cbor`, `guard`, `pushdrop`, `record` | yes |
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
+| 6 | `hoststamp` | `bwallet`, `carrier`, `funding`, `guard`, `mint`, `nodeapi`, `postage`, `producer`, `publish`, `unicast` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
-| 7 | `walletfund` | `bwallet`, `guard`, `nodeapi`, `purse` | yes |
+| 7 | `walletfund` | `bwallet`, `guard`, `headers`, `nodeapi`, `purse` | yes |
 | 8 | `payeecmd` | `payee` | no |
 | 8 | `termsroute` | `acceptance`, `guard`, `module`, `nodeapi`, `payee`, `publish` | yes |
 
@@ -108,7 +113,12 @@ Every edge inside the module:
   termsroute ▶ acceptance, guard, module, nodeapi, payee, publish
   payeecmd ──▶ payee
   payee    ──▶ purse, guard, termsafe
-  walletfund ▶ purse, bwallet, guard, nodeapi
+  walletfund ▶ purse, bwallet, guard, headers, nodeapi
+  hoststamp ─▶ bwallet, carrier, funding, guard, mint, nodeapi, postage,
+               producer, publish, unicast
+  chaincfg ──▶ bwallet, feepolicy, headers, mint, nodeapi, publish
+  door     ──▶ postage, verify
+  postage  ──▶ carrier, guard, pushdrop, verify
   purse    ──▶ producer, bwallet, chainview, funding, guard, mint, nodeapi,
                publish, termsafe
   producer ──▶ bwallet, chaintoken, funding, guard, mint, nodeapi, publish
@@ -122,7 +132,7 @@ Every edge inside the module:
   verify   ──▶ guard
   carrier  ──▶ guard, mint
   bwallet  ──▶ pushdrop
-  bwallet  ──▶ nodeapi ──▶ guard
+  bwallet  ──▶ nodeapi ──▶ guard, headers
   bwallet  ──▶ guard
   bwallet  ──▶ funding
   feepolicy ─▶ mint

@@ -49,7 +49,7 @@ Before v1.0.0:
 - A **patch** version (v0.1.0 to v0.1.1) fixes defects and adds tests or
   documentation without changing exported API.
 
-The same holds for the TypeScript package's exports, from both of its
+The same holds for the TypeScript package's exports, from each of its
 entry points.
 
 Output bytes are a different matter from API. A change to the bytes a
