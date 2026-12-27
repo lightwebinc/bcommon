@@ -2,10 +2,15 @@
 
 bcommon is a library. It has no configuration file, reads no environment
 variables and keeps no state of its own; everything it needs arrives as a
-parameter from the application that imports it. This page lists every
-parameter and option struct a caller supplies, the default each one takes
-when left at its zero value, and which values are frozen once an application
-has used them on chain.
+parameter from the application that imports it. This page lists the
+parameters and option structs a caller supplies to the packages named in
+its headings, the default each one takes when left at its zero value, and
+which values are frozen once an application has used them on chain. A
+package with no heading here states its options and defaults in its package
+documentation (`go doc github.com/lightwebinc/bcommon/<package>`). Three
+packages have pages of their own: `binding` ([bindings.md](bindings.md)),
+`contextkey` ([context-keys.md](context-keys.md)) and `principal`
+([principal.md](principal.md)).
 
 Two rules run through all of it:
 

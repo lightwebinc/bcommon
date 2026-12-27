@@ -3,9 +3,9 @@
 // the members of one epoch can open.
 //
 // A borg group record carries, for each epoch, a public receiving key R
-// whose private half d members derive from the epoch key (borg R27, borg
+// whose private half d members derive from the epoch key (borg
 // docs/spec.md, borgrec.ReceivingKey). This package is the envelope that
-// seals to R. It is the one shared by every application (tracker R138):
+// seals to R. It is the one shared by every application:
 // borg names no envelope, and an application that seals to a group uses
 // this one.
 //

@@ -94,7 +94,7 @@ func TestFees(t *testing.T) {
 	}
 }
 
-// R203: a source that serves header fields is held to the configuration's
+// A source that serves header fields is held to the configuration's
 // network, not the mainnet its kind implies, so a regtest or testnet chain
 // does not meet the mainnet proof-of-work floor. A bridge's /v1 checks each
 // header against its own target and carries no network; WhatsOnChain names

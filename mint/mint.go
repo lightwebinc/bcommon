@@ -76,8 +76,8 @@ var DefaultFees = Fees{Rate: Rate{Sats: 100, Bytes: 1000}, Floor: 100, Dust: 100
 // kept. A 225-byte payment pays 23 satoshis.
 var NetworkFees = Fees{Rate: Rate{Sats: 100, Bytes: 1000}, Floor: 1, Dust: 1}
 
-// PoolFees is the network's rate for an application's own pool, as the
-// owner ruled it (O26, 2026-12-06): no padding (a floor of one satoshi, so
+// PoolFees is the network's rate for an application's own pool: no
+// padding (a floor of one satoshi, so
 // a 191-byte payment pays 20 satoshis, not 100), change of 15 satoshis or
 // more kept, and the rate capped at the network's (1x). Change under 15
 // costs about as much to spend as it holds, so it goes to the fee.

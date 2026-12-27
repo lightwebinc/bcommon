@@ -40,7 +40,7 @@ minor or patch may change is in [docs/versioning.md](docs/versioning.md).
 | `carrier` | An unmineable carrier transaction that commits a payload, and the funding lock, decode and sweep it spends from |
 | `chaintoken` | The BEEF a host admits a mined chain token, an unmined carrier and a mined sweep in, read exactly as declared on the wire and held to exactly what the object needs, and a token output held to its key |
 | `keyed` | The content key of BRC-369 keyed content, its symmetric key and commitment, the check on an unwrapped key, BRC-2's symmetric form, one BRC-369 segment, and a content key's wrap under a group epoch with the application's domain string |
-| `groupseal` | The envelope that seals a key to a borg group's receiving key (tracker R138): ECIES over secp256k1 with the ephemeral key's x carried, bound to the hall, organization, group and epoch; a 32-byte key seals to 80 bytes, the size of a wrap to a person. Version 1 is frozen (first published by beefcat v0.8.0): a change is a new version |
+| `groupseal` | The envelope that seals a key to a borg group's receiving key: ECIES over secp256k1 with the ephemeral key's x carried, bound to the hall, organization, group and epoch; a 32-byte key seals to 80 bytes, the size of a wrap to a person. Version 1 is frozen (first published by beefcat v0.8.0): a change is a new version |
 | `mint` | Builders for a state transition, a funding tree of at most 1023 funding outputs, a payment and a spend of outputs the caller holds, with a fee loop that signs to measure the size and rebuilds at an exact integer rate (satoshis per bytes, as miners publish it) until the fee covers it |
 | `feepolicy` | Where the fee rate comes from: a static policy, or a broadcaster's published `/v1/policy`, cached and held to minimum and maximum rates |
 | `funding` | Funding-tree state kept between runs, and the BEEF kept for transactions spent before they mine |
@@ -136,9 +136,9 @@ application's lockfile pins its bytes, and the application supplies the
 
 ```bash
 git clone --depth 1 --branch v0.69.0 https://github.com/lightwebinc/bcommon
-cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.57.0.tgz
+cd bcommon/ts && npm ci && npm pack    # writes lightwebinc-bcommon-0.69.0.tgz
 # in the application, with the tarball copied to vendor/
-npm install ./vendor/lightwebinc-bcommon-0.57.0.tgz @bsv/sdk@4.1.2
+npm install ./vendor/lightwebinc-bcommon-0.69.0.tgz @bsv/sdk@4.1.2
 ```
 
 ## Usage
@@ -207,9 +207,12 @@ in-process test chain.
 ## Documentation
 
 - [Architecture](docs/architecture.md): the package layers and import graph, what each package owns, the parse-and-guard rule, application-supplied constants, and the Go and TypeScript twins
-- [Configuration](docs/configuration.md): every caller-supplied parameter and option struct, the defaults, and the values frozen once used on chain
+- [Configuration](docs/configuration.md): the caller-supplied parameters and option structs, the defaults, and the values frozen once used on chain
+- [Host module](docs/host-module.md): what a host module built on the library serves, and the settings an operator gives it
 - [Examples](docs/examples.md): funding a wallet on mainnet or testnet, then task-by-task how-to backed by compiled example tests
 - [Registry](docs/registry.md): the derivation protocols, tags, record magic, topics and baskets that applications built on bcommon have chosen, so that no two collide
+- [Bindings](docs/bindings.md), [context keys](docs/context-keys.md) and [principal](docs/principal.md): the text form a service under a domain name is bound in, the key derived for one context and a wallet's organization of one
+- [devchain](docs/devchain.md): the local stand-in chain, its routes and its headers
 - [Vectors](docs/vectors.md): the tests compare the library's output byte for byte with vectors from an independent generator
 - [Dependencies](docs/dependencies.md): the one direct dependency and why its version is exact
 - [Versioning](docs/versioning.md): exact tags, one tag for both languages, and what a v0 minor may change

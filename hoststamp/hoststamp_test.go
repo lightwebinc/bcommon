@@ -771,7 +771,7 @@ func TestUnprovenHeldIsComing(t *testing.T) {
 }
 
 // A proven coin the pool never held ends the waits after failures; an
-// unproven one, none, or a coin taken and handed back leaves them (R225).
+// unproven one, none, or a coin taken and handed back leaves them.
 func TestNewCoinEndsWait(t *testing.T) {
 	r := newRig(t)
 	h := r.host()
