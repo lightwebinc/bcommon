@@ -282,7 +282,7 @@ rather than by one of them.
 | Tag prefix | `az` | Held by the library for the records it defines itself; no application assigns under it |
 | Protocol | `[2, "bstack context key"]`, key id `1` | The wallet HMAC (counterparty self) a context key is made from (`contextkey`, [context-keys.md](context-keys.md)): one key for each context of a principal, tied to the others by the wallet alone |
 | Domain string | `bstack context key v1` and a line feed | Begins the data of that HMAC; the context's label follows it |
-| Domain string | `bcommon group seal v1` | HKDF info prefix of the group sealing envelope (`groupseal`, tracker R138): a key sealed to a borg group's receiving key. The rest of the info is `len(hall) \|\| hall \|\| origin \|\| group \|\| epoch`, the salt the ephemeral x and the receiving key. No protocol id or key id: the envelope uses no wallet derivation. Frozen: beefcat v0.8.0 first published envelopes (its group wraps), so a change is a new envelope version under a new domain string |
+| Domain string | `bcommon group seal v1` | HKDF info prefix of the group sealing envelope (`groupseal`): a key sealed to a borg group's receiving key. The rest of the info is `len(hall) \|\| hall \|\| origin \|\| group \|\| epoch`, the salt the ephemeral x and the receiving key. No protocol id or key id: the envelope uses no wallet derivation. Frozen: beefcat v0.8.0 first published envelopes (its group wraps), so a change is a new envelope version under a new domain string |
 | Domain string | `bcommon group seal v1 ephemeral` | HKDF info prefix of `groupseal.Seal`'s hedged ephemeral scalar (ikm fresh random bytes and the plaintext, salt the receiving key, info this, a counter byte, the context info and the aad). Local to a sealer: no opener computes it, so it may change without a new envelope version |
 
 A decision receipt is the record of an evaluation, never an authority: it
@@ -466,7 +466,7 @@ them is the first three bytes of the record magics `bwa`, `bwo`, `bws` and
 
 bweb owns the `tm_bweb_` topic namespace. **A recorded departure from the
 topic rule:** a site's topic is 64 characters and carries hex digits, where
-BRC-87 allows letters and 50. The owner ruled it on 2026-11-27: one topic
+BRC-87 allows letters and 50. The rule for bweb, set on 2026-11-27, is one topic
 per site, named by 224 bits of the site id, at the longest name the plane's
 object format carries. A host that enforces BRC-87's form refuses these
 names; overlay-engine does not.

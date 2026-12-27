@@ -51,7 +51,7 @@ func (r *rig) hostSheet(w wallet.Interface, id byte, n int, height uint32) (*tra
 }
 
 // hostSats is a host stamp's face value: under the door's floor of 100 in
-// the R218 tests (cheapHosts), so only the host policy admits the sheet.
+// the cheapHosts tests, so only the host policy admits the sheet.
 var hostSats uint64 = 500
 
 // cheapHosts sets the host policy's floor to 1 and mints host stamps of 10
@@ -525,7 +525,7 @@ func TestEvidenceWaitingForgotten(t *testing.T) {
 
 // Host sheets are held in a pool of their own: however many come, a
 // buyer's sheet stays held, and a full host pool whose sheets all hold
-// evidence refuses for now (R218).
+// evidence refuses for now.
 func TestHostSheetsApart(t *testing.T) {
 	r := newRig(t, 0, withHosts, cheapHosts(t), func(c *door.Config) {
 		c.MaxSheetsTotal, c.MaxHostSheetsTotal = 1, 2

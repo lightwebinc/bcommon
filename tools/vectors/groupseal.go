@@ -14,7 +14,7 @@ import (
 )
 
 // groupSealDomain is the registry's HKDF info prefix for the group sealing
-// envelope (tracker R138).
+// envelope.
 const groupSealDomain = "bcommon group seal v1"
 
 type groupSealContext struct {

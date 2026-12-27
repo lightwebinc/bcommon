@@ -7,10 +7,10 @@ parameters and option structs a caller supplies to the packages named in
 its headings, the default each one takes when left at its zero value, and
 which values are frozen once an application has used them on chain. A
 package with no heading here states its options and defaults in its package
-documentation (`go doc github.com/lightwebinc/bcommon/<package>`); `binding`,
-`contextkey` and `principal` also have pages of their own:
-[bindings.md](bindings.md), [context-keys.md](context-keys.md) and
-[principal.md](principal.md).
+documentation (`go doc github.com/lightwebinc/bcommon/<package>`). Three
+packages have pages of their own: `binding` ([bindings.md](bindings.md)),
+`contextkey` ([context-keys.md](context-keys.md)) and `principal`
+([principal.md](principal.md)).
 
 Two rules run through all of it:
 
