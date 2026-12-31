@@ -56,6 +56,7 @@ type postageVector struct {
 	Cases             []postageCase  `json:"cases"`
 	Sheets            []sheetCase    `json:"sheets"`
 	OnSheets          []onSheetCase  `json:"onSheets"`
+	Claims            []bareCase     `json:"claims"`
 	Interest          interestSpec   `json:"interest"`
 }
 
@@ -144,6 +145,26 @@ type onSheetCase struct {
 	CarrierHex string        `json:"carrierHex"`
 	Code       string        `json:"code"`
 	Stamp      *postageStamp `json:"stamp,omitempty"`
+}
+
+// bareCase is a raw carrier judged with no sheet: whether the identity it
+// names signed it over a stamp of its value and that identity's lock.
+type bareCase struct {
+	Name       string     `json:"name"`
+	Profile    string     `json:"profile,omitempty"`
+	CarrierHex string     `json:"carrierHex"`
+	Code       string     `json:"code"`
+	Claim      *bareClaim `json:"claim,omitempty"`
+}
+
+type bareClaim struct {
+	MinterHex  string `json:"minterHex"`
+	SheetTxid  string `json:"sheetTxid"`
+	Vout       uint32 `json:"vout"`
+	Value      uint64 `json:"value"`
+	LockHex    string `json:"lockHex"`
+	PayloadHex string `json:"payloadHex"`
+	Carrier    string `json:"carrier"`
 }
 
 // interestSpec is the topic interest profile as the generator builds it.
@@ -594,10 +615,13 @@ func postages() (*postageVector, *topicVector, *hostVector, error) {
 		{"older than the door allows", "open", 9, postagePolicy{MaxAge: 9}, "REFUSED-STALE", false, "open", nil},
 		{"not deep enough", "open", 9, postagePolicy{MinConf: 12}, "REFUSED-STALE", false, "open", nil},
 	}
+	built := map[string]*transaction.Transaction{}
 	for _, c := range cases {
-		if _, err := one(c.name, c.kind, c.step, c.pol, c.code, c.atLeast, c.stamp, c.edit); err != nil {
+		tx, err := one(c.name, c.kind, c.step, c.pol, c.code, c.atLeast, c.stamp, c.edit)
+		if err != nil {
 			return nil, nil, nil, err
 		}
+		built[c.name] = tx
 	}
 
 	// Cases built from a carrier's own id, or from bytes no honest builder
@@ -943,6 +967,56 @@ func postages() (*postageVector, *topicVector, *hostVector, error) {
 			Policy:     postagePolicy{Seen: &postageSeen{Floor: postageSheetHeight + 1, Entries: []postageSeenEntry{}}},
 			CarrierHex: used.Hex(), Code: "REFUSED-STALE"},
 	}...)
+
+	// Raw carriers with no sheet at all. A fault in the carrier itself keeps
+	// its code; a fault only the sheet shows (another key, another tag, a fee)
+	// is a signature over another stamp than the one the identity derives.
+	// What the sheet alone decides is not seen: the lone sheet's carrier and
+	// one under any door's floor pass.
+	repointed, err := transaction.NewTransactionFromBytes(used.Bytes())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	repointed.Inputs[0].SourceTXID = k.lone.TxID()
+	proven := func(tx *transaction.Transaction, sheet *transaction.Transaction, vout uint32) *bareClaim {
+		o := sheet.Outputs[vout]
+		return &bareClaim{MinterHex: hex.EncodeToString(minter.PubKey().Compressed()), SheetTxid: sheet.TxID().String(), Vout: vout,
+			Value: o.Satoshis, LockHex: hex.EncodeToString(*o.LockingScript),
+			PayloadHex: hex.EncodeToString(pushdrop.Decode(tx.Outputs[0].LockingScript).Fields[0]), Carrier: tx.TxID().String()}
+	}
+	v.Claims = []bareCase{
+		{Name: "pass with no sheet", CarrierHex: used.Hex(), Code: "VERIFIED", Claim: proven(used, k.sheet, vo["open"])},
+		{Name: "pass: the sheet is in a block no header source holds", CarrierHex: loneCarrier.Hex(), Code: "VERIFIED",
+			Claim: proven(loneCarrier, k.lone, vo["open"])},
+		{Name: "pass: a stamp of one satoshi", CarrierHex: built["low face value"].Hex(), Code: "VERIFIED",
+			Claim: proven(built["low face value"], k.sheet, vo["low"])},
+	}
+	for _, c := range []struct{ name, code string }{
+		{"two outputs", "REFUSED-DECODE"},
+		{"no record", "REFUSED-DECODE"},
+		{"lock time later than the standard's", "REFUSED-MINEABLE"},
+		{"sequence not zero", "REFUSED-MINEABLE"},
+		{"a second push after the signature", "REFUSED-UNLOCKING"},
+		{"high S", "REFUSED-UNLOCKING"},
+		{"payload version 2", "REFUSED-DECODE"},
+		{"identity is not a compressed key", "REFUSED-DECODE"},
+		{"record under another key id", "REFUSED-KEY-DERIVE"},
+		{"payload names another identity", "REFUSED-KEY-DERIVE"},
+		{"signature over other bytes", "REFUSED-SIG"},
+		{"fee not zero", "REFUSED-SIG"},
+		{"another profile's tag", "REFUSED-SIG"},
+		{"stamp under another key id", "REFUSED-SIG"},
+		{"stamp made out where none is asked for", "REFUSED-SIG"},
+		{"input does not satisfy the stamp", "REFUSED-SIG"},
+	} {
+		v.Claims = append(v.Claims, bareCase{Name: c.name, CarrierHex: built[c.name].Hex(), Code: c.code})
+	}
+	v.Claims = append(v.Claims,
+		bareCase{Name: "one bit of the signature flipped", CarrierHex: forged.Hex(), Code: "REFUSED-SIG"},
+		bareCase{Name: "moved to another sheet", CarrierHex: repointed.Hex(), Code: "REFUSED-SIG"},
+		bareCase{Name: "moved to another output", CarrierHex: missing.Hex(), Code: "REFUSED-SIG"},
+		bareCase{Name: "interest: made out to a door", Profile: "interest", CarrierHex: tiGood.Hex(), Code: "REFUSED-SIG"},
+	)
 
 	tv, sheet2, err := topics(topicKit{ctx: ctx, k: k, proto: tiProto, tag: tiTag, sheet: tiSheet, height: tiHeight, stampKeyID: tiKeyID,
 		door: door, away: away, interest: tiGood, pay: pay, payer: payer, blocks: append([]postageBlock(nil), v.Blocks...)})

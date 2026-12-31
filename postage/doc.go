@@ -33,6 +33,14 @@
 // so whatever a liar can get wrong cheaply is refused before it costs the
 // door a lookup.
 //
+// A door that holds sheets (AddSheet) checks a carrier on one with CheckOn.
+// When a carrier's sheet is not at hand, CheckClaim proves the rest: steps 2
+// to 6 and the carrier's own script, on the stamp rebuilt from what the
+// carrier says. It proves who made the carrier, so a door keeps nothing for
+// an identity that was only named. It is not a stamp: nothing says yet that
+// the sheet exists. A carrier read from a topic is parsed once (ParseObject)
+// and judged as parsed (CheckObjectClaim, CheckObjectOn).
+//
 // The profile is the application's and is frozen at its first mint
 // (docs/registry.md); the policy is the door's own, and two doors may
 // differ. The vectors are testdata/vectors/postage-v1.json, written by

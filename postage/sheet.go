@@ -1,6 +1,7 @@
 package postage
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -53,6 +54,22 @@ func (s *Sheet) Height() uint32 { return s.height }
 // above the door's floor, in output order. Whose they are is known only
 // when a carrier names its minter.
 func (s *Sheet) Stamps() []uint32 { return append([]uint32(nil), s.stamps...) }
+
+// Output is the sheet's output vout, its value and a copy of its locking
+// script, so a door that keeps what a claim said of the stamp (Claim) can
+// hold the sheet to it.
+func (s *Sheet) Output(vout uint32) (satoshis uint64, lock []byte, ok bool) {
+	if uint64(vout) >= uint64(len(s.tx.Outputs)) || s.tx.Outputs[vout] == nil || s.tx.Outputs[vout].LockingScript == nil {
+		return 0, nil, false
+	}
+	o := s.tx.Outputs[vout]
+	return o.Satoshis, bytes.Clone(*o.LockingScript), true
+}
+
+// Proof is the sheet as AddSheet takes it: Atomic BEEF with its Merkle
+// path. A door that keeps its sheets across a restart writes it, and hands
+// it to AddSheet again, which checks everything afresh.
+func (s *Sheet) Proof() ([]byte, error) { return s.tx.AtomicBEEF(false) }
 
 func refuseSheet(c verify.Code, format string, args ...any) (*Sheet, verify.Code, string) {
 	return nil, c, fmt.Sprintf(format, args...)
@@ -208,6 +225,12 @@ func (v *Verifier) CheckOn(ctx context.Context, s *Sheet, carrierTx []byte, p Pr
 	if err != nil {
 		return refuse(verify.RefusedDecode, "the carrier does not parse: %v", err)
 	}
+	return v.onSheet(ctx, s, tx, *tx.TxID(), p)
+}
+
+// onSheet checks a carrier this package parsed, and may change, on a held
+// sheet.
+func (v *Verifier) onSheet(ctx context.Context, s *Sheet, tx *transaction.Transaction, txid chainhash.Hash, p Profile) (*Stamp, verify.Code, string) {
 	if len(tx.Inputs) != 1 || tx.Inputs[0] == nil {
 		return refuse(verify.RefusedDecode, "the carrier has %d inputs, not one", len(tx.Inputs))
 	}
@@ -219,5 +242,5 @@ func (v *Verifier) CheckOn(ctx context.Context, s *Sheet, carrierTx []byte, p Pr
 		return refuse(verify.RefusedDecode, "the carrier does not spend sheet %s", s.id)
 	}
 	in.SourceTransaction = s.tx
-	return v.check(ctx, tx, *tx.TxID(), s.tx, p, false, nil, &s.memo)
+	return v.check(ctx, tx, txid, s.tx, p, false, nil, &s.memo)
 }

@@ -277,57 +277,12 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 	if tx.Outputs[0] == nil || tx.Outputs[0].Satoshis != stampOut.Satoshis {
 		return refuse(verify.RefusedDecode, "the carrier's fee is not zero: its record must hold the stamp's whole value")
 	}
-	car, err := carrier.Decode(tx, p.Classify)
-	if err != nil {
-		return refuse(verify.RefusedDecode, "not a carrier of this profile: %v", err)
+	// The record's own shape, and steps 2 to 5.
+	j, code, why := p.judge(tx, m)
+	if code != "" {
+		return refuse(code, "%s", why)
 	}
-
-	// 2. It cannot be mined.
-	seq := in.SequenceNumber
-	if p.AtLeast {
-		if tx.LockTime < carrier.LockTime || seq == transaction.MaxTxInSequenceNum {
-			return refuse(verify.RefusedMineable, "lock time %d, sequence %d: the carrier could be mined", tx.LockTime, seq)
-		}
-	} else if tx.LockTime != carrier.LockTime || seq != carrier.Sequence {
-		return refuse(verify.RefusedMineable, "lock time %d, sequence %d: a carrier has lock time %d and sequence %d exactly",
-			tx.LockTime, seq, carrier.LockTime, carrier.Sequence)
-	}
-
-	// 3. One canonical signature.
-	if err := carrier.CheckUnlocking(tx); err != nil {
-		return refuse(verify.RefusedUnlocking, "%v", err)
-	}
-
-	// 4. The payload's rules.
-	if err := p.Carrier.ValidatePayload(car.Payload); err != nil {
-		return refuse(verify.RefusedDecode, "the payload breaks the profile's rules: %v", err)
-	}
-
-	// 5. The record is the identity's, and signed by it.
-	idBytes, err := p.IdentityOf(car.Payload)
-	if err != nil {
-		return refuse(verify.RefusedDecode, "the payload names no identity: %v", err)
-	}
-	// A held sheet remembers what a carrier that passed on it derived
-	// (memo): the same identity under the same derivation gives the same
-	// keys, so they are not derived again.
-	recK, recMemo := memoKeyOf(idBytes, p.Carrier.Derivation)
-	identity, recordKey := m.record(recK, recMemo)
-	if identity == nil {
-		if identity, err = guard.ParsePubKey(idBytes); err != nil {
-			return refuse(verify.RefusedDecode, "the identity the payload names does not parse: %v", err)
-		}
-		if recordKey, err = p.Carrier.Derivation.ExpectedLockingKey(identity); err != nil {
-			return refuse(verify.Error, "the profile's record derivation: %v", err)
-		}
-	}
-	if !recordKey.IsEqual(car.LockingKey) {
-		return refuse(verify.RefusedKeyDerive, "the record is not locked to the key the named identity derives")
-	}
-	sig, err := ec.ParseDERSignature(car.Signature)
-	if err != nil || !sig.Verify(sdkhash.Sha256(car.Payload), car.LockingKey) {
-		return refuse(verify.RefusedSig, "the signature over the payload does not verify")
-	}
+	car, identity := j.car, j.identity
 
 	// 6. The stamp is the profile's and the same identity's.
 	stampKey, ok := carrier.DecodeFunding(stampOut.LockingScript, p.Carrier.FundingTag)
@@ -353,13 +308,9 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 		}
 		return s, verify.Verified, ""
 	}
-	fd := p.Carrier.FundingDerivation()
-	if p.StampKeyID != nil {
-		id, err := p.StampKeyID(car.Payload)
-		if err != nil {
-			return refuse(verify.RefusedDecode, "the payload names no stamp key id: %v", err)
-		}
-		fd.KeyID = id
+	fd, code, why := p.stampDerivation(car.Payload)
+	if code != "" {
+		return refuse(code, "%s", why)
 	}
 	madeOut := v.Policy.To != nil
 	// The key of a stamp made out to a door is the door's to derive and is
@@ -372,6 +323,7 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 	// A door that requires stamps made out to it can derive only that key:
 	// any other stamp, the minter's open one included, is REFUSED-UNBOUND.
 	if madeOut {
+		var err error
 		if want, err = v.Policy.To(ctx, fd, identity); err != nil {
 			return refuse(verify.Error, "the door could not derive the key of a stamp made out to it: %v", err)
 		}
@@ -379,8 +331,9 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 			return refuse(verify.RefusedUnbound, "the stamp is not made out to this door")
 		}
 	} else {
-		stampK, stampMemo = memoKeyOf(idBytes, fd)
+		stampK, stampMemo = memoKeyOf(j.idBytes, fd)
 		if want = m.stamp(stampK, stampMemo); want == nil {
+			var err error
 			if want, err = fd.ExpectedLockingKey(identity); err != nil {
 				return refuse(verify.Error, "the profile's stamp derivation: %v", err)
 			}
@@ -406,7 +359,7 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 	// the stamp is checked it may be anyone's forgery, and REFUSED-FORK
 	// says the minter signed two.
 	v.mu.Lock()
-	code, why := v.used(op, txid, height, where, false)
+	code, why = v.used(op, txid, height, where, false)
 	v.mu.Unlock()
 	if code != "" {
 		return refuse(code, "%s", why)
@@ -419,6 +372,9 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 			return refuse(code, "%s", why)
 		}
 	} else if ok, err := spv.VerifyScripts(ctx, tx); err != nil || !ok {
+		if ctx.Err() != nil {
+			return refuse(verify.Error, "the carrier's script was not run to its end: %v", ctx.Err())
+		}
 		return refuse(verify.RefusedSig, "the carrier's input does not satisfy the stamp: %v", err)
 	}
 
@@ -466,13 +422,99 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 	copy(s.Minter[:], identity.Compressed())
 	// Remembered only now: a carrier that did not pass leaves nothing, so a
 	// forger cannot fill a sheet's memo with identities of its choosing.
-	if recMemo {
-		m.keep(recK, identity, recordKey)
+	if j.memoized {
+		m.keep(j.memoKey, identity, j.recordKey)
 	}
 	if stampMemo {
 		m.keep(stampK, nil, want)
 	}
 	return s, verify.Verified, ""
+}
+
+// judged is a carrier whose record passed steps 2 to 5 of the order.
+type judged struct {
+	car       *carrier.Carrier
+	idBytes   []byte
+	identity  *ec.PublicKey
+	recordKey *ec.PublicKey
+	// memoKey is the record derivation's memo key, when memoized is set.
+	memoKey  memoKey
+	memoized bool
+}
+
+// judge is what a carrier of one input shows with no sheet: its one record
+// output is the profile's, then steps 2 to 5 of the order. check and
+// CheckClaim share it.
+func (p Profile) judge(tx *transaction.Transaction, m *memo) (*judged, verify.Code, string) {
+	no := func(c verify.Code, format string, args ...any) (*judged, verify.Code, string) {
+		return nil, c, fmt.Sprintf(format, args...)
+	}
+	car, err := carrier.Decode(tx, p.Classify)
+	if err != nil {
+		return no(verify.RefusedDecode, "not a carrier of this profile: %v", err)
+	}
+
+	// 2. It cannot be mined.
+	seq := tx.Inputs[0].SequenceNumber
+	if p.AtLeast {
+		if tx.LockTime < carrier.LockTime || seq == transaction.MaxTxInSequenceNum {
+			return no(verify.RefusedMineable, "lock time %d, sequence %d: the carrier could be mined", tx.LockTime, seq)
+		}
+	} else if tx.LockTime != carrier.LockTime || seq != carrier.Sequence {
+		return no(verify.RefusedMineable, "lock time %d, sequence %d: a carrier has lock time %d and sequence %d exactly",
+			tx.LockTime, seq, carrier.LockTime, carrier.Sequence)
+	}
+
+	// 3. One canonical signature.
+	if err := carrier.CheckUnlocking(tx); err != nil {
+		return no(verify.RefusedUnlocking, "%v", err)
+	}
+
+	// 4. The payload's rules.
+	if err := p.Carrier.ValidatePayload(car.Payload); err != nil {
+		return no(verify.RefusedDecode, "the payload breaks the profile's rules: %v", err)
+	}
+
+	// 5. The record is the identity's, and signed by it.
+	idBytes, err := p.IdentityOf(car.Payload)
+	if err != nil {
+		return no(verify.RefusedDecode, "the payload names no identity: %v", err)
+	}
+	// A held sheet remembers what a carrier that passed on it derived
+	// (memo): the same identity under the same derivation gives the same
+	// keys, so they are not derived again.
+	recK, recMemo := memoKeyOf(idBytes, p.Carrier.Derivation)
+	identity, recordKey := m.record(recK, recMemo)
+	if identity == nil {
+		if identity, err = guard.ParsePubKey(idBytes); err != nil {
+			return no(verify.RefusedDecode, "the identity the payload names does not parse: %v", err)
+		}
+		if recordKey, err = p.Carrier.Derivation.ExpectedLockingKey(identity); err != nil {
+			return no(verify.Error, "the profile's record derivation: %v", err)
+		}
+	}
+	if !recordKey.IsEqual(car.LockingKey) {
+		return no(verify.RefusedKeyDerive, "the record is not locked to the key the named identity derives")
+	}
+	sig, err := ec.ParseDERSignature(car.Signature)
+	if err != nil || !sig.Verify(sdkhash.Sha256(car.Payload), car.LockingKey) {
+		return no(verify.RefusedSig, "the signature over the payload does not verify")
+	}
+	return &judged{car: car, idBytes: idBytes, identity: identity, recordKey: recordKey, memoKey: recK, memoized: recMemo}, "", ""
+}
+
+// stampDerivation is the derivation of the stamp a payload whose rules
+// passed spends: the profile's, under the key id the payload names.
+func (p Profile) stampDerivation(payload []byte) (pushdrop.Derivation, verify.Code, string) {
+	fd := p.Carrier.FundingDerivation()
+	if p.StampKeyID != nil {
+		id, err := p.StampKeyID(payload)
+		if err != nil {
+			return fd, verify.RefusedDecode, fmt.Sprintf("the payload names no stamp key id: %v", err)
+		}
+		fd.KeyID = id
+	}
+	return fd, "", ""
 }
 
 // used is the record check, under v.mu: the sheet below the record's

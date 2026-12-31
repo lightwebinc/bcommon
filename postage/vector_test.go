@@ -95,6 +95,21 @@ type postageVector struct {
 		Code       string       `json:"code"`
 		Stamp      *vectorStamp `json:"stamp"`
 	} `json:"onSheets"`
+	Claims []struct {
+		Name       string `json:"name"`
+		Profile    string `json:"profile"`
+		CarrierHex string `json:"carrierHex"`
+		Code       string `json:"code"`
+		Claim      *struct {
+			MinterHex  string `json:"minterHex"`
+			SheetTxid  string `json:"sheetTxid"`
+			Vout       uint32 `json:"vout"`
+			Value      uint64 `json:"value"`
+			LockHex    string `json:"lockHex"`
+			PayloadHex string `json:"payloadHex"`
+			Carrier    string `json:"carrier"`
+		} `json:"claim"`
+	} `json:"claims"`
 	Interest struct {
 		SecurityLevel int    `json:"securityLevel"`
 		Protocol      string `json:"protocol"`
