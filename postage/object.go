@@ -1,6 +1,7 @@
 package postage
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -44,7 +45,9 @@ type Object struct {
 // ParseObject reads an object of profile p without judging it: BEEF V2, or
 // Atomic BEEF, of at most bound bytes, holding the carrier and at most the
 // sheet it spends. It returns ErrObject for bytes that are no such BEEF and
-// ErrNotCarrier for a subject that is not a carrier of the profile.
+// ErrNotCarrier for a subject that is not a carrier of the profile. The
+// bound holds here alone: a Verifier's MaxBytes is not asked again of a
+// parsed object, so pass the same one.
 func ParseObject(obj []byte, bound int, p Profile) (*Object, error) {
 	if bound <= 0 {
 		bound = DefaultMaxBytes
@@ -91,7 +94,7 @@ func ParseObject(obj []byte, bound int, p Profile) (*Object, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNotCarrier, err)
 	}
-	o.Peek = Peek{Sheet: *in.SourceTXID, Vout: in.SourceTxOutIndex, Payload: car.Payload}
+	o.Peek = Peek{Sheet: *in.SourceTXID, Vout: in.SourceTxOutIndex, Payload: bytes.Clone(car.Payload)}
 	return o, nil
 }
 

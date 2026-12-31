@@ -372,6 +372,9 @@ func (v *Verifier) check(ctx context.Context, tx *transaction.Transaction, txid 
 			return refuse(code, "%s", why)
 		}
 	} else if ok, err := spv.VerifyScripts(ctx, tx); err != nil || !ok {
+		if ctx.Err() != nil {
+			return refuse(verify.Error, "the carrier's script was not run to its end: %v", ctx.Err())
+		}
 		return refuse(verify.RefusedSig, "the carrier's input does not satisfy the stamp: %v", err)
 	}
 
