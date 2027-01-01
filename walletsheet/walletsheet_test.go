@@ -967,11 +967,21 @@ func TestNoChildOfUnsent(t *testing.T) {
 	r := newRig(t)
 	coin := r.fund(5000)
 	h := r.hold(order(4, 100, coin)) // and the run stopped
-	tr := r.trees(allMined{})
+	tr := r.trees(chain{})
 	tr.Named = true
 	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) {
 		t.Fatal(err)
 	}
+	// Mined, it is one the wallet sent and did not note.
+	tr.Proofs = allMined{}
+	if _, _, _, err := tr.Fund(t.Context(), 4); err != nil {
+		t.Fatal(err)
+	}
+
+	r = newRig(t)
+	h = r.hold(order(4, 100, r.fund(5000)))
+	tr = r.trees(chain{})
+	tr.Named = true
 	if err := r.m.Abort(t.Context(), h.Txid()); err != nil {
 		t.Fatal(err)
 	}

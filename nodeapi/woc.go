@@ -412,7 +412,8 @@ func (w *WoC) heightOf(ctx context.Context, hash string) (uint32, error) {
 // or not; a 404 is unspent ("" and nil), which WhatsOnChain documents as an
 // output it knows with no spend; a 400, its "UTXO is unknown" (also its
 // answer for an unspendable output), and every other answer is an error
-// wrapping ErrSpendUnknown.
+// wrapping ErrSpendUnknown. After a 400 WhatsOnChain is asked for the
+// transaction too: one it does not hold is also IsNotFound, as with *Asset.
 func (w *WoC) Spender(ctx context.Context, txid string, vout uint32) (string, error) {
 	by, err := w.spender(ctx, txid, vout)
 	if err != nil {
@@ -435,6 +436,9 @@ func (w *WoC) spender(ctx context.Context, txid string, vout uint32) (string, er
 	case http.StatusNotFound:
 		return "", nil
 	case http.StatusBadRequest:
+		if known, err := w.Known(ctx, txid); err == nil && !known {
+			return "", fmt.Errorf("WhatsOnChain: %w", ErrTxNotFound)
+		}
 		return "", errors.New("WhatsOnChain does not know the output")
 	default:
 		return "", w.failed(path, status, body)

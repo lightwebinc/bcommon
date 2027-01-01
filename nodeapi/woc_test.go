@@ -229,6 +229,16 @@ func TestWoCSpender(t *testing.T) {
 			t.Fatalf("%s.%d: %q %v", c.txid, c.vout, by, err)
 		}
 	}
+	// It is "no such transaction" only when WhatsOnChain says so itself.
+	for _, c := range []struct {
+		a    answer
+		want bool
+	}{{answer{404, nil}, true}, {answer{200, []byte(`{"txid":"` + wocUnknown + `"}`)}, false}, {answer{500, []byte("x")}, false}} {
+		srv.set("/tx/hash/"+wocUnknown, c.a)
+		if _, err := w.Spender(ctx, wocUnknown, 0); nodeapi.IsNotFound(err) != c.want || !errors.Is(err, nodeapi.ErrSpendUnknown) {
+			t.Fatalf("tx/hash answers %d: %v", c.a.status, err)
+		}
+	}
 	for name, a := range map[string]answer{
 		"server error": {500, []byte("x")},
 		"not json":     {200, []byte("x")},

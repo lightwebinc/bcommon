@@ -221,7 +221,9 @@ func (t *Trees) oneAtATime(ctx context.Context) (free func(), err error) {
 // coins picks the compartment's coins that pay for o. The change of a sheet
 // the wallet holds unsent is passed over: the child's ancestry carries its
 // parent, so to send one on it puts on the chain a sheet that may have no
-// record. So is a coin locked to some other key.
+// record. One that has mined is no longer unsent, whatever the wallet lists:
+// it can stop between sending a sheet and noting so. A coin locked to some
+// other key is passed over too.
 func (t *Trees) coins(ctx context.Context, o Order) ([]Coin, error) {
 	coins, odd := t.Maker.CoinsHeld(ctx)
 	if odd != nil && !errors.Is(odd, ErrOddCoin) {
@@ -231,6 +233,13 @@ func (t *Trees) coins(ctx context.Context, o Order) ([]Coin, error) {
 	if err != nil {
 		return nil, err
 	}
+	unsent = slices.DeleteFunc(unsent, func(id chainhash.Hash) bool {
+		if !slices.ContainsFunc(coins, func(c Coin) bool { return *c.Tx.TxID() == id }) {
+			return false
+		}
+		mp, _, err := t.Proofs.Proof(ctx, id.String())
+		return err == nil && mp != nil
+	})
 	all := len(coins)
 	coins = slices.DeleteFunc(coins, func(c Coin) bool { return slices.Contains(unsent, *c.Tx.TxID()) })
 	if n := all - len(coins); n > 0 {

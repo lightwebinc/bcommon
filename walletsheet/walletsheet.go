@@ -68,7 +68,10 @@ const (
 	// reserved begins this package's own labels.
 	reserved = "postage "
 	// abortWait bounds an abort, which outlives the caller's context.
-	abortWait = time.Minute
+	abortWait = 20 * time.Second
+	// pageWait bounds each page of a wallet's list. A compartment's history
+	// has no bound, so the whole list is the caller's to bound.
+	pageWait = 10 * time.Second
 	// changeCost is the bytes of a P2PKH output and of the input that
 	// spends it: what wallet-toolbox prices a change output of its own by.
 	changeCost = 192
@@ -826,7 +829,7 @@ func (m *Maker) abortTxid(ctx context.Context, txid chainhash.Hash) error {
 	if second == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	st, err := m.status(ctx, txid)
 	if err == nil && (st == "" || st == statusFailed || sent(st)) {
@@ -923,8 +926,10 @@ func (m *Maker) actions(ctx context.Context, f func(wallet.Action)) error {
 	// newest, which a stopped run left, are on the last page.
 	for read := uint32(0); ; {
 		limit, offset := uint32(pageSize), read
-		res, err := m.Wallet.ListActions(ctx, wallet.ListActionsArgs{Labels: []string{Label, m.Compartment.label()},
+		pctx, cancel := context.WithTimeout(ctx, pageWait)
+		res, err := m.Wallet.ListActions(pctx, wallet.ListActionsArgs{Labels: []string{Label, m.Compartment.label()},
 			LabelQueryMode: wallet.QueryModeAll, Limit: &limit, Offset: &offset}, m.Originator)
+		cancel()
 		if err != nil {
 			return fmt.Errorf("walletsheet: list: %w", err)
 		}
@@ -1055,7 +1060,8 @@ func (m *Maker) Take(ctx context.Context, tx *transaction.Transaction, vout uint
 }
 
 // Took reports whether the wallet has txid among the compartment's
-// transactions, as it has once a coin of it was taken, spent since or not.
+// transactions, as it has once a coin of it was taken, spent since or not. It
+// reads the compartment's whole history, which can be long.
 func (m *Maker) Took(ctx context.Context, txid chainhash.Hash) (bool, error) {
 	st, err := m.status(ctx, txid)
 	return err == nil && st != "" && st != statusFailed, err
