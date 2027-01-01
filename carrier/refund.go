@@ -41,7 +41,7 @@ const (
 	// time.
 	maxLockHeight = 500_000_000
 	// maxSatoshis is every satoshi there can be. No node takes an output
-	// above it, and sums of a transaction's values under it cannot wrap.
+	// above it, and a sum held to it after each addition cannot wrap.
 	maxSatoshis = 21_000_000 * 100_000_000
 )
 
@@ -55,7 +55,8 @@ var (
 
 // RefundFeeCoinError is ErrRefundFeeCoin with what was measured: a coin
 // smaller by Inputs less Outputs less Fee pays the fee exactly, give or take
-// a signature's byte or two.
+// a signature's byte or two. When that is the coin's whole value or more, the
+// stamps pay the fee themselves and no coin is needed.
 type RefundFeeCoinError struct {
 	Inputs, Outputs, Fee uint64
 }
@@ -298,7 +299,8 @@ type RefundSet struct {
 // (*RefundFeeCoinError); a larger Dust takes more coins. Without a coin no
 // change is given, since no signature would bind it, and all the stamps hold
 // beyond what the terms pay goes to the fee. A fee paid above fees.Max is
-// mint.ErrFeeTooHigh, and too little for the fee a *mint.InsufficientError.
+// mint.ErrFeeTooHigh, what is left below the dust threshold included, and too
+// little for the fee a *mint.InsufficientError.
 func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Script, fees mint.Fees) (*transaction.Transaction, uint64, error) {
 	if len(sets) == 0 {
 		return nil, 0, refused("nothing to refund")
@@ -412,7 +414,7 @@ func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Sc
 		return nil, 0, mint.ErrNoChange
 	}
 	paid, left := out, in-out
-	tx.AddOutput(&transaction.TransactionOutput{LockingScript: change})
+	tx.AddOutput(&transaction.TransactionOutput{LockingScript: script.NewFromBytes(slices.Clone(*change))})
 	last := tx.Outputs[len(tx.Outputs)-1]
 	// A signature's length varies by a byte or so, so the fee is raised until
 	// the signed size agrees with it.
