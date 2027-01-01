@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/mint"
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
@@ -37,6 +38,7 @@ type outAct struct {
 	tx    *transaction.Transaction
 	outs  []wallet.CreateActionOutput
 	state wallet.ActionStatus
+	label []string
 }
 
 var errDown = errors.New("the wallet is out of reach")
@@ -88,7 +90,7 @@ func (w *outside) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 		if err != nil {
 			return nil, err
 		}
-		w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusNoSend})
+		w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusNoSend, args.Labels})
 		return &wallet.CreateActionResult{Txid: *tx.TxID(), Tx: b}, nil
 	}
 	beef, _, _, err := transaction.ParseBeef(args.InputBEEF)
@@ -102,7 +104,7 @@ func (w *outside) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 			SourceTransaction: beef.FindAtomicTransaction(id.String()), SequenceNumber: transaction.MaxTxInSequenceNum})
 	}
 	tx.Outputs = outs
-	w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusUnsigned})
+	w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusUnsigned, args.Labels})
 	b, err := tx.AtomicBEEF(false)
 	return &wallet.CreateActionResult{SignableTransaction: &wallet.SignableTransaction{Tx: b, Reference: fmt.Appendf(nil, "%d", len(w.acts)-1)}}, err
 }
@@ -133,6 +135,22 @@ func (w *outside) AbortAction(_ context.Context, args wallet.AbortActionArgs, _ 
 	}
 	a.state = ""
 	return &wallet.AbortActionResult{Aborted: true}, nil
+}
+
+func (w *outside) ListActions(_ context.Context, args wallet.ListActionsArgs, _ string) (*wallet.ListActionsResult, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.down {
+		return nil, errDown
+	}
+	res := &wallet.ListActionsResult{}
+	for _, a := range w.acts {
+		if a.state != "" && !slices.ContainsFunc(args.Labels, func(l string) bool { return !slices.Contains(a.label, l) }) {
+			res.Actions = append(res.Actions, wallet.Action{Txid: *a.tx.TxID(), Status: a.state})
+		}
+	}
+	res.TotalActions = uint32(len(res.Actions))
+	return res, nil
 }
 
 func (w *outside) ListOutputs(_ context.Context, args wallet.ListOutputsArgs, _ string) (*wallet.ListOutputsResult, error) {
@@ -185,7 +203,7 @@ func (w *outside) InternalizeAction(_ context.Context, args wallet.InternalizeAc
 	outs := make([]wallet.CreateActionOutput, len(tx.Outputs))
 	o := args.Outputs[0]
 	outs[o.OutputIndex] = wallet.CreateActionOutput{Satoshis: tx.Outputs[o.OutputIndex].Satoshis, Basket: o.InsertionRemittance.Basket, CustomInstructions: o.InsertionRemittance.CustomInstructions}
-	w.acts = append(w.acts, &outAct{tx, outs, wallet.ActionStatusCompleted})
+	w.acts = append(w.acts, &outAct{tx, outs, wallet.ActionStatusCompleted, args.Labels})
 	return &wallet.InternalizeActionResult{Accepted: true}, nil
 }
 
@@ -335,6 +353,40 @@ func TestWalletDownAtReclaim(t *testing.T) {
 	}
 	if got := basket(t, h); got <= before {
 		t.Fatalf("basket %d, was %d", got, before)
+	}
+}
+
+// A sheet recorded and then dropped by the wallet is not waited for for ever.
+func TestWalletDroppedSheet(t *testing.T) {
+	r, w, host := walletHost(t, 20_000)
+	r.chain.SetHold(true)
+	h := host(func(c *Config) { c.ProofWait = 200 * time.Millisecond; c.Ahead = 0; c.Stamps = 2 })
+	lock, err := h.trees.Lock(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coins, err := h.cfg.Maker.CoinsHeld(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := h.cfg.Maker.Hold(r.ctx, walletsheet.Order{Lock: lock, Count: 2, Sats: h.cfg.Sats, Coins: coins})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep, _ := funding.KeepBEEF(held.Tx, nil)
+	if err := h.wallet.Record(funding.Tree{IdentityKeyHex: h.cfg.Signer.IdentityHex(), Txid: held.Txid().String(), RawHex: held.Tx.Hex(), BeefHex: keep,
+		Sats: h.cfg.Sats, Count: 2, Funder: "wallet"}); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	w.act(held.Txid().String()).state = ""
+	w.mu.Unlock()
+	for range 2 {
+		h.recover(r.ctx)
+		r.clock.add(2 * recoverEvery)
+	}
+	if n := len(h.state.pending()); n != 0 {
+		t.Fatalf("%d pending\n%s", n, strings.Join(r.notes, "\n"))
 	}
 }
 

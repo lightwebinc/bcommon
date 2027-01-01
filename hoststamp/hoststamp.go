@@ -47,6 +47,7 @@ import (
 	"github.com/lightwebinc/bcommon/postage"
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
+	"github.com/lightwebinc/bcommon/purse"
 	"github.com/lightwebinc/bcommon/unicast"
 	"github.com/lightwebinc/bcommon/walletsheet"
 )
@@ -659,6 +660,10 @@ func (h *Host) settle(ctx context.Context, p pendingTree) (producer.Recovery, er
 	var se *nodeapi.SpentError
 	if errors.As(err, &se) {
 		return producer.Recovery{Outcome: producer.CoinSpent, By: se.By}, nil
+	}
+	if errors.Is(err, purse.ErrSendFailed) {
+		// The wallet dropped it, so its coins are the compartment's again.
+		return producer.Recovery{Outcome: producer.CoinReturned}, nil
 	}
 	if err != nil {
 		return producer.Recovery{}, err
