@@ -4,8 +4,10 @@
 // and an end (postage.Host). A hop checks the sheet once (door
 // Object(ObjectSheet)) and each carrier from headers (door Evidence).
 //
-// The home is a bwallet.Embedded the operator funds from a BRC-100 wallet
-// (walletfund), as the b-apps fund theirs. Run mints sheets in the
+// The coin is either a bwallet.Embedded home's, which the operator funds from
+// a BRC-100 wallet (walletfund), or stays in the wallet: a walletsheet.Maker
+// has the wallet pay for each sheet from one compartment's coins, and what a
+// reclaim brings back goes to that compartment. Run mints sheets in the
 // background through producer.Trees, one ahead of need, and settles after a
 // restart the sheets a stopped run signed. Want names the topics; Evidence
 // is what a hop is handed.
@@ -46,6 +48,7 @@ import (
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
 	"github.com/lightwebinc/bcommon/unicast"
+	"github.com/lightwebinc/bcommon/walletsheet"
 )
 
 // Defaults for the zero values of Config.
@@ -77,11 +80,16 @@ const (
 // recoverEvery is how often a sheet signed and not settled is asked about.
 const recoverEvery = time.Minute
 
-// Config is a Host's. Home, Signer, State, and Chain or Asset are required.
+// Config is a Host's. Home or Maker, Signer, State, and Chain or Asset are
+// required.
 type Config struct {
 	// Home is the funded home: its Pool pays for each sheet.
 	Home *bwallet.Embedded
-	// Signer is the home's signer (Home.Signer()). Its identity is the
+	// Maker, in place of Home, has a BRC-100 wallet pay for each sheet and
+	// keep the coin. The compartment is this Host's alone.
+	Maker *walletsheet.Maker
+	// Signer is the home's signer (Home.Signer()), or with a Maker any
+	// wallet.Interface with its Identity and Originator. Its identity is the
 	// host's: it locks the stamps and signs the carriers.
 	Signer *bwallet.Signer
 	// State is the file the sheets and carriers are kept in.
@@ -158,6 +166,8 @@ type Host struct {
 	params   carrier.Params
 	state    *state
 	trees    *producer.Trees
+	// wallet pays for the sheets when Config.Maker is set.
+	wallet *walletsheet.Trees
 
 	mu     sync.Mutex
 	want   map[[32]byte]bool
@@ -206,7 +216,9 @@ func SheetKeyID(identity [33]byte) [16]byte {
 // Run.
 func New(cfg Config) (*Host, error) {
 	switch {
-	case cfg.Home == nil || cfg.Home.Pool == nil:
+	case cfg.Maker != nil && cfg.Home != nil:
+		return nil, errors.New("hoststamp: a home and a Maker: the coin is one's or the other's")
+	case cfg.Maker == nil && (cfg.Home == nil || cfg.Home.Pool == nil):
 		return nil, errors.New("hoststamp: no home")
 	case cfg.Signer == nil || cfg.Signer.Identity == nil:
 		return nil, errors.New("hoststamp: no signer")
@@ -307,9 +319,12 @@ func New(cfg Config) (*Host, error) {
 		return nil, fmt.Errorf("transaction %s is not a sheet this home keeps", txid)
 	}}
 	payer := &producer.Payer{
-		Pool: cfg.Home.Pool, Keys: map[string]*bwallet.Signer{sg.IdentityHex(): sg}, Kept: kept,
+		Keys: map[string]*bwallet.Signer{sg.IdentityHex(): sg}, Kept: kept,
 		Settler: cfg.Settler, Chain: cfg.Chain, Asset: cfg.Asset, Fees: cfg.Fees, Timeout: cfg.ProofWait,
 		TipFunc: cfg.Tip, Note: note,
+	}
+	if cfg.Home != nil {
+		payer.Pool = cfg.Home.Pool
 	}
 	params := h.params
 	h.trees = &producer.Trees{
@@ -327,7 +342,28 @@ func New(cfg Config) (*Host, error) {
 			_ = st.displaced(tree.Txid)
 		},
 	}
+	if cfg.Maker != nil {
+		h.wallet = &walletsheet.Trees{
+			Maker: cfg.Maker, Identity: sg.IdentityHex(), Funder: "wallet", Sats: cfg.Sats, Lock: h.trees.Lock, Named: true,
+			Record: func(t funding.Tree) error { return st.prepare(t, bwallet.Output{}) },
+			Proofs: h.proofsFrom(), Spends: h.proofsFrom(),
+		}
+		h.trees.Funder = "wallet"
+		h.trees.Fund = func(ctx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			ctx, cancel := context.WithTimeout(ctx, cfg.ProofWait)
+			defer cancel()
+			return h.wallet.Fund(ctx, count)
+		}
+	}
 	return h, nil
+}
+
+// proofsFrom is where proofs and spends are asked.
+func (h *Host) proofsFrom() nodeapi.Chain {
+	if h.cfg.Chain != nil {
+		return h.cfg.Chain
+	}
+	return h.cfg.Asset
 }
 
 // Identity is the host's identity key, compressed.
@@ -509,6 +545,9 @@ func (h *Host) mintFor(ctx context.Context, topic [32]byte) error {
 			addr, _ := h.cfg.Home.FundAddress(h.cfg.Home.Mainnet)
 			return fmt.Errorf("no coin for a sheet of host stamps: fund the home (%s): %w", addr, err)
 		}
+		if errors.Is(err, walletsheet.ErrCoinShort) {
+			return fmt.Errorf("no coin for a sheet of host stamps: fund the compartment %q from the wallet: %w", h.cfg.Maker.Compartment.Name, err)
+		}
 		return fmt.Errorf("a sheet of host stamps: %w", err)
 	}
 	if tx.MerklePath == nil {
@@ -569,7 +608,7 @@ func (h *Host) recover(ctx context.Context) bool {
 	h.recovered = now
 	settled := true
 	for _, p := range pend {
-		r, err := h.trees.Recover(ctx, p.Tree, p.Coin)
+		r, err := h.settle(ctx, p)
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
 		}
@@ -597,6 +636,36 @@ func (h *Host) recover(ctx context.Context) bool {
 	return settled
 }
 
+// settleLook bounds one look at a sheet the wallet signed: Step has carriers
+// to renew, and asks again in a minute.
+const settleLook = 5 * time.Second
+
+// settle settles one sheet signed and not adopted.
+func (h *Host) settle(ctx context.Context, p pendingTree) (producer.Recovery, error) {
+	if h.wallet == nil {
+		return h.trees.Recover(ctx, p.Tree, p.Coin)
+	}
+	if cur := h.state.Current(); cur != nil && cur.Txid == p.Tree.Txid {
+		return producer.Recovery{Outcome: producer.TreeAdopted, Tree: *cur}, nil
+	}
+	for _, t := range h.trees.Held() {
+		if t.Txid == p.Tree.Txid {
+			return producer.Recovery{Outcome: producer.TreeHeld, Tree: t}, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, settleLook)
+	defer cancel()
+	rec, err := h.wallet.Settle(ctx, p.Tree)
+	var se *nodeapi.SpentError
+	if errors.As(err, &se) {
+		return producer.Recovery{Outcome: producer.CoinSpent, By: se.By}, nil
+	}
+	if err != nil {
+		return producer.Recovery{}, err
+	}
+	return producer.Recovery{Outcome: producer.TreeHeld, Tree: rec}, h.trees.Hold(rec)
+}
+
 // minting reports whether tr is minting a sheet ahead.
 func minting(ctx context.Context, tr *producer.Trees) bool {
 	wctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
@@ -609,6 +678,9 @@ func minting(ctx context.Context, tr *producer.Trees) bool {
 // while a mint waited for want of it is used at once. The first Step only
 // learns the pool.
 func (h *Host) newCoin() {
+	if h.cfg.Home == nil {
+		return // the wallet is asked when a sheet is due, not at every Step
+	}
 	// The first Step, and a record past maxSeen, only learn the pool.
 	first := h.seen == nil || len(h.seen) > maxSeen
 	if first {

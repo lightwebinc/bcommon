@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/lightwebinc/bcommon/carrier"
@@ -169,7 +170,7 @@ func partsOf(parts []duePart) []sheetPart {
 // reclaimTx spends the stamps of parts, as many as fit in reclaimInputs, to
 // the home's fund script.
 func (h *Host) reclaimTx(ctx context.Context, parts []duePart) (*transaction.Transaction, uint64, error) {
-	to, err := h.cfg.Signer.FundScript()
+	to, err := h.back(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -257,7 +258,7 @@ func (h *Host) settleReclaim(ctx context.Context, r reclaimRecord, now time.Time
 	}
 	mp, height, err := h.proofs.OfTx(ctx, tx)
 	if err == nil && mp != nil {
-		h.reclaimMined(tx, r, height, mp)
+		h.reclaimMined(ctx, tx, r, height, mp)
 		return
 	}
 	if errors.Is(err, producer.ErrRefused) {
@@ -274,20 +275,58 @@ func (h *Host) settleReclaim(ctx context.Context, r reclaimRecord, now time.Time
 	h.sendReclaim(ctx, tx, r, now)
 }
 
-// reclaimMined takes a mined reclaim's output into the pool, unless taken
-// already, and records its parts as back with the txid as taken.
-func (h *Host) reclaimMined(tx *transaction.Transaction, r reclaimRecord, height uint32, mp *transaction.MerklePath) {
+// back is the script reclaimed coin is paid to: the home's fund script, or a
+// lock of the wallet's for the compartment.
+func (h *Host) back(ctx context.Context) (*script.Script, error) {
+	if h.wallet == nil {
+		return h.cfg.Signer.FundScript()
+	}
+	return h.cfg.Maker.BackScript(ctx, h.backKey())
+}
+
+func (h *Host) backKey() string { return h.cfg.Maker.Compartment.Name + " back" }
+
+// take gives a mined transaction's outputs that pay back to the pool, or to
+// the wallet, which can be out of reach.
+func (h *Host) take(ctx context.Context, tx *transaction.Transaction, height uint32, mp *transaction.MerklePath) error {
 	tx.MerklePath = mp
+	if h.wallet == nil {
+		h.trees.Payer.Change(tx, height, mp)
+		return nil
+	}
+	to, err := h.back(ctx)
+	if err != nil {
+		return err
+	}
+	for i, o := range tx.Outputs {
+		if o.LockingScript == nil || !o.LockingScript.Equals(to) {
+			continue
+		}
+		if err := h.cfg.Maker.Take(ctx, tx, uint32(i), h.backKey()); err != nil { //nolint:gosec // an output index
+			return err
+		}
+	}
+	return nil
+}
+
+// reclaimMined takes a mined reclaim's output into the pool, unless taken
+// already, and records its parts as back with the txid as taken. It reports
+// whether it did: a wallet out of reach leaves the record, taken later.
+func (h *Host) reclaimMined(ctx context.Context, tx *transaction.Transaction, r reclaimRecord, height uint32, mp *transaction.MerklePath) bool {
 	txid := tx.TxID().String()
 	if !h.state.isTaken(txid) {
-		h.trees.Payer.Change(tx, height, mp)
+		if err := h.take(ctx, tx, height, mp); err != nil {
+			h.reclaimFailed(h.cfg.Now(), fmt.Errorf("the %s %s mined, and the wallet did not take its coin: %w", reclaimWhat, txid, err))
+			return false
+		}
 	}
 	if err := h.state.endReclaim(r.Parts, true, txid); err != nil {
 		h.note("HOSTSTAMP: cannot record the %s %s as mined: %v", reclaimWhat, tx.TxID(), err)
-		return
+		return false
 	}
 	h.reclaimWait, h.reclaimAfter = 0, time.Time{}
 	h.note("hoststamp: %s %s mined at height %d: %d sat back in the pool", reclaimWhat, tx.TxID(), height, r.Sats)
+	return true
 }
 
 // reclaimRefused drops a reclaim the network will never mine. A stamp the
@@ -341,15 +380,17 @@ func parseOutpoint(s string) (outpoint, bool) {
 func (h *Host) spentElsewhere(ctx context.Context, tx *transaction.Transaction, se *nodeapi.SpentError, out outpoint) {
 	stamps := []outpoint{out}
 	taken := ""
-	if by, height, mp := h.spender(ctx, se.By); by != nil && h.paysFund(by) {
+	if by, height, mp := h.spender(ctx, se.By); by != nil && h.paysFund(ctx, by) {
 		for _, in := range by.Inputs {
 			if in.SourceTXID != nil && h.state.tree(in.SourceTXID.String()) != nil {
 				stamps = append(stamps, outpoint{sheet: in.SourceTXID.String(), vout: in.SourceTxOutIndex})
 			}
 		}
 		if !h.state.isTaken(se.By) {
-			by.MerklePath = mp
-			h.trees.Payer.Change(by, height, mp)
+			if err := h.take(ctx, by, height, mp); err != nil {
+				h.reclaimFailed(h.cfg.Now(), fmt.Errorf("the wallet did not take the coin of %s: %w", se.By, err))
+				return
+			}
 			h.note("hoststamp: %s's stamp %s was spent by %s, which pays the pool: taken into it", reclaimWhat, se.Outpoint, se.By)
 		}
 		taken = se.By
@@ -392,8 +433,8 @@ func (h *Host) spender(ctx context.Context, txid string) (*transaction.Transacti
 }
 
 // paysFund reports whether an output of tx pays the home's fund script.
-func (h *Host) paysFund(tx *transaction.Transaction) bool {
-	to, err := h.cfg.Signer.FundScript()
+func (h *Host) paysFund(ctx context.Context, tx *transaction.Transaction) bool {
+	to, err := h.back(ctx)
 	if err != nil {
 		return false
 	}
@@ -484,7 +525,9 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 		}
 		if !taken {
 			if mp, height, err := h.proofs.OfTx(ctx, tx); err == nil && mp != nil {
-				h.reclaimMined(tx, *r, height, mp)
+				if !h.reclaimMined(ctx, tx, *r, height, mp) {
+					break
+				}
 				out.Back += r.Sats
 				out.Reclaims = append(out.Reclaims, tx.TxID().String())
 				continue
@@ -500,7 +543,9 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 			out.InFlight, out.InFlightSats = tx.TxID().String(), r.Sats
 			break
 		}
-		h.reclaimMined(tx, *r, height, mp)
+		if !h.reclaimMined(ctx, tx, *r, height, mp) {
+			break
+		}
 		out.Back += r.Sats
 		out.Reclaims = append(out.Reclaims, tx.TxID().String())
 	}
@@ -518,7 +563,7 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 // the pending records name, and the ones whose fate is unknown.
 func (h *Host) settlePending(ctx context.Context) (held []funding.Tree, unsettled []string) {
 	for _, p := range h.state.pending() {
-		r, err := h.trees.Recover(ctx, p.Tree, p.Coin)
+		r, err := h.settle(ctx, p)
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
 		}
