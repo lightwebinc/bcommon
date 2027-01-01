@@ -1,6 +1,7 @@
 package walletsheet
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -146,7 +147,7 @@ func (t *Trees) Fund(ctx context.Context, count int) (*transaction.Transaction, 
 		if !ok {
 			break
 		}
-		mp, height, err := t.look(ctx, tx)
+		mp, height, err := t.finish(ctx, tx, true)
 		t.release(rec, err, true)
 		if err == nil {
 			return tx, mp, height, nil
@@ -159,7 +160,7 @@ func (t *Trees) Fund(ctx context.Context, count int) (*transaction.Transaction, 
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	mp, height, err := t.wait(ctx, tx, serr)
+	mp, height, err := t.wait(ctx, tx, serr, true)
 	t.release(rec, err, true)
 	if err != nil {
 		return nil, nil, 0, err
@@ -259,12 +260,12 @@ func (t *Trees) coins(ctx context.Context, o Order) ([]Coin, error) {
 	}
 }
 
-// look finishes a tree sent before, or perhaps sent: unless it has mined, the
-// wallet is told to send it again, and its block is waited for.
-func (t *Trees) look(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
+// finish finishes a tree sent before, or perhaps sent: unless it has mined,
+// the wallet is told to send it again, and with block its block is waited for.
+func (t *Trees) finish(ctx context.Context, tx *transaction.Transaction, block bool) (*transaction.MerklePath, uint32, error) {
 	mp, height, err := t.proof(ctx, tx)
 	if errors.Is(err, nodeapi.ErrNotMined) {
-		return t.wait(ctx, tx, t.Maker.Send(ctx, *tx.TxID()))
+		return t.wait(ctx, tx, t.Maker.Send(ctx, *tx.TxID()), block)
 	}
 	return mp, height, err
 }
@@ -281,12 +282,13 @@ func (t *Trees) proof(ctx context.Context, tx *transaction.Transaction) (*transa
 	return mp, height, nil
 }
 
-// wait waits for tx's block after a send that answered serr. What the wallet
+// wait waits for tx's block after a send that answered serr, or without block
+// only asks for it, and answers nodeapi.ErrNotMined. What the wallet
 // answers to a send settles little: it may refuse to send again a transaction
 // it sent before, and drop from its list one that mines after all. So a
 // refusal is purse.ErrSendFailed only when the wallet no longer lists the tree
 // and the node shows every coin of it unspent, or never to have been.
-func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr error) (*transaction.MerklePath, uint32, error) {
+func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr error, block bool) (*transaction.MerklePath, uint32, error) {
 	if serr != nil {
 		mp, height, err := t.proof(ctx, tx)
 		if err == nil {
@@ -316,6 +318,16 @@ func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr erro
 		default:
 			return nil, 0, fmt.Errorf("%w: %v; it holds it as %q", unsure, serr, st) //nolint:errorlint // text: not known to have failed
 		}
+	}
+	if !block {
+		mp, height, err := t.proof(ctx, tx)
+		if errors.Is(err, nodeapi.ErrNotMined) {
+			err = cmp.Or(nodeapi.SpentElsewhereIn(ctx, t.Spends, tx), err)
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("walletsheet: tree %s is recorded and not settled: %w", tx.TxID(), err)
+		}
+		return mp, height, nil
 	}
 	mp, height, err := nodeapi.WaitSettledOn(ctx, t.Proofs, t.Spends, tx, t.Poll)
 	if err == nil && mp == nil {
@@ -366,6 +378,16 @@ func (t *Trees) onNode(ctx context.Context, tx *transaction.Transaction) (bool, 
 // After any other error, ErrBusy too, the record stays and Settle is run
 // again.
 func (t *Trees) Settle(ctx context.Context, rec funding.Tree) (funding.Tree, error) {
+	return t.settle(ctx, rec, true)
+}
+
+// Look is Settle without the wait for a block: a tree that is sent and has
+// none yet is nodeapi.ErrNotMined, to be asked about again.
+func (t *Trees) Look(ctx context.Context, rec funding.Tree) (funding.Tree, error) {
+	return t.settle(ctx, rec, false)
+}
+
+func (t *Trees) settle(ctx context.Context, rec funding.Tree, block bool) (funding.Tree, error) {
 	if err := t.validate(); err != nil {
 		return rec, err
 	}
@@ -382,7 +404,7 @@ func (t *Trees) Settle(ctx context.Context, rec funding.Tree) (funding.Tree, err
 	if !t.claim(rec.Txid) {
 		return rec, fmt.Errorf("%w: %s", ErrBusy, rec.Txid)
 	}
-	mp, height, err := t.look(ctx, tx)
+	mp, height, err := t.finish(ctx, tx, block)
 	t.release(rec, err, false)
 	if err != nil {
 		return rec, err

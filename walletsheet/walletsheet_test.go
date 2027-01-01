@@ -612,8 +612,11 @@ func TestTreesStopped(t *testing.T) {
 	if _, err := tr.Settle(t.Context(), recs[0]); !errors.Is(err, r.f.sendBad) {
 		t.Fatal(err)
 	}
-	// Reached again: it is sent, and waits for its block.
+	// Reached again: it is sent, and waits for its block, or does not.
 	r.f.sendBad = nil
+	if _, err := tr.Look(t.Context(), recs[0]); !errors.Is(err, nodeapi.ErrNotMined) {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 1e7)
 	defer cancel()
 	if _, err := tr.Settle(ctx, recs[0]); !errors.Is(err, context.DeadlineExceeded) {
