@@ -96,6 +96,8 @@ type Config struct {
 	// it. When the old wallet or home is gone for good so is that coin, and
 	// its "pending" and "reclaim" entries are taken out of the file by hand;
 	// the rest of the file is kept, for the coin of closed sheets.
+	// Its Journal must last: the key id of each sheet's change is there and
+	// nowhere else, should the wallet ever lose sight of a sheet that landed.
 	Maker *walletsheet.Maker
 	// Signer is the home's signer (Home.Signer()), or with a Maker any
 	// wallet.Interface with its Identity and Originator. Its identity is the
