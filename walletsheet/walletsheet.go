@@ -972,15 +972,21 @@ func (m *Maker) CoinsHeld(ctx context.Context) ([]Coin, error) {
 		if res == nil {
 			return nil, errors.New("walletsheet: the wallet answered no list")
 		}
-		if len(res.Outputs) > 0 {
+		// While a sheet is being made, a wallet may list its change with no
+		// txid, as spendable, and with no transaction to it.
+		outs := slices.DeleteFunc(slices.Clone(res.Outputs), func(o wallet.Output) bool {
+			if o.Spendable && o.Outpoint.Txid == (chainhash.Hash{}) {
+				odd = append(odd, fmt.Errorf("%w: %d satoshis are of a transaction nobody signed yet", ErrOddCoin, o.Satoshis))
+				return true
+			}
+			return !o.Spendable
+		})
+		if len(outs) > 0 {
 			beef, _, _, err := guard.ParseBEEF(res.BEEF, guard.DefaultBound)
 			if err != nil {
 				return nil, fmt.Errorf("walletsheet: the coins' transactions: %w", err)
 			}
-			for _, o := range res.Outputs {
-				if !o.Spendable {
-					continue
-				}
+			for _, o := range outs {
 				tx := beef.FindAtomicTransaction(o.Outpoint.Txid.String())
 				if tx == nil || uint64(o.Outpoint.Index) >= uint64(len(tx.Outputs)) || o.CustomInstructions == "" {
 					odd = append(odd, fmt.Errorf("%w: %s.%d came without its transaction or its key id", ErrOddCoin, o.Outpoint.Txid, o.Outpoint.Index))

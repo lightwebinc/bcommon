@@ -46,6 +46,7 @@ type fake struct {
 	log     []string
 	spoil   func(*transaction.Transaction) // what a wallet gone wrong does
 	signBad func(*transaction.Transaction)
+	draftID bool // lists the change of an unsigned action by its draft's txid
 	sendBad error
 	rate    uint64 // satoshis per 1,000 bytes; 0 is theirs
 	goRefs  bool   // finds a txid in a reference's bytes, not in their base64
@@ -292,7 +293,11 @@ func (f *fake) ListOutputs(_ context.Context, a wallet.ListOutputsArgs, _ string
 	}
 	res := &wallet.ListOutputsResult{TotalOutputs: uint32(len(got)), Outputs: page(got, a.Limit, a.Offset)}
 	beef := transaction.NewBeefV2()
-	for _, o := range res.Outputs {
+	for i, o := range res.Outputs {
+		if slices.ContainsFunc(f.acts, func(x *act) bool { return x.tx == txs[o.Outpoint.Txid] && x.status == wallet.ActionStatusUnsigned }) && !f.draftID {
+			res.Outputs[i].Outpoint = transaction.Outpoint{} // as walletd was seen to
+			continue
+		}
 		b, _ := txs[o.Outpoint.Txid].BEEF()
 		if err := beef.MergeBeefBytes(b); err != nil {
 			return nil, err
@@ -935,8 +940,14 @@ func TestStoppedBeforeSigning(t *testing.T) {
 		t.Fatal("unsigned and listed as unsent")
 	}
 	// A wallet that lists its change all the same: nothing is built on it.
-	if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 0 || !errors.Is(err, walletsheet.ErrOddCoin) {
-		t.Fatalf("%d coins, %v", len(coins), err)
+	for _, r.f.draftID = range []bool{false, true} {
+		if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 0 || !errors.Is(err, walletsheet.ErrOddCoin) {
+			t.Fatalf("%d coins, %v", len(coins), err)
+		}
+	}
+	r.fund(700)
+	if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 1 || !errors.Is(err, walletsheet.ErrOddCoin) {
+		t.Fatalf("beside a good one: %d coins, %v", len(coins), err)
 	}
 }
 

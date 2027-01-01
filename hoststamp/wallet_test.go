@@ -182,6 +182,10 @@ func (w *outside) ListOutputs(_ context.Context, args wallet.ListOutputsArgs, _ 
 			if a.state == "" || o.Basket != args.Basket || spent[p] {
 				continue
 			}
+			if a.state == wallet.ActionStatusUnsigned { // as walletd lists it
+				res.Outputs = append(res.Outputs, wallet.Output{Satoshis: o.Satoshis, Spendable: true, CustomInstructions: o.CustomInstructions})
+				continue
+			}
 			b, err := a.tx.BEEF()
 			if err != nil {
 				return nil, err
