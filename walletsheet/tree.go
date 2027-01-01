@@ -223,16 +223,24 @@ func (t *Trees) oneAtATime(ctx context.Context) (free func(), err error) {
 // parent, so to send one on it puts on the chain a sheet that may have no
 // record. One that has mined is no longer unsent, whatever the wallet lists:
 // it can stop between sending a sheet and noting so. A coin locked to some
-// other key is passed over too.
+// other key is passed over too, and so is one the node shows spent: a wallet
+// whose send timed out may list the coins as free though the sheet landed.
 func (t *Trees) coins(ctx context.Context, o Order) ([]Coin, error) {
-	coins, odd := t.Maker.CoinsHeld(ctx)
-	if odd != nil && !errors.Is(odd, ErrOddCoin) {
-		return nil, odd
-	}
+	// Asked before the coins and after: a sheet the wallet drops or finishes
+	// signing between is then still passed over, and not taken for a sent one.
 	unsent, err := t.Maker.Unsent(ctx)
 	if err != nil {
 		return nil, err
 	}
+	coins, odd := t.Maker.CoinsHeld(ctx)
+	if odd != nil && !errors.Is(odd, ErrOddCoin) {
+		return nil, odd
+	}
+	after, err := t.Maker.Unsent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	unsent = append(unsent, after...)
 	unsent = slices.DeleteFunc(unsent, func(id chainhash.Hash) bool {
 		if !slices.ContainsFunc(coins, func(c Coin) bool { return *c.Tx.TxID() == id }) {
 			return false
@@ -253,6 +261,9 @@ func (t *Trees) coins(ctx context.Context, o Order) ([]Coin, error) {
 		bad := -1
 		for i := range picked {
 			_, err := t.Maker.keyOf(ctx, &picked[i])
+			if err == nil {
+				err = t.spent(ctx, &picked[i])
+			}
 			if errors.Is(err, ErrOddCoin) {
 				bad, odd = i, errors.Join(odd, err)
 				break
@@ -267,6 +278,27 @@ func (t *Trees) coins(ctx context.Context, o Order) ([]Coin, error) {
 		p := picked[bad].outpoint()
 		coins = slices.DeleteFunc(coins, func(c Coin) bool { return c.outpoint() == p })
 	}
+}
+
+// spendLook bounds the asking after one coin: a node that does not answer
+// holds up no sheet, for a spent coin does no harm but to be refused.
+const spendLook = 10 * time.Second
+
+// spent is ErrOddCoin when the node shows c spent, whatever the wallet lists.
+// A node prunes a transaction once all of it is spent, so one that has mined
+// and is not known counts too; were the node only behind, the next Fund asks
+// again.
+func (t *Trees) spent(ctx context.Context, c *Coin) error {
+	ctx, cancel := context.WithTimeout(ctx, spendLook)
+	defer cancel()
+	by, err := t.Spends.Spender(ctx, c.Tx.TxID().String(), c.Vout)
+	if nodeapi.IsNotFound(err) && c.Tx.MerklePath != nil {
+		return fmt.Errorf("%w: %s.%d has mined and the node no longer holds it", ErrOddCoin, c.Tx.TxID(), c.Vout)
+	}
+	if err != nil || by == "" {
+		return nil //nolint:nilerr // not known to be spent
+	}
+	return fmt.Errorf("%w: %s.%d is spent by %s, though the wallet lists it", ErrOddCoin, c.Tx.TxID(), c.Vout, by)
 }
 
 // finish finishes a tree sent before, or perhaps sent: unless it has mined,

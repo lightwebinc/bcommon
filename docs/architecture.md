@@ -101,7 +101,7 @@ beside the standard library and, where noted, go-sdk.
 | 3 | `boxrec` | `carrier`, `cbor`, `guard`, `pushdrop`, `record` | yes |
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
-| 6 | `hoststamp` | `bwallet`, `carrier`, `funding`, `guard`, `mint`, `nodeapi`, `postage`, `producer`, `publish`, `unicast` | yes |
+| 8 | `hoststamp` | `bwallet`, `carrier`, `funding`, `guard`, `mint`, `nodeapi`, `postage`, `producer`, `publish`, `unicast`, `walletsheet` | yes |
 | 7 | `walletsheet` | `funding`, `guard`, `mint`, `nodeapi`, `purse` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
 | 7 | `walletfund` | `bwallet`, `guard`, `headers`, `nodeapi`, `purse` | yes |
@@ -117,7 +117,7 @@ Every edge inside the module:
   walletsheet ▶ purse, funding, guard, mint, nodeapi
   walletfund ▶ purse, bwallet, guard, headers, nodeapi
   hoststamp ─▶ bwallet, carrier, funding, guard, mint, nodeapi, postage,
-               producer, publish, unicast
+               producer, publish, unicast, walletsheet
   chaincfg ──▶ bwallet, feepolicy, headers, mint, nodeapi, publish
   door     ──▶ postage, verify
   postage  ──▶ carrier, guard, pushdrop, verify

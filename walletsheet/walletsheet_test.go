@@ -46,6 +46,7 @@ type fake struct {
 	log     []string
 	spoil   func(*transaction.Transaction) // what a wallet gone wrong does
 	signBad func(*transaction.Transaction)
+	draftID bool // lists the change of an unsigned action by its draft's txid
 	sendBad error
 	rate    uint64 // satoshis per 1,000 bytes; 0 is theirs
 	goRefs  bool   // finds a txid in a reference's bytes, not in their base64
@@ -292,7 +293,11 @@ func (f *fake) ListOutputs(_ context.Context, a wallet.ListOutputsArgs, _ string
 	}
 	res := &wallet.ListOutputsResult{TotalOutputs: uint32(len(got)), Outputs: page(got, a.Limit, a.Offset)}
 	beef := transaction.NewBeefV2()
-	for _, o := range res.Outputs {
+	for i, o := range res.Outputs {
+		if slices.ContainsFunc(f.acts, func(x *act) bool { return x.tx == txs[o.Outpoint.Txid] && x.status == wallet.ActionStatusUnsigned }) && !f.draftID {
+			res.Outputs[i].Outpoint = transaction.Outpoint{} // as walletd was seen to
+			continue
+		}
 		b, _ := txs[o.Outpoint.Txid].BEEF()
 		if err := beef.MergeBeefBytes(b); err != nil {
 			return nil, err
@@ -935,8 +940,14 @@ func TestStoppedBeforeSigning(t *testing.T) {
 		t.Fatal("unsigned and listed as unsent")
 	}
 	// A wallet that lists its change all the same: nothing is built on it.
-	if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 0 || !errors.Is(err, walletsheet.ErrOddCoin) {
-		t.Fatalf("%d coins, %v", len(coins), err)
+	for _, r.f.draftID = range []bool{false, true} {
+		if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 0 || !errors.Is(err, walletsheet.ErrOddCoin) {
+			t.Fatalf("%d coins, %v", len(coins), err)
+		}
+	}
+	r.fund(700)
+	if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 1 || !errors.Is(err, walletsheet.ErrOddCoin) {
+		t.Fatalf("beside a good one: %d coins, %v", len(coins), err)
 	}
 }
 
@@ -998,6 +1009,53 @@ func TestNoChildOfUnsent(t *testing.T) {
 	}
 	tr.Record = func(funding.Tree) error { return nil }
 	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) {
+		t.Fatal(err)
+	}
+}
+
+// dropping is a wallet that gives up what it holds unsent as soon as it has
+// listed its coins.
+type dropping struct{ *fake }
+
+func (d dropping) ListOutputs(ctx context.Context, a wallet.ListOutputsArgs, s string) (*wallet.ListOutputsResult, error) {
+	res, err := d.fake.ListOutputs(ctx, a, s)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, x := range d.acts {
+		if x.status == wallet.ActionStatusNoSend {
+			x.status = ""
+		}
+	}
+	return res, err
+}
+
+// A sheet dropped while the coins are chosen is no parent: its child could
+// never be sent, and would hold off every other.
+func TestNoChildOfDropped(t *testing.T) {
+	r := newRig(t)
+	r.hold(order(4, 100, r.fund(5000)))
+	r.m.Wallet = dropping{r.f}
+	tr := r.trees(chain{})
+	tr.Named = true
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, _, err := tr.Fund(ctx, 4); !errors.Is(err, walletsheet.ErrCoinShort) {
+		t.Fatal(err)
+	}
+}
+
+// A coin the node shows spent is not picked, whatever the wallet lists.
+func TestSpentCoinPassedOver(t *testing.T) {
+	r := newRig(t)
+	r.fund(5000)
+	tr := r.trees(allMined{})
+	tr.Named = true
+	tr.Spends = spender(strings.Repeat("ee", 32))
+	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) || !strings.Contains(err.Error(), "is spent by eeee") {
+		t.Fatal(err)
+	}
+	tr.Spends = spender("?") // a node that does not say holds up nothing
+	if _, _, _, err := tr.Fund(t.Context(), 4); err != nil {
 		t.Fatal(err)
 	}
 }

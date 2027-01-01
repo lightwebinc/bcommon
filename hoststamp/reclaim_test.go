@@ -275,7 +275,7 @@ func TestReclaimTakenOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.reclaimMined(tx, *rec, height, mp)
+	h.reclaimMined(r.ctx, tx, *rec, height, mp)
 	if got := r.home.Pool.Balance(); got != pool {
 		t.Fatalf("taken twice: pool %d, want %d", got, pool)
 	}

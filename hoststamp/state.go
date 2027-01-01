@@ -87,6 +87,11 @@ type reclaimRecord struct {
 	// Alone is a reclaim of one sheet, tried after refusals in a row:
 	// refused again with nothing named, its parts are abandoned.
 	Alone bool `json:"alone,omitempty"`
+	// Compartment is the wallet compartment the coin goes back to, "" for
+	// the home. Taking is the transaction whose coin the wallet was asked to
+	// take, recorded before it is.
+	Compartment string `json:"compartment,omitempty"`
+	Taking      string `json:"taking,omitempty"`
 }
 
 type spentRecord struct {
@@ -100,6 +105,31 @@ type pendingTree struct {
 	Tree  funding.Tree   `json:"tree"`
 	Coin  bwallet.Output `json:"coin"`
 	Asked int            `json:"asked,omitempty"`
+	// Compartment is the wallet compartment that paid, "" for the home.
+	Compartment string `json:"compartment,omitempty"`
+}
+
+// openFor refuses a state with a sheet or a reclaim under way that belongs
+// to other coin than name's (a compartment, or "" for the home): only the
+// one that started it can finish it, and its coin would be lost here.
+func (s *state) openFor(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	who := func(n string) string {
+		if n == "" {
+			return "the home"
+		}
+		return fmt.Sprintf("the compartment %q", n)
+	}
+	for _, p := range s.Pending {
+		if p.Compartment != name {
+			return fmt.Errorf("hoststamp: %s: sheet %s is not settled and was paid for by %s, not by %s: settle it there first (RetireAll)", s.path, p.Tree.Txid, who(p.Compartment), who(name))
+		}
+	}
+	if s.Reclaim != nil && s.Reclaim.Compartment != name {
+		return fmt.Errorf("hoststamp: %s: a reclaim under way pays %s, not %s: finish it there first (RetireAll)", s.path, who(s.Reclaim.Compartment), who(name))
+	}
+	return nil
 }
 
 // carrierRecord is one topic's carrier.
@@ -212,9 +242,13 @@ func (s *state) pending() []pendingTree {
 }
 
 func (s *state) prepare(tree funding.Tree, coin bwallet.Output) error {
+	return s.addPending(pendingTree{Tree: tree, Coin: coin})
+}
+
+func (s *state) addPending(p pendingTree) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Pending = append(s.Pending, pendingTree{Tree: tree, Coin: coin})
+	s.Pending = append(s.Pending, p)
 	if err := s.save(); err != nil {
 		s.Pending = s.Pending[:len(s.Pending)-1]
 		return err
