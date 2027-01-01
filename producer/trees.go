@@ -1061,7 +1061,8 @@ func (t *Trees) Held() []funding.Tree {
 // switches to it before more are minted. The tree is rebuilt from its
 // record, so an unmined one needs the BEEF it is kept as; the record's
 // proof is kept as the minimal path. A tree locked to another identity is
-// not held, and one already held is held once.
+// not held, one already held is held once, and the current tree is not held
+// again beside itself.
 func (t *Trees) Hold(tree funding.Tree) error {
 	tx, err := funding.Rebuild(tree.RawHex, tree.BumpHex, tree.BeefHex)
 	if err == nil && tx.TxID().String() != tree.Txid {
@@ -1078,6 +1079,11 @@ func (t *Trees) Hold(tree funding.Tree) error {
 	}
 	t.relock()
 	defer t.unlock()
+	if t.State != nil {
+		if cur := t.State.Current(); cur != nil && cur.Txid == tree.Txid {
+			return nil
+		}
+	}
 	t.hold(tx, tree)
 	return nil
 }

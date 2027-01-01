@@ -255,13 +255,13 @@ type Maker struct {
 	// Slack is left to the miner above that fee, so that a wallet that
 	// counts a few bytes more has no reason to add a coin. 0 is
 	// DefaultSlack, or less at a rate where a wallet would take that for
-	// change.
+	// change. So much that it always would is refused.
 	Slack uint64
 	// MaxFee is the most a transaction pays the miner; 0 is DefaultMaxFee.
 	MaxFee uint64
 	// Journal is given each step before it is acted on, and required. Its
 	// error stops the step: a signed transaction that cannot be journaled is
-	// aborted.
+	// aborted. Calls come from whatever goroutines use the Maker.
 	Journal func(Event) error
 }
 
@@ -421,6 +421,11 @@ func (m *Maker) change(o Order) (uint64, error) {
 	if slack == 0 {
 		slack = max(min(DefaultSlack, cost), 1)
 	}
+	// A wallet left with twice what a change output costs adds one.
+	most := max(2*cost, slack+1)
+	if m.Slack >= 2*cost && m.Slack > 1 {
+		return 0, fmt.Errorf("walletsheet: a slack of %d satoshis: from %d on, a wallet at this rate makes it change", m.Slack, 2*cost)
+	}
 	const p2pkhOut = 8 + 1 + 25
 	stamps := uint64(o.Count) * o.Sats
 	count := func(n int) int { return len(util.VarInt(uint64(n)).Bytes()) } //nolint:gosec // a length
@@ -447,12 +452,7 @@ func (m *Maker) change(o Order) (uint64, error) {
 	if dust == 0 {
 		dust = m.Fees.Floor
 	}
-	// A wallet left with twice what a change output costs adds one.
-	if most := 2 * cost; slack < most {
-		dust = min(dust, most-slack)
-	} else {
-		dust = 1
-	}
+	dust = min(dust, most-slack)
 	if held < with+max(dust, 1) {
 		return 0, nil
 	}
@@ -477,10 +477,7 @@ func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActio
 		if drop == nil {
 			return nil, err
 		}
-		if aerr := drop(ctx); aerr != nil && !errors.Is(aerr, ErrNotHeld) {
-			return nil, fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
-		}
-		return nil, err
+		return nil, notDropped(err, drop(ctx))
 	}
 	if err != nil {
 		return refuse(err)
@@ -511,6 +508,17 @@ func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActio
 		h.Change = &Coin{Tx: tx, Vout: ev.Vout, KeyID: ev.KeyID}
 	}
 	return h, nil
+}
+
+// notDropped is err with what the abort that followed it answered.
+func notDropped(err, aerr error) error {
+	switch {
+	case aerr == nil:
+		return err
+	case errors.Is(aerr, ErrNotHeld):
+		return fmt.Errorf("%w (and the wallet may have sent it: %w)", err, aerr)
+	}
+	return fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
 }
 
 // chosen has the wallet choose the coins, sign and keep the transaction in
@@ -803,8 +811,6 @@ func (m *Maker) Abort(ctx context.Context, txid chainhash.Hash) error {
 // form names another action. When both fail the wallet's list says whether
 // anything is still held.
 func (m *Maker) abortTxid(ctx context.Context, txid chainhash.Hash) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
-	defer cancel()
 	text, err := base64.StdEncoding.DecodeString(txid.String())
 	if err != nil {
 		return err // 64 hex digits are base64
@@ -817,8 +823,10 @@ func (m *Maker) abortTxid(ctx context.Context, txid chainhash.Hash) error {
 	if second == nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
+	defer cancel()
 	st, err := m.status(ctx, txid)
-	if err == nil && st != wallet.ActionStatusNoSend {
+	if err == nil && (st == "" || st == statusFailed || sent(st)) {
 		return fmt.Errorf("%w: %s", ErrNotHeld, txid)
 	}
 	return errors.Join(first, second, err)
@@ -879,6 +887,14 @@ func (m *Maker) status(ctx context.Context, txid chainhash.Hash) (wallet.ActionS
 		}
 	})
 	return st, err
+}
+
+const statusFailed = wallet.ActionStatus(wallet.ActionResultStatusFailed)
+
+// sent reports whether a wallet that gives an action this status has sent it
+// or is about to.
+func sent(st wallet.ActionStatus) bool {
+	return st == wallet.ActionStatusUnproven || st == wallet.ActionStatusSending || st == wallet.ActionStatusCompleted
 }
 
 // actions gives each of the compartment's actions to f.

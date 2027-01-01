@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/nodeapi"
@@ -37,16 +37,19 @@ type Trees struct {
 	// required. The
 	// application drops the record when its TreeState adopts the tree. Its
 	// error stops the tree: the wallet is told to drop it, and a record that
-	// was saved all the same settles as purse.ErrSendFailed.
+	// was saved all the same settles as purse.ErrSendFailed. Calls come from
+	// whatever goroutines call Fund.
 	Record func(tree funding.Tree) error
-	// Proofs says when a tree has mined. Spends, when set, says that it
-	// never will, its coin being spent by another transaction
-	// (nodeapi.ErrDoubleSpent). Poll is how often they are asked.
+	// Proofs says when a tree has mined, and Spends that it never will, its
+	// coin being spent by another transaction (nodeapi.ErrDoubleSpent) or by
+	// none once the wallet has dropped it. Without that answer a tree that
+	// never mines would hold up every Fund after it. Poll is how often they
+	// are asked.
 	Proofs nodeapi.ProofSource
 	Spends nodeapi.SpendSource
 	Poll   time.Duration
 
-	mu sync.Mutex // held while a named tree is made
+	making chan struct{} // full while a named tree is made
 
 	pmu sync.Mutex
 	// owed are the trees this Trees sent, or may have, whose Fund gave up
@@ -96,12 +99,13 @@ func dead(err error) bool {
 	return errors.Is(err, nodeapi.ErrDoubleSpent) || errors.Is(err, purse.ErrSendFailed)
 }
 
-// nextOwed claims an owed tree that serves for count outputs under lock.
+// nextOwed claims an owed tree of count outputs under lock. One of another
+// count is not handed out: producer.Trees records the count it asked for.
 func (t *Trees) nextOwed(count int, lock *script.Script) (funding.Tree, *transaction.Transaction, bool) {
 	t.pmu.Lock()
 	defer t.pmu.Unlock()
 	for _, o := range t.owed {
-		if t.busy[o.Txid] || int64(o.Count) < int64(count) {
+		if t.busy[o.Txid] || int64(o.Count) != int64(count) {
 			continue
 		}
 		tx, err := funding.Rebuild(o.RawHex, o.BumpHex, o.BeefHex)
@@ -115,8 +119,8 @@ func (t *Trees) nextOwed(count int, lock *script.Script) (funding.Tree, *transac
 }
 
 func (t *Trees) validate() error {
-	if t.Maker == nil || t.Lock == nil || t.Record == nil || t.Proofs == nil {
-		return errors.New("walletsheet: Trees needs a Maker, a Lock, a Record and Proofs")
+	if t.Maker == nil || t.Lock == nil || t.Record == nil || t.Proofs == nil || t.Spends == nil {
+		return errors.New("walletsheet: Trees needs a Maker, a Lock, a Record, Proofs and Spends")
 	}
 	return nil
 }
@@ -125,7 +129,8 @@ func (t *Trees) validate() error {
 // outputs, records it, has it sent, and waits for its block, for as long as
 // ctx lasts. After an error that came once the tree was sent, or may have
 // been, the tree can still mine and is paid for, so the next Fund goes on
-// with that one and pays for no other. The trees of an earlier run it does
+// with that one and pays for no other. Only a Fund of another count pays for
+// another tree; Settle finishes the first. The trees of an earlier run it does
 // not know: a start first aborts what the wallet holds unsent and no record
 // names (Maker.Unsent), then runs Settle on each record, then calls Fund.
 func (t *Trees) Fund(ctx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
@@ -168,8 +173,11 @@ func (t *Trees) Fund(ctx context.Context, count int) (*transaction.Transaction, 
 // the change of a first that was then not recorded and aborted.
 func (t *Trees) make(ctx context.Context, o Order) (rec funding.Tree, tx *transaction.Transaction, sendErr, err error) {
 	if t.Named {
-		t.mu.Lock()
-		defer t.mu.Unlock()
+		free, err := t.oneAtATime(ctx)
+		if err != nil {
+			return rec, nil, nil, err
+		}
+		defer free()
 		if o.Coins, err = t.coins(ctx, o); err != nil {
 			return rec, nil, nil, err
 		}
@@ -188,12 +196,25 @@ func (t *Trees) make(ctx context.Context, o Order) (rec funding.Tree, tx *transa
 	if err != nil {
 		t.release(rec, err, false)
 		err = fmt.Errorf("walletsheet: record tree %s: %w", h.Txid(), err)
-		if aerr := t.Maker.Abort(ctx, h.Txid()); aerr != nil && !errors.Is(aerr, ErrNotHeld) {
-			err = fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
-		}
-		return rec, nil, nil, err
+		return rec, nil, nil, notDropped(err, t.Maker.Abort(ctx, h.Txid()))
 	}
 	return rec, h.Tx, t.Maker.Send(ctx, h.Txid()), nil
+}
+
+// oneAtATime waits for its turn to make a named tree, as long as ctx lasts.
+func (t *Trees) oneAtATime(ctx context.Context) (free func(), err error) {
+	t.pmu.Lock()
+	if t.making == nil {
+		t.making = make(chan struct{}, 1)
+	}
+	turn := t.making
+	t.pmu.Unlock()
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // coins picks the compartment's coins that pay for o. The change of a sheet
@@ -262,8 +283,9 @@ func (t *Trees) proof(ctx context.Context, tx *transaction.Transaction) (*transa
 
 // wait waits for tx's block after a send that answered serr. What the wallet
 // answers to a send settles little: it may refuse to send again a transaction
-// it sent before. So a refusal is held against the chain and then against the
-// wallet's own list, and only one that both bear out is purse.ErrSendFailed.
+// it sent before, and drop from its list one that mines after all. So a
+// refusal is purse.ErrSendFailed only when the wallet no longer lists the tree
+// and the node shows every coin of it unspent.
 func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr error) (*transaction.MerklePath, uint32, error) {
 	if serr != nil {
 		mp, height, err := t.proof(ctx, tx)
@@ -281,13 +303,16 @@ func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr erro
 			return nil, 0, fmt.Errorf("%w: %w", unsure, serr)
 		}
 		st, err := t.Maker.status(ctx, *tx.TxID())
+		out := sent(st)
+		if err == nil && !out {
+			out, err = t.onNode(ctx, tx)
+		}
 		switch {
+		case out: // it was sent before
 		case err != nil:
 			return nil, 0, fmt.Errorf("%w: %v; %w", unsure, serr, err) //nolint:errorlint // text: not known to have failed
-		case st == "" || st == wallet.ActionStatus(wallet.ActionResultStatusFailed):
+		case st == "" || st == statusFailed:
 			return nil, 0, fmt.Errorf("walletsheet: tree %s will not be sent: %w", tx.TxID(), serr)
-		case st == wallet.ActionStatusUnproven || st == wallet.ActionStatusSending || st == wallet.ActionStatusCompleted:
-			// Sent before.
 		default:
 			return nil, 0, fmt.Errorf("%w: %v; it holds it as %q", unsure, serr, st) //nolint:errorlint // text: not known to have failed
 		}
@@ -303,14 +328,33 @@ func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr erro
 	return mp, height, nil
 }
 
+// onNode reports whether the node shows a coin of tx spent by tx itself: it
+// has the tree. Only an answer for every coin is a no.
+func (t *Trees) onNode(ctx context.Context, tx *transaction.Transaction) (bool, error) {
+	var unknown error
+	for _, in := range tx.Inputs {
+		by, err := t.Spends.Spender(ctx, in.SourceTXID.String(), in.SourceTxOutIndex)
+		switch {
+		case err != nil:
+			unknown = errors.Join(unknown, err)
+		case strings.EqualFold(by, tx.TxID().String()):
+			return true, nil
+		case by != "":
+			unknown = errors.Join(unknown, &nodeapi.SpentError{Txid: tx.TxID().String(), Outpoint: fmt.Sprintf("%s.%d", in.SourceTXID, in.SourceTxOutIndex), By: by})
+		}
+	}
+	return false, unknown
+}
+
 // Settle finishes a recorded tree: unless it has mined, the wallet is told to
 // send it (again), and its block is waited for. It returns the record with
 // its proof, for producer.Trees.Hold. The record can go after two errors:
 //   - one wrapping nodeapi.ErrDoubleSpent: another transaction spent the
 //     tree's coin, and the tree never mines;
-//   - one wrapping purse.ErrSendFailed: no block has the tree, and the wallet
-//     refuses to send it and no longer lists it, as one it aborted. Nothing
-//     else sends it, unless the application gave the record to another.
+//   - one wrapping purse.ErrSendFailed: no block has the tree, the node shows
+//     its coins unspent, and the wallet refuses to send it and no longer
+//     lists it, as one it aborted. Nothing else sends it, unless the
+//     application gave the record to another.
 //
 // After any other error, ErrBusy too, the record stays and Settle is run
 // again.

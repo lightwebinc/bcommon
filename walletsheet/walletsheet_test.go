@@ -51,6 +51,8 @@ type fake struct {
 	goRefs  bool   // finds a txid in a reference's bytes, not in their base64
 	noAbort error
 	lose    int // sends whose answer is lost
+
+	sentAnyway bool
 }
 
 func (f *fake) fee(size int) uint64 {
@@ -156,6 +158,9 @@ func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ stri
 	f.acts = append(f.acts, x)
 	if len(a.Inputs) == 0 {
 		x.status = wallet.ActionStatusNoSend
+		if f.sentAnyway {
+			x.status, f.sentAnyway, f.spoil = wallet.ActionStatusUnproven, false, nil
+		}
 		for _, in := range tx.Inputs {
 			in.UnlockingScript = &script.Script{0x51}
 		}
@@ -591,7 +596,7 @@ func TestTreesStopped(t *testing.T) {
 	r := newRig(t)
 	mined := chain{}
 	var recs []funding.Tree
-	tr := &walletsheet.Trees{Maker: r.m, Identity: "id", Funder: "wallet", Sats: 100, Proofs: mined, Poll: 1,
+	tr := &walletsheet.Trees{Maker: r.m, Identity: "id", Funder: "wallet", Sats: 100, Proofs: mined, Spends: spender(""), Poll: 1,
 		Lock:   func(context.Context) (*script.Script, error) { return stampLock, nil },
 		Record: func(x funding.Tree) error { recs = append(recs, x); return nil }}
 
@@ -709,7 +714,7 @@ func TestTreesAtOnce(t *testing.T) {
 	r := newRig(t)
 	r.fund(4000) // one coin: each tree spends the last one's change
 	r.m.Journal = func(walletsheet.Event) error { return nil }
-	tr := &walletsheet.Trees{Maker: r.m, Identity: "id", Sats: 100, Named: true, Proofs: allMined{}, Poll: 1,
+	tr := &walletsheet.Trees{Maker: r.m, Identity: "id", Sats: 100, Named: true, Proofs: allMined{}, Spends: spender(""), Poll: 1,
 		Lock:   func(context.Context) (*script.Script, error) { return stampLock, nil },
 		Record: func(funding.Tree) error { return nil }}
 	errs := make(chan error, 4)
@@ -732,7 +737,7 @@ func (allMined) Proof(_ context.Context, id string) (*transaction.MerklePath, ui
 }
 
 func (r *rig) trees(p nodeapi.ProofSource) *walletsheet.Trees {
-	return &walletsheet.Trees{Maker: r.m, Identity: "id", Funder: "wallet", Sats: 100, Proofs: p, Poll: time.Millisecond,
+	return &walletsheet.Trees{Maker: r.m, Identity: "id", Funder: "wallet", Sats: 100, Proofs: p, Spends: spender(""), Poll: time.Millisecond,
 		Lock:   func(context.Context) (*script.Script, error) { return stampLock, nil },
 		Record: func(funding.Tree) error { return nil }}
 }
@@ -981,7 +986,12 @@ func TestNoChildOfUnsent(t *testing.T) {
 
 type spender string
 
-func (s spender) Spender(context.Context, string, uint32) (string, error) { return string(s), nil }
+func (s spender) Spender(context.Context, string, uint32) (string, error) {
+	if s == "?" {
+		return "", nodeapi.ErrSpendUnknown
+	}
+	return string(s), nil
+}
 
 // Settle says when a tree is over, and why.
 func TestSettleDead(t *testing.T) {
@@ -994,6 +1004,16 @@ func TestSettleDead(t *testing.T) {
 	}
 	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, purse.ErrSendFailed) {
 		t.Fatalf("aborted: %v", err)
+	}
+	// The node has the tree, or cannot say: it is waited for, and owed.
+	for _, by := range []spender{spender(rec.Txid), "?"} {
+		tr.Spends = by
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		_, err := tr.Settle(ctx, rec)
+		cancel()
+		if err == nil || errors.Is(err, purse.ErrSendFailed) || errors.Is(err, nodeapi.ErrDoubleSpent) {
+			t.Fatalf("spender %q: %v", by, err)
+		}
 	}
 	tr.Spends = spender(strings.Repeat("ee", 32))
 	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, nodeapi.ErrDoubleSpent) {
@@ -1123,5 +1143,63 @@ func TestSettleBusy(t *testing.T) {
 	// Settled, it is owed no more: the next Fund makes a new one.
 	if tx, _, _, err := tr.Fund(t.Context(), 4); err != nil || tx.TxID().String() == rec.Txid {
 		t.Fatal("the settled tree again", err)
+	}
+}
+
+// An owed tree serves only a Fund of its own count, which is what
+// producer.Trees records.
+func TestOwedOfAnotherCount(t *testing.T) {
+	r := newRig(t)
+	r.f.lose = 1
+	tr := r.trees(chain{})
+	var recs []funding.Tree
+	tr.Record = func(x funding.Tree) error { recs = append(recs, x); return nil }
+	if _, _, _, err := tr.Fund(t.Context(), 10); err == nil {
+		t.Fatal("the answer was lost")
+	}
+	tr.Proofs = allMined{}
+	tx, _, _, err := tr.Fund(t.Context(), 4)
+	if err != nil || len(recs) != 2 || tx.TxID().String() != recs[1].Txid {
+		t.Fatalf("%d recorded, %v", len(recs), err)
+	}
+	if tx, _, _, err = tr.Fund(t.Context(), 10); err != nil || len(recs) != 2 || tx.TxID().String() != recs[0].Txid {
+		t.Fatalf("%d recorded, %v", len(recs), err)
+	}
+}
+
+// A Fund waiting for its turn gives up with its context.
+func TestTurnEndsWithContext(t *testing.T) {
+	r := newRig(t)
+	r.fund(5000)
+	tr := r.trees(allMined{})
+	tr.Named = true
+	in, out := make(chan struct{}), make(chan struct{})
+	tr.Record = func(funding.Tree) error { close(in); <-out; return nil }
+	done := make(chan error, 1)
+	go func() { _, _, _, err := tr.Fund(t.Context(), 4); done <- err }()
+	<-in
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if _, _, _, err := tr.Fund(ctx, 4); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	close(out)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A wallet that sent what it was asked to hold is told of.
+func TestRefusedAndSent(t *testing.T) {
+	r := newRig(t)
+	r.m.MaxFee = 1
+	r.f.spoil = func(*transaction.Transaction) { r.f.sentAnyway = true }
+	if _, err := r.m.Hold(t.Context(), order(4, 100, nil)); !errors.Is(err, walletsheet.ErrFee) || !errors.Is(err, walletsheet.ErrNotHeld) {
+		t.Fatal(err)
+	}
+	r.m.Slack = 1000
+	r.m.MaxFee = 0
+	if _, err := r.m.Hold(t.Context(), order(4, 100, r.fund(5000))); err == nil || errors.Is(err, walletsheet.ErrAdded) {
+		t.Fatalf("slack: %v", err)
 	}
 }
