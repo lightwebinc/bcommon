@@ -934,6 +934,10 @@ func TestStoppedBeforeSigning(t *testing.T) {
 	if ids, _ := r.m.Unsent(t.Context()); len(ids) != 0 {
 		t.Fatal("unsigned and listed as unsent")
 	}
+	// A wallet that lists its change all the same: nothing is built on it.
+	if coins, err := r.m.CoinsHeld(t.Context()); len(coins) != 0 || !errors.Is(err, walletsheet.ErrOddCoin) {
+		t.Fatalf("%d coins, %v", len(coins), err)
+	}
 }
 
 // Outputs that are not the compartment's coins do not stop it.
@@ -966,7 +970,7 @@ func TestOddCoins(t *testing.T) {
 func TestNoChildOfUnsent(t *testing.T) {
 	r := newRig(t)
 	coin := r.fund(5000)
-	h := r.hold(order(4, 100, coin)) // and the run stopped
+	r.hold(order(4, 100, coin)) // and the run stopped
 	tr := r.trees(chain{})
 	tr.Named = true
 	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) {
@@ -979,7 +983,7 @@ func TestNoChildOfUnsent(t *testing.T) {
 	}
 
 	r = newRig(t)
-	h = r.hold(order(4, 100, r.fund(5000)))
+	h := r.hold(order(4, 100, r.fund(5000)))
 	tr = r.trees(chain{})
 	tr.Named = true
 	if err := r.m.Abort(t.Context(), h.Txid()); err != nil {

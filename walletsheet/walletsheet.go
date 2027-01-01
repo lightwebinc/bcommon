@@ -557,14 +557,19 @@ func (m *Maker) chosen(ctx context.Context, args wallet.CreateActionArgs) (*tran
 	return tx, drop, signedAs(tx, res.Txid)
 }
 
+// signed reports whether each input has a script, or a block has tx.
+func signed(tx *transaction.Transaction) bool {
+	return tx.MerklePath != nil || !slices.ContainsFunc(tx.Inputs, func(in *transaction.TransactionInput) bool {
+		return in.UnlockingScript == nil || len(*in.UnlockingScript) == 0
+	})
+}
+
 // signedAs holds a transaction the wallet calls signed to having a script for
 // each input, and to the id the wallet knows it by: what is recorded and sent
 // is that id.
 func signedAs(tx *transaction.Transaction, id chainhash.Hash) error {
-	for i, in := range tx.Inputs {
-		if in.UnlockingScript == nil || len(*in.UnlockingScript) == 0 {
-			return fmt.Errorf("%w: input %d is not signed", ErrChanged, i)
-		}
+	if !signed(tx) {
+		return fmt.Errorf("%w: it is not signed", ErrChanged)
 	}
 	if id != (chainhash.Hash{}) && id != *tx.TxID() {
 		return fmt.Errorf("%w: the wallet calls it %s, and it is %s", ErrChanged, id, tx.TxID())
@@ -979,6 +984,10 @@ func (m *Maker) CoinsHeld(ctx context.Context) ([]Coin, error) {
 				tx := beef.FindAtomicTransaction(o.Outpoint.Txid.String())
 				if tx == nil || uint64(o.Outpoint.Index) >= uint64(len(tx.Outputs)) || o.CustomInstructions == "" {
 					odd = append(odd, fmt.Errorf("%w: %s.%d came without its transaction or its key id", ErrOddCoin, o.Outpoint.Txid, o.Outpoint.Index))
+					continue
+				}
+				if !signed(tx) {
+					odd = append(odd, fmt.Errorf("%w: %s.%d is of a transaction nobody signed", ErrOddCoin, o.Outpoint.Txid, o.Outpoint.Index))
 					continue
 				}
 				coins = append(coins, Coin{Tx: tx, Vout: o.Outpoint.Index, KeyID: o.CustomInstructions})
