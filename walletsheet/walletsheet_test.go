@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -29,6 +30,7 @@ var theirs = mint.Fees{Rate: mint.Rate{Sats: 250, Bytes: 1000}, Floor: 1, Dust: 
 // worth is left to the miner, and lists come ten at a time.
 type fake struct {
 	wallet.Interface
+	mu      sync.Mutex
 	n       int
 	acts    []*act
 	log     []string
@@ -70,6 +72,8 @@ func proven(tx *transaction.Transaction) *transaction.MerklePath {
 }
 
 func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(a.Options.SendWith) > 0 {
 		id := a.Options.SendWith[0]
 		f.log = append(f.log, "send")
@@ -91,11 +95,12 @@ func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ stri
 	tx := transaction.NewTransaction()
 	var in, out uint64
 	for _, i := range a.Inputs {
-		_, src, _, err := transaction.ParseBeef(a.InputBEEF)
+		beef, _, _, err := transaction.ParseBeef(a.InputBEEF)
 		if err != nil {
 			return nil, err
 		}
 		id := i.Outpoint.Txid
+		src := beef.FindAtomicTransaction(id.String())
 		tx.AddInput(&transaction.TransactionInput{SourceTXID: &id, SourceTxOutIndex: i.Outpoint.Index, SourceTransaction: src, SequenceNumber: transaction.MaxTxInSequenceNum})
 		in += src.Outputs[i.Outpoint.Index].Satoshis
 	}
@@ -161,6 +166,8 @@ func oneGeneration(tx *transaction.Transaction) []byte {
 }
 
 func (f *fake) SignAction(_ context.Context, a wallet.SignActionArgs, _ string) (*wallet.SignActionResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.log = append(f.log, "sign")
 	for _, x := range f.acts {
 		if x.ref != string(a.Reference) {
@@ -183,6 +190,8 @@ func (f *fake) SignAction(_ context.Context, a wallet.SignActionArgs, _ string) 
 }
 
 func (f *fake) AbortAction(_ context.Context, a wallet.AbortActionArgs, _ string) (*wallet.AbortActionResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.log = append(f.log, "abort")
 	for _, x := range f.acts {
 		if (x.ref == string(a.Reference) || x.tx.TxID().String() == string(a.Reference)) &&
@@ -204,6 +213,8 @@ func page[T any](all []T, limit, offset *uint32) []T {
 }
 
 func (f *fake) ListActions(_ context.Context, a wallet.ListActionsArgs, _ string) (*wallet.ListActionsResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var got []wallet.Action
 	for _, x := range f.acts {
 		if x.status == "" || slices.ContainsFunc(a.Labels, func(l string) bool { return !slices.Contains(x.labels, l) }) {
@@ -215,6 +226,8 @@ func (f *fake) ListActions(_ context.Context, a wallet.ListActionsArgs, _ string
 }
 
 func (f *fake) ListOutputs(_ context.Context, a wallet.ListOutputsArgs, _ string) (*wallet.ListOutputsResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	spent := map[transaction.Outpoint]bool{}
 	for _, x := range f.acts {
 		for _, in := range x.tx.Inputs {
@@ -283,7 +296,11 @@ func (r *rig) fund(sats uint64) *walletsheet.Coin {
 }
 
 func order(n int, sats uint64, c *walletsheet.Coin) walletsheet.Order {
-	return walletsheet.Order{Lock: stampLock, Count: n, Sats: sats, Coin: c}
+	o := walletsheet.Order{Lock: stampLock, Count: n, Sats: sats}
+	if c != nil {
+		o.Coins = []walletsheet.Coin{*c}
+	}
+	return o
 }
 
 // A compartment lives on its first coin: each sheet spends the last one's
@@ -538,7 +555,7 @@ func TestTreesStopped(t *testing.T) {
 	var recs []funding.Tree
 	tr := &walletsheet.Trees{Maker: r.m, Identity: "id", Funder: "wallet", Sats: 100, Proofs: mined, Poll: 1,
 		Lock:   func(context.Context) (*script.Script, error) { return stampLock, nil },
-		Record: func(x funding.Tree, _ *walletsheet.Coin) error { recs = append(recs, x); return nil }}
+		Record: func(x funding.Tree) error { recs = append(recs, x); return nil }}
 
 	// The wallet cannot be reached for the send.
 	r.f.sendBad = errors.New("connection refused")
@@ -574,11 +591,104 @@ func TestTreesStopped(t *testing.T) {
 
 	// A record that cannot be saved: nothing is sent and the coins are back.
 	r.f.log = nil
-	tr.Record = func(funding.Tree, *walletsheet.Coin) error { return errors.New("disk full") }
+	tr.Record = func(funding.Tree) error { return errors.New("disk full") }
 	if _, _, _, err := tr.Fund(t.Context(), 4); err == nil {
 		t.Fatal("sent with no record")
 	}
 	if !slices.Equal(r.f.log, []string{"create", "abort"}) {
 		t.Fatalf("calls %v", r.f.log)
 	}
+}
+
+func (f *fake) InternalizeAction(_ context.Context, a wallet.InternalizeActionArgs, _ string) (*wallet.InternalizeActionResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, tx, _, err := transaction.ParseBeef(a.Tx)
+	if err != nil {
+		return nil, err
+	}
+	o := a.Outputs[0]
+	if o.Protocol != wallet.InternalizeProtocolBasketInsertion || tx.MerklePath == nil {
+		return nil, errors.New("want a mined basket insertion")
+	}
+	outs := make([]wallet.CreateActionOutput, len(tx.Outputs))
+	outs[o.OutputIndex] = wallet.CreateActionOutput{Satoshis: tx.Outputs[o.OutputIndex].Satoshis, Basket: o.InsertionRemittance.Basket,
+		CustomInstructions: o.InsertionRemittance.CustomInstructions}
+	f.acts = append(f.acts, &act{tx: tx, outs: outs, labels: a.Labels, status: wallet.ActionStatusCompleted})
+	return &wallet.InternalizeActionResult{Accepted: true}, nil
+}
+
+// Coin that comes back is less than the sheet it paid for, so a sheet is paid
+// for by several of the compartment's coins, and by nothing else.
+func TestSeveralCoins(t *testing.T) {
+	r := newRig(t)
+	for i := range uint32(3) {
+		lock, err := r.m.BackScript(t.Context(), "web 1 back")
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := r.f.pool(300)
+		tx := transaction.NewTransaction()
+		tx.LockTime = 1000 + i // a block of its own
+		tx.AddInput(in)
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 250, LockingScript: lock})
+		proven(tx)
+		if err := r.m.Take(t.Context(), tx, 0, "web 1 other"); err == nil {
+			t.Fatal("a coin of another key is taken")
+		}
+		if err := r.m.Take(t.Context(), tx, 0, "web 1 back"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coins, err := r.m.CoinsHeld(t.Context())
+	if err != nil || len(coins) != 3 {
+		t.Fatalf("%d coins, %v", len(coins), err)
+	}
+	if _, err := r.m.Pick(coins, stampLock, 4, 200); !errors.Is(err, walletsheet.ErrCoinShort) {
+		t.Fatal(err)
+	}
+	got, err := r.m.Pick(coins, stampLock, 4, 100)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%d picked, %v", len(got), err)
+	}
+	h, err := r.m.Hold(t.Context(), walletsheet.Order{Lock: stampLock, Count: 4, Sats: 100, Coins: got})
+	if err != nil || len(h.Tx.Inputs) != 3 {
+		t.Fatal(err)
+	}
+	for i, in := range h.Tx.Inputs {
+		if err := interpreter.NewEngine().Execute(interpreter.WithTx(h.Tx, i, in.SourceTxOutput()),
+			interpreter.WithForkID(), interpreter.WithAfterGenesis()); err != nil {
+			t.Fatalf("input %d: %v", i, err)
+		}
+	}
+	if _, err := r.m.Hold(t.Context(), walletsheet.Order{Lock: stampLock, Count: 1, Sats: 1, Coins: []walletsheet.Coin{coins[0], coins[0]}}); err == nil {
+		t.Fatal("one coin named twice")
+	}
+}
+
+// Trees minted at once never name one coin twice.
+func TestTreesAtOnce(t *testing.T) {
+	r := newRig(t)
+	r.fund(4000) // one coin: each tree spends the last one's change
+	r.m.Journal = func(walletsheet.Event) error { return nil }
+	tr := &walletsheet.Trees{Maker: r.m, Identity: "id", Sats: 100, Named: true, Proofs: allMined{}, Poll: 1,
+		Lock:   func(context.Context) (*script.Script, error) { return stampLock, nil },
+		Record: func(funding.Tree) error { return nil }}
+	errs := make(chan error, 4)
+	for range 4 {
+		go func() { _, _, _, err := tr.Fund(t.Context(), 4); errs <- err }()
+	}
+	for range 4 {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+type allMined struct{}
+
+func (allMined) Proof(_ context.Context, id string) (*transaction.MerklePath, uint32, error) {
+	h, _ := chainhash.NewHashFromHex(id)
+	yes, dummy := true, chainhash.Hash(goldentest.Fill(0x33))
+	return transaction.NewMerklePath(7, [][]*transaction.PathElement{{{Offset: 0, Hash: &dummy}, {Offset: 1, Hash: h, Txid: &yes}}}), 7, nil
 }

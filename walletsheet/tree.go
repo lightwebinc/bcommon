@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -25,20 +26,23 @@ type Trees struct {
 	Sats             uint64
 	// Lock is the funding lock of the tree's outputs.
 	Lock func(ctx context.Context) (*script.Script, error)
-	// Coin, when set, hands out the compartment's coin for a tree, once.
-	// Nil lets the wallet choose the coins.
-	Coin func(ctx context.Context) (*Coin, error)
-	// Record saves a tree the wallet signed, before it is sent, and next,
-	// the compartment's coin once the tree is, or nil. It is required. The
+	// Named has every tree paid for by the compartment's own coins, chosen
+	// from the wallet's basket when the tree is made. Without it the wallet
+	// chooses from its general pool.
+	Named bool
+	// Record saves a tree the wallet signed, before it is sent, and is
+	// required. The
 	// application drops the record when its TreeState adopts the tree. Its
 	// error stops the tree: the wallet is told to drop it.
-	Record func(tree funding.Tree, next *Coin) error
+	Record func(tree funding.Tree) error
 	// Proofs says when a tree has mined. Spends, when set, says that it
 	// never will, its coin being spent by another transaction
 	// (nodeapi.ErrDoubleSpent). Poll is how often they are asked.
 	Proofs nodeapi.ProofSource
 	Spends nodeapi.SpendSource
 	Poll   time.Duration
+
+	mu sync.Mutex
 }
 
 func (t *Trees) validate() error {
@@ -60,49 +64,59 @@ func (t *Trees) Fund(ctx context.Context, count int) (*transaction.Transaction, 
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	o := Order{Lock: lock, Count: count, Sats: t.Sats}
-	if t.Coin != nil {
-		if o.Coin, err = t.Coin(ctx); err != nil {
-			return nil, nil, 0, err
-		}
-		if o.Coin == nil {
-			return nil, nil, 0, errors.New("walletsheet: no coin for the compartment")
-		}
-	}
-	h, err := t.Maker.Hold(ctx, o)
+	h, serr, err := t.make(ctx, Order{Lock: lock, Count: count, Sats: t.Sats})
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	keep, err := funding.KeepBEEF(h.Tx, nil)
-	if err == nil {
-		err = t.Record(funding.Tree{IdentityKeyHex: t.Identity, Txid: h.Txid().String(), RawHex: h.Tx.Hex(), BeefHex: keep,
-			Sats: t.Sats, Count: uint32(count), Funder: t.Funder}, h.Change) //nolint:gosec // at most MaxFundingOutputs
-	}
-	if err != nil {
-		err = fmt.Errorf("walletsheet: record tree %s: %w", h.Txid(), err)
-		if aerr := t.Maker.Abort(ctx, h.Txid()); aerr != nil {
-			err = fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
-		}
-		return nil, nil, 0, err
-	}
-	mp, height, err := t.send(ctx, h.Tx)
+	mp, height, err := t.wait(ctx, h.Tx, serr)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	return h.Tx, mp, height, nil
 }
 
-// send has the wallet send tx and waits for its block. What the wallet
+// make has a tree held, recorded and sent, and returns what the sending
+// answered beside it. With Named it makes one at a time: a second would
+// otherwise choose the coins the first was about to, or the change of a first
+// that was then not recorded and aborted.
+func (t *Trees) make(ctx context.Context, o Order) (h *Held, sendErr, err error) {
+	if t.Named {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		coins, err := t.Maker.CoinsHeld(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if o.Coins, err = t.Maker.Pick(coins, o.Lock, o.Count, o.Sats); err != nil {
+			return nil, nil, err
+		}
+	}
+	if h, err = t.Maker.Hold(ctx, o); err != nil {
+		return nil, nil, err
+	}
+	keep, err := funding.KeepBEEF(h.Tx, nil)
+	if err == nil {
+		err = t.Record(funding.Tree{IdentityKeyHex: t.Identity, Txid: h.Txid().String(), RawHex: h.Tx.Hex(), BeefHex: keep,
+			Sats: t.Sats, Count: uint32(o.Count), Funder: t.Funder}) //nolint:gosec // at most MaxFundingOutputs
+	}
+	if err != nil {
+		err = fmt.Errorf("walletsheet: record tree %s: %w", h.Txid(), err)
+		if aerr := t.Maker.Abort(ctx, h.Txid()); aerr != nil {
+			err = fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
+		}
+		return nil, nil, err
+	}
+	return h, t.Maker.Send(ctx, h.Txid()), nil
+}
+
+// wait waits for tx's block after a send that answered serr. What the wallet
 // answers settles nothing: it may refuse to send again a transaction it sent
-// before. So its error is returned only when the block does not come.
-func (t *Trees) send(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
-	serr := t.Maker.Send(ctx, *tx.TxID())
+// before. So its error is returned only when there is no block either.
+func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr error) (*transaction.MerklePath, uint32, error) {
 	if serr != nil {
-		// One look: a tree sent and mined before this start needs no send,
-		// and one that was not sent has nothing to wait for.
 		mp, height, err := t.Proofs.Proof(ctx, tx.TxID().String())
 		if err != nil {
-			return nil, 0, fmt.Errorf("walletsheet: tree %s is recorded and not sent: %w", tx.TxID(), serr)
+			return nil, 0, fmt.Errorf("walletsheet: tree %s is recorded and the wallet did not say it was sent: %w", tx.TxID(), serr)
 		}
 		tx.MerklePath = mp
 		return mp, height, nil
@@ -136,7 +150,7 @@ func (t *Trees) Settle(ctx context.Context, rec funding.Tree) (funding.Tree, err
 	}
 	mp, height, err := t.Proofs.Proof(ctx, rec.Txid)
 	if errors.Is(err, nodeapi.ErrNotMined) {
-		mp, height, err = t.send(ctx, tx)
+		mp, height, err = t.wait(ctx, tx, t.Maker.Send(ctx, *tx.TxID()))
 	}
 	if err != nil {
 		return rec, err
