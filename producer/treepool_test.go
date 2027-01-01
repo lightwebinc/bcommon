@@ -112,4 +112,9 @@ func TestHoldOffersATreeForTheSwitch(t *testing.T) {
 	if next.TxID().String() != prep.Txid || settled(l) != before || restarted.Prepared() != nil {
 		t.Fatalf("switched to %s, settled %d (was %d)\n%s", next.TxID(), settled(l), before, n)
 	}
+	// Its record given again, now that it is the current tree: a second copy
+	// would hand out its spent outputs.
+	if err := restarted.Hold(*prep); err != nil || len(restarted.Held()) != 0 {
+		t.Fatalf("the current tree is held beside itself: %v", err)
+	}
 }

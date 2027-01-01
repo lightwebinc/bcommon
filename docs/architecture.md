@@ -102,6 +102,7 @@ beside the standard library and, where noted, go-sdk.
 | 5 | `producer` | `bwallet`, `chaintoken`, `funding`, `guard`, `mint`, `nodeapi`, `publish` | yes |
 | 6 | `purse` | `bwallet`, `chainview`, `funding`, `guard`, `mint`, `nodeapi`, `producer`, `publish`, `termsafe` | yes |
 | 6 | `hoststamp` | `bwallet`, `carrier`, `funding`, `guard`, `mint`, `nodeapi`, `postage`, `producer`, `publish`, `unicast` | yes |
+| 7 | `walletsheet` | `funding`, `guard`, `mint`, `nodeapi`, `purse` | yes |
 | 7 | `payee` | `guard`, `purse`, `termsafe` | yes |
 | 7 | `walletfund` | `bwallet`, `guard`, `headers`, `nodeapi`, `purse` | yes |
 | 8 | `payeecmd` | `payee` | no |
@@ -113,6 +114,7 @@ Every edge inside the module:
   termsroute ▶ acceptance, guard, module, nodeapi, payee, publish
   payeecmd ──▶ payee
   payee    ──▶ purse, guard, termsafe
+  walletsheet ▶ purse, funding, guard, mint, nodeapi
   walletfund ▶ purse, bwallet, guard, headers, nodeapi
   hoststamp ─▶ bwallet, carrier, funding, guard, mint, nodeapi, postage,
                producer, publish, unicast
@@ -510,6 +512,20 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   pooled is a `PendingError` naming its txid, also when wallet-toolbox's
   review error (`WERR_REVIEW_ACTIONS`) names the payment it made; a payment imported before and spent
   since is refused (`bwallet.ErrSpent`) when the chain view can say so.
+- **`walletsheet`** owns a sheet of stamps that a BRC-100 wallet pays for. A
+  `Maker` serves one compartment: `Fund` makes its first coin, `Hold` has the
+  wallet sign a sheet from the compartment's coins (`Pick` chooses them) and
+  keep it unsent, and `Send` and `Abort` finish it. Each of those goes to the
+  application's `Journal` before it is acted on. A transaction on named coins
+  is read before their signatures are made, one on coins the wallet chose
+  before it is sent, and one the wallet added a coin or an output to is
+  aborted. `Maker.Fees` has to be at the wallet's own rate. `Unsent`,
+  `Unfinished` and `CoinsHeld` find from the wallet's own lists what a lost
+  journal knew. `BackScript` and `Take` bring reclaimed stamps back to the
+  compartment. `Trees` binds a Maker to `producer.Trees`: its `Fund` records
+  a tree before it is sent, goes on with one it has paid for before it pays
+  for another, and never builds on a sheet the wallet holds unsent; `Settle`
+  finishes a record on the next start, or says that the tree never mines.
 - **`heldpay`** owns a BRC-105 client's side of a payment the server holds
   for confirmation: `Tap`, a transport that keeps the payment sent and sees
   a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105

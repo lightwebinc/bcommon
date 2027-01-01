@@ -355,7 +355,9 @@ type aheadResult struct {
 // coins, signs and broadcasts inside one call, so there is no moment
 // between the signing and the settlement leg for Prepare to be called in,
 // and no pool coin to return: a run that stops after Fund has broadcast and
-// before Adopt leaves a tree only that wallet knows.
+// before Adopt leaves a tree only that wallet knows. A Fund that holds the
+// tree unsent and records it first closes that gap: walletsheet.Trees is one
+// over any BRC-100 wallet, and its Fund says what the next start runs.
 func (t *Trees) Spend(ctx context.Context, need uint32) (*transaction.Transaction, uint32, error) {
 	if t.Payer == nil || t.State == nil {
 		return nil, 0, errors.New("producer: Trees needs a Payer and a State")
@@ -1059,7 +1061,8 @@ func (t *Trees) Held() []funding.Tree {
 // switches to it before more are minted. The tree is rebuilt from its
 // record, so an unmined one needs the BEEF it is kept as; the record's
 // proof is kept as the minimal path. A tree locked to another identity is
-// not held, and one already held is held once.
+// not held, one already held is held once, and the current tree is not held
+// again beside itself.
 func (t *Trees) Hold(tree funding.Tree) error {
 	tx, err := funding.Rebuild(tree.RawHex, tree.BumpHex, tree.BeefHex)
 	if err == nil && tx.TxID().String() != tree.Txid {
@@ -1076,6 +1079,11 @@ func (t *Trees) Hold(tree funding.Tree) error {
 	}
 	t.relock()
 	defer t.unlock()
+	if t.State != nil {
+		if cur := t.State.Current(); cur != nil && cur.Txid == tree.Txid {
+			return nil
+		}
+	}
 	t.hold(tx, tree)
 	return nil
 }
