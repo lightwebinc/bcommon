@@ -313,8 +313,10 @@ func (h *Host) walletAway(err error) {
 func (h *Host) backKey() string { return h.cfg.Maker.Compartment.Name + " back" }
 
 // take gives a mined transaction's output that pays back to the pool, or to
-// the wallet, which can be out of reach. A wallet that has it already is not
-// given it again: the last answer may have been lost.
+// the wallet, which can be out of reach. That the wallet is about to be given
+// it is recorded first. When it was before, the answer may have been lost, and
+// the wallet is asked whether it has it: it is never given a coin twice. The
+// question reads the compartment's whole history, so it is not asked else.
 func (h *Host) take(ctx context.Context, tx *transaction.Transaction, height uint32, mp *transaction.MerklePath) error {
 	tx.MerklePath = mp
 	if h.wallet == nil {
@@ -331,11 +333,19 @@ func (h *Host) take(ctx context.Context, tx *transaction.Transaction, height uin
 	if i < 0 {
 		return fmt.Errorf("no output of %s pays the compartment %q", tx.TxID(), h.cfg.Maker.Compartment.Name)
 	}
-	ctx, cancel := context.WithTimeout(ctx, takeLook)
-	defer cancel()
-	if had, err := h.cfg.Maker.Took(ctx, *tx.TxID()); err != nil || had {
+	again, err := h.state.taking(tx.TxID().String())
+	if err != nil {
 		return err
 	}
+	if again {
+		actx, cancel := context.WithTimeout(ctx, listLook)
+		defer cancel()
+		if had, err := h.cfg.Maker.Took(actx, *tx.TxID()); err != nil || had {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, takeLook)
+	defer cancel()
 	return h.cfg.Maker.Take(ctx, tx, uint32(i), h.backKey()) //nolint:gosec // an output index
 }
 
@@ -799,6 +809,26 @@ func (s *state) startReclaim(r reclaimRecord) error {
 		return err
 	}
 	return nil
+}
+
+// taking records that the wallet is about to be given the coin of txid, and
+// reports whether that was recorded before.
+func (s *state) taking(txid string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Reclaim == nil {
+		return false, errors.New("hoststamp: no reclaim recorded")
+	}
+	if s.Reclaim.Taking == txid {
+		return true, nil
+	}
+	old := s.Reclaim.Taking
+	s.Reclaim.Taking = txid
+	if err := s.save(); err != nil {
+		s.Reclaim.Taking = old
+		return false, err
+	}
+	return false, nil
 }
 
 func (s *state) updateReclaim(r reclaimRecord) error {

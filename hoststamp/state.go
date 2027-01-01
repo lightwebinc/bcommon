@@ -88,8 +88,10 @@ type reclaimRecord struct {
 	// refused again with nothing named, its parts are abandoned.
 	Alone bool `json:"alone,omitempty"`
 	// Compartment is the wallet compartment the coin goes back to, "" for
-	// the home.
+	// the home. Taking is the transaction whose coin the wallet was asked to
+	// take, recorded before it is.
 	Compartment string `json:"compartment,omitempty"`
+	Taking      string `json:"taking,omitempty"`
 }
 
 type spentRecord struct {

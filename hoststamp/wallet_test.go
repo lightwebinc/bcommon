@@ -131,7 +131,14 @@ func (w *outside) AbortAction(_ context.Context, args wallet.AbortActionArgs, _ 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	a := w.act(string(args.Reference))
-	if a == nil {
+	var n int
+	if _, err := fmt.Sscan(string(args.Reference), &n); a == nil && err == nil && len(args.Reference) < 9 && n < len(w.acts) {
+		a = w.acts[n]
+	}
+	if w.down {
+		return nil, errDown
+	}
+	if a == nil || a.state != wallet.ActionStatusNoSend && a.state != wallet.ActionStatusUnsigned {
 		return nil, errors.New("not found")
 	}
 	a.state = ""

@@ -92,7 +92,10 @@ type Config struct {
 	// aborted. A coin put in the compartment while a mint waited for want of
 	// it is used at the next try, within ten minutes. A State with a sheet or
 	// a reclaim under way is not moved between a Home and a Maker, or between
-	// compartments: New refuses it.
+	// compartments: New refuses it, and RetireAll under the old one settles
+	// it. When the old wallet or home is gone for good so is that coin, and
+	// its "pending" and "reclaim" entries are taken out of the file by hand;
+	// the rest of the file is kept, for the coin of closed sheets.
 	Maker *walletsheet.Maker
 	// Signer is the home's signer (Home.Signer()), or with a Maker any
 	// wallet.Interface with its Identity and Originator. Its identity is the
@@ -541,7 +544,7 @@ func (h *Host) Step(ctx context.Context) {
 			return
 		}
 		h.overBudget = false
-		if cur := h.state.Current(); !settled && (cur == nil || cur.Remaining() == 0) {
+		if !settled && !h.ready() {
 			return
 		}
 		if err := h.mintFor(ctx, t); err != nil {
@@ -652,8 +655,14 @@ func (h *Host) recover(ctx context.Context) bool {
 	}
 	h.recovered = now
 	settled := true
+	look := max(settleLook/time.Duration(len(pend)), time.Second)
+	if h.wallet != nil && !h.ready() {
+		// Nothing can be renewed meanwhile, and a wallet that is slow to
+		// send drops the sending when it is not waited for.
+		look = min(h.cfg.ProofWait, longLook)
+	}
 	for _, p := range pend {
-		r, err := h.settle(ctx, p, max(settleLook/time.Duration(len(pend)), time.Second))
+		r, err := h.settle(ctx, p, look)
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
 		}
@@ -686,9 +695,23 @@ const (
 	// short question to the wallet: Step has carriers to renew, and asks
 	// again in a minute. A wallet may take a call and never answer.
 	settleLook = 5 * time.Second
-	// takeLook bounds the wallet's taking of a coin.
+	// longLook is for a sheet when there is no stamp to renew with.
+	longLook = 5 * time.Minute
+	// takeLook bounds the wallet's taking of a coin, and listLook the
+	// reading of the compartment's whole history, asked for after a fault
+	// only. Each page of it has a bound of its own.
 	takeLook = 10 * time.Second
+	listLook = 2 * time.Minute
 )
+
+// ready reports whether there is a stamp to take without a new sheet: on the
+// current one, or on one mined and held for the switch.
+func (h *Host) ready() bool {
+	if cur := h.state.Current(); cur != nil && cur.Remaining() > 0 {
+		return true
+	}
+	return len(h.trees.Held()) > 0
+}
 
 // purse names where the coin is kept, for the log.
 func (h *Host) purse() string {
@@ -720,7 +743,7 @@ func (h *Host) sweep(ctx context.Context) {
 }
 
 func (h *Host) abortUnrecorded(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, settleLook)
+	ctx, cancel := context.WithTimeout(ctx, listLook)
 	defer cancel()
 	ids, err := h.cfg.Maker.UnsentSheets(ctx)
 	if err != nil {
