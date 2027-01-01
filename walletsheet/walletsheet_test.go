@@ -121,6 +121,10 @@ func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ stri
 	f.n++
 	x := &act{tx: tx, outs: a.Outputs, labels: a.Labels, status: wallet.ActionStatusUnsigned, ref: fmt.Sprintf("ref-%d", f.n)}
 	f.acts = append(f.acts, x)
+	if len(a.Inputs) == 0 {
+		x.status = wallet.ActionStatusNoSend
+		return &wallet.CreateActionResult{Txid: *tx.TxID(), Tx: unsignedBEEF(tx)}, nil
+	}
 	return &wallet.CreateActionResult{SignableTransaction: &wallet.SignableTransaction{Tx: unsignedBEEF(tx), Reference: []byte(x.ref)}}, nil
 }
 
@@ -131,6 +135,25 @@ func unsignedBEEF(tx *transaction.Transaction) []byte {
 		}
 	}
 	b, err := tx.AtomicBEEF(true)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// oneGeneration is tx's BEEF with its parents and nothing behind them, as a
+// wallet was seen to answer signAction.
+func oneGeneration(tx *transaction.Transaction) []byte {
+	beef := transaction.NewBeefV2()
+	for _, in := range tx.Inputs {
+		if _, err := beef.MergeRawTx(in.SourceTransaction.Bytes(), nil); err != nil {
+			panic(err)
+		}
+	}
+	if _, err := beef.MergeRawTx(tx.Bytes(), nil); err != nil {
+		panic(err)
+	}
+	b, err := beef.AtomicBytes(tx.TxID())
 	if err != nil {
 		panic(err)
 	}
@@ -154,7 +177,7 @@ func (f *fake) SignAction(_ context.Context, a wallet.SignActionArgs, _ string) 
 			f.signBad(x.tx)
 		}
 		x.status = wallet.ActionStatusNoSend
-		return &wallet.SignActionResult{Txid: *x.tx.TxID(), Tx: unsignedBEEF(x.tx)}, nil
+		return &wallet.SignActionResult{Txid: *x.tx.TxID(), Tx: oneGeneration(x.tx)}, nil
 	}
 	return nil, errors.New("no such action")
 }
@@ -303,7 +326,7 @@ func TestCompartmentChain(t *testing.T) {
 	for i := 0; i < len(r.ev); i += 2 {
 		s, g := r.ev[i], r.ev[i+1]
 		if s.Kind != walletsheet.EventSigned || g.Kind != walletsheet.EventSending || s.Txid != g.Txid || s.Compartment != "web 1" ||
-			len(s.BEEF) == 0 || len(s.Reference) == 0 || len(s.Spends) != 1 || s.Fee == 0 {
+			len(s.BEEF) == 0 || len(s.Spends) != 1 || s.Fee == 0 {
 			t.Fatalf("events %d: %+v %+v", i, s, g)
 		}
 	}
@@ -338,7 +361,7 @@ func TestWalletChooses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.Change != nil || len(h.Tx.Outputs) != 11 || !slices.Equal(r.f.log, []string{"create", "sign"}) {
+	if h.Change != nil || len(h.Tx.Outputs) != 11 || !slices.Equal(r.f.log, []string{"create"}) {
 		t.Fatalf("change %v, %d outputs, calls %v", h.Change, len(h.Tx.Outputs), r.f.log)
 	}
 	// A wallet that charges over the cap is refused and aborted.
@@ -389,6 +412,9 @@ func TestRefusals(t *testing.T) {
 		}, walletsheet.ErrChanged},
 	} {
 		for _, late := range []bool{false, true} {
+			if late && !c.named {
+				continue // one call: there is no later
+			}
 			r := newRig(t)
 			var coin *walletsheet.Coin
 			if c.named {
@@ -422,7 +448,7 @@ func TestJournalStops(t *testing.T) {
 	if err := r.m.Send(t.Context(), chainhash.Hash{}); !errors.Is(err, full) {
 		t.Fatal(err)
 	}
-	if !slices.Equal(r.f.log, []string{"create", "sign", "abort"}) {
+	if !slices.Equal(r.f.log, []string{"create", "abort"}) {
 		t.Fatalf("calls %v", r.f.log)
 	}
 }
@@ -552,7 +578,7 @@ func TestTreesStopped(t *testing.T) {
 	if _, _, _, err := tr.Fund(t.Context(), 4); err == nil {
 		t.Fatal("sent with no record")
 	}
-	if !slices.Equal(r.f.log, []string{"create", "sign", "abort"}) {
+	if !slices.Equal(r.f.log, []string{"create", "abort"}) {
 		t.Fatalf("calls %v", r.f.log)
 	}
 }

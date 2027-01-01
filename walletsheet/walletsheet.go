@@ -58,7 +58,7 @@ const (
 
 var (
 	// ErrAdded is a wallet that put an input or an output into a
-	// transaction beside what was asked. The action was aborted unsigned,
+	// transaction beside what was asked. The action was aborted, unsent,
 	// unless the error says the abort failed.
 	ErrAdded = errors.New("walletsheet: the wallet added to the transaction")
 	// ErrChanged is a wallet whose transaction does not hold what was asked.
@@ -147,10 +147,8 @@ type Event struct {
 	Fee   uint64
 	// Spends are the coins it spends.
 	Spends []transaction.Outpoint
-	// BEEF is the transaction with its ancestry, and Reference the
-	// wallet's name for the action.
-	BEEF      []byte
-	Reference []byte
+	// BEEF is the transaction with its ancestry.
+	BEEF []byte
 }
 
 // Coin is a coin of the compartment's: output Vout of Tx, which has its
@@ -180,10 +178,9 @@ type Order struct {
 // Held is a transaction the wallet signed and has not sent.
 type Held struct {
 	Tx *transaction.Transaction
-	// BEEF is Tx with its ancestry, as the wallet answered it.
-	BEEF      []byte
-	Reference []byte
-	Fee       uint64
+	// BEEF is Tx with its ancestry.
+	BEEF []byte
+	Fee  uint64
 	// Change is the compartment's next coin. It is nil when the wallet
 	// chose the coins, and when what was left was too little to keep.
 	Change *Coin
@@ -389,65 +386,31 @@ func (m *Maker) change(o Order) (uint64, error) {
 	return c.Sats() - with, nil
 }
 
-// hold has the wallet build the transaction unsigned, reads it, has it
-// signed unsent, reads it again and journals it.
+// hold has the wallet make the transaction and keep it unsent, holds it to
+// what was asked, and journals it.
 func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActionOutput, coin *Coin, count int, sats uint64) (*Held, error) {
-	args := wallet.CreateActionArgs{Description: what, Labels: m.Compartment.labels(), Outputs: outs}
+	args := wallet.CreateActionArgs{Description: what, Labels: m.Compartment.labels(), Outputs: outs,
+		Options: &wallet.CreateActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no, RandomizeOutputs: &no}}
+	var tx *transaction.Transaction
+	var ref []byte
+	var err error
 	if coin == nil {
-		// The wallet chooses. Asked only for a transaction it has not
-		// signed, it reserves the coins and sends nothing.
-		args.Options = &wallet.CreateActionOptions{SignAndProcess: &no, RandomizeOutputs: &no}
+		tx, ref, err = m.chosen(ctx, args)
 	} else {
-		beef, err := coin.Tx.AtomicBEEF(false)
-		if err != nil {
-			return nil, fmt.Errorf("walletsheet: the coin's ancestry: %w", err)
-		}
-		args.InputBEEF = beef
-		args.Inputs = []wallet.CreateActionInput{{Outpoint: transaction.Outpoint{Txid: *coin.Tx.TxID(), Index: coin.Vout},
-			UnlockingScriptLength: unlockLen, InputDescription: "postage coin"}}
-		args.Options = &wallet.CreateActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no, RandomizeOutputs: &no}
+		tx, ref, err = m.named(ctx, args, coin)
 	}
-	res, err := m.Wallet.CreateAction(ctx, args, m.Originator)
-	if err != nil {
-		return nil, fmt.Errorf("walletsheet: %w", err)
-	}
-	if res == nil || res.SignableTransaction == nil || len(res.SignableTransaction.Reference) == 0 {
-		return nil, fmt.Errorf("%w: asked for it unsigned, the wallet answered nothing to sign", ErrChanged)
-	}
-	ref := res.SignableTransaction.Reference
-	// Nothing was sent, so every refusal from here gives the coins back.
+	// Nothing was sent, so every refusal gives the coins back.
 	refuse := func(err error) (*Held, error) {
+		if len(ref) == 0 {
+			return nil, err
+		}
 		if aerr := m.abort(ctx, ref); aerr != nil {
 			return nil, fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
 		}
 		return nil, err
 	}
-	_, draft, _, err := guard.ParseBEEF(res.SignableTransaction.Tx, guard.DefaultBound)
-	if err != nil || draft == nil {
-		return refuse(fmt.Errorf("%w: what it gave to sign does not parse: %v", ErrChanged, err)) //nolint:errorlint // text
-	}
-	if err := shape(draft, outs, coin); err != nil {
-		return refuse(err)
-	}
-	spends := map[uint32]wallet.SignActionSpend{}
-	if coin != nil {
-		u, err := m.unlock(ctx, draft, coin)
-		if err != nil {
-			return refuse(err)
-		}
-		spends[0] = wallet.SignActionSpend{UnlockingScript: *u}
-	}
-	signed, err := m.Wallet.SignAction(ctx, wallet.SignActionArgs{Reference: ref, Spends: spends,
-		Options: &wallet.SignActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no}}, m.Originator)
 	if err != nil {
-		return refuse(fmt.Errorf("walletsheet: %w", err))
-	}
-	if signed == nil || len(signed.Tx) == 0 {
-		return refuse(fmt.Errorf("%w: the wallet signed and answered no transaction", ErrChanged))
-	}
-	_, tx, txid, err := guard.ParseBEEF(signed.Tx, guard.DefaultBound)
-	if err != nil || tx == nil {
-		return refuse(fmt.Errorf("%w: the signed transaction does not parse: %v", ErrChanged, err)) //nolint:errorlint // text
+		return refuse(err)
 	}
 	if err := shape(tx, outs, coin); err != nil {
 		return refuse(err)
@@ -459,14 +422,105 @@ func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActio
 	if fee > m.maxFee() {
 		return refuse(fmt.Errorf("%w: %d satoshis, at most %d allowed", ErrFee, fee, m.maxFee()))
 	}
-	ev := Event{Kind: EventSigned, Compartment: m.Compartment.Name, Txid: *txid, Count: count, Sats: sats, Fee: fee, BEEF: signed.Tx, Reference: ref}
+	beef, err := tx.AtomicBEEF(false)
+	if err != nil {
+		return refuse(fmt.Errorf("%w: it came without its ancestry: %v", ErrChanged, err)) //nolint:errorlint // text
+	}
+	ev := Event{Kind: EventSigned, Compartment: m.Compartment.Name, Txid: *tx.TxID(), Count: count, Sats: sats, Fee: fee, BEEF: beef}
 	for _, in := range tx.Inputs {
 		ev.Spends = append(ev.Spends, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
 	}
 	if err := m.Journal(ev); err != nil {
 		return refuse(fmt.Errorf("walletsheet: journal: %w", err))
 	}
-	return &Held{Tx: tx, BEEF: signed.Tx, Reference: ref, Fee: fee}, nil
+	return &Held{Tx: tx, BEEF: beef, Fee: fee}, nil
+}
+
+// chosen has the wallet choose the coins, sign and keep the transaction in
+// one call. In two, a wallet may answer one generation of ancestry, which
+// nobody can spend from before it mines. It is checked signed: until it is
+// sent an abort undoes it, by its txid.
+func (m *Maker) chosen(ctx context.Context, args wallet.CreateActionArgs) (*transaction.Transaction, []byte, error) {
+	res, err := m.Wallet.CreateAction(ctx, args, m.Originator)
+	if err != nil {
+		return nil, nil, fmt.Errorf("walletsheet: %w", err)
+	}
+	if res == nil {
+		return nil, nil, fmt.Errorf("%w: the wallet answered nothing", ErrChanged)
+	}
+	if st := res.SignableTransaction; st != nil && len(st.Reference) > 0 {
+		return nil, st.Reference, fmt.Errorf("%w: the wallet asks for signatures, and nothing here is the caller's to sign", ErrChanged)
+	}
+	tx, err := parse(res.Tx)
+	if err != nil {
+		var ref []byte
+		if res.Txid != (chainhash.Hash{}) {
+			ref = []byte(res.Txid.String())
+		}
+		return nil, ref, err
+	}
+	return tx, []byte(tx.TxID().String()), nil
+}
+
+// named has the wallet build the transaction on coin, reads it before
+// anything is signed, and signs for the coin. The answer is the wallet's
+// transaction on the caller's own copy of the coin, with its whole ancestry.
+func (m *Maker) named(ctx context.Context, args wallet.CreateActionArgs, coin *Coin) (*transaction.Transaction, []byte, error) {
+	beef, err := coin.Tx.AtomicBEEF(false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("walletsheet: the coin's ancestry: %w", err)
+	}
+	args.InputBEEF = beef
+	args.Inputs = []wallet.CreateActionInput{{Outpoint: transaction.Outpoint{Txid: *coin.Tx.TxID(), Index: coin.Vout},
+		UnlockingScriptLength: unlockLen, InputDescription: "postage coin"}}
+	res, err := m.Wallet.CreateAction(ctx, args, m.Originator)
+	if err != nil {
+		return nil, nil, fmt.Errorf("walletsheet: %w", err)
+	}
+	if res == nil || res.SignableTransaction == nil || len(res.SignableTransaction.Reference) == 0 {
+		return nil, nil, fmt.Errorf("%w: the wallet answered nothing to sign", ErrChanged)
+	}
+	ref := res.SignableTransaction.Reference
+	draft, err := parse(res.SignableTransaction.Tx)
+	if err != nil {
+		return nil, ref, err
+	}
+	if err := shape(draft, args.Outputs, coin); err != nil {
+		return nil, ref, err
+	}
+	u, err := m.unlock(ctx, draft, coin)
+	if err != nil {
+		return nil, ref, err
+	}
+	signed, err := m.Wallet.SignAction(ctx, wallet.SignActionArgs{Reference: ref,
+		Spends:  map[uint32]wallet.SignActionSpend{0: {UnlockingScript: *u}},
+		Options: &wallet.SignActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no}}, m.Originator)
+	if err != nil {
+		return nil, ref, fmt.Errorf("walletsheet: %w", err)
+	}
+	if signed == nil {
+		return nil, ref, fmt.Errorf("%w: the wallet answered nothing signed", ErrChanged)
+	}
+	tx, err := parse(signed.Tx)
+	if err != nil {
+		return nil, ref, err
+	}
+	if err := shape(tx, args.Outputs, coin); err != nil {
+		return nil, ref, err
+	}
+	tx.Inputs[0].SourceTransaction = coin.Tx
+	return tx, ref, nil
+}
+
+func parse(b []byte) (*transaction.Transaction, error) {
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%w: the wallet answered no transaction", ErrChanged)
+	}
+	_, tx, _, err := guard.ParseBEEF(b, guard.DefaultBound)
+	if err != nil || tx == nil {
+		return nil, fmt.Errorf("%w: it does not parse: %v", ErrChanged, err) //nolint:errorlint // text
+	}
+	return tx, nil
 }
 
 // shape holds the wallet's transaction to what was asked: the outputs asked
