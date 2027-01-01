@@ -39,6 +39,7 @@ type outAct struct {
 	outs  []wallet.CreateActionOutput
 	state wallet.ActionStatus
 	label []string
+	what  string
 }
 
 var errDown = errors.New("the wallet is out of reach")
@@ -90,7 +91,7 @@ func (w *outside) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 		if err != nil {
 			return nil, err
 		}
-		w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusNoSend, args.Labels})
+		w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusNoSend, args.Labels, args.Description})
 		return &wallet.CreateActionResult{Txid: *tx.TxID(), Tx: b}, nil
 	}
 	beef, _, _, err := transaction.ParseBeef(args.InputBEEF)
@@ -104,7 +105,7 @@ func (w *outside) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 			SourceTransaction: beef.FindAtomicTransaction(id.String()), SequenceNumber: transaction.MaxTxInSequenceNum})
 	}
 	tx.Outputs = outs
-	w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusUnsigned, args.Labels})
+	w.acts = append(w.acts, &outAct{tx, args.Outputs, wallet.ActionStatusUnsigned, args.Labels, args.Description})
 	b, err := tx.AtomicBEEF(false)
 	return &wallet.CreateActionResult{SignableTransaction: &wallet.SignableTransaction{Tx: b, Reference: fmt.Appendf(nil, "%d", len(w.acts)-1)}}, err
 }
@@ -146,7 +147,7 @@ func (w *outside) ListActions(_ context.Context, args wallet.ListActionsArgs, _ 
 	res := &wallet.ListActionsResult{}
 	for _, a := range w.acts {
 		if a.state != "" && !slices.ContainsFunc(args.Labels, func(l string) bool { return !slices.Contains(a.label, l) }) {
-			res.Actions = append(res.Actions, wallet.Action{Txid: *a.tx.TxID(), Status: a.state})
+			res.Actions = append(res.Actions, wallet.Action{Txid: *a.tx.TxID(), Status: a.state, Description: a.what})
 		}
 	}
 	res.TotalActions = uint32(len(res.Actions))
@@ -203,7 +204,7 @@ func (w *outside) InternalizeAction(_ context.Context, args wallet.InternalizeAc
 	outs := make([]wallet.CreateActionOutput, len(tx.Outputs))
 	o := args.Outputs[0]
 	outs[o.OutputIndex] = wallet.CreateActionOutput{Satoshis: tx.Outputs[o.OutputIndex].Satoshis, Basket: o.InsertionRemittance.Basket, CustomInstructions: o.InsertionRemittance.CustomInstructions}
-	w.acts = append(w.acts, &outAct{tx, outs, wallet.ActionStatusCompleted, args.Labels})
+	w.acts = append(w.acts, &outAct{tx, outs, wallet.ActionStatusCompleted, args.Labels, args.Description})
 	return &wallet.InternalizeActionResult{Accepted: true}, nil
 }
 

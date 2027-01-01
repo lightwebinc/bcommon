@@ -152,6 +152,9 @@ func (h *Host) startReclaim(ctx context.Context, now time.Time, running bool) (*
 		return nil, false
 	}
 	r := reclaimRecord{Raw: tx.Hex(), Parts: partsOf(parts), Sats: sats, Alone: alone}
+	if h.wallet != nil {
+		r.Compartment = h.cfg.Maker.Compartment.Name
+	}
 	if err := h.state.startReclaim(r); err != nil {
 		h.reclaimFailed(now, err)
 		return nil, false
@@ -210,7 +213,7 @@ func (h *Host) sendReclaim(ctx context.Context, tx *transaction.Transaction, r r
 		h.note("HOSTSTAMP: the %s %s (%d sat) was not taken, try %d; sent again later: %v", reclaimWhat, tx.TxID(), r.Sats, r.Tries, err)
 		return &r, false
 	}
-	h.note("hoststamp: %s %s sent: %d sat back in the pool once it mines", reclaimWhat, tx.TxID(), r.Sats)
+	h.note("hoststamp: %s %s sent: %d sat back in the %s once it mines", reclaimWhat, tx.TxID(), r.Sats, h.purse())
 	return &r, true
 }
 
@@ -281,13 +284,37 @@ func (h *Host) back(ctx context.Context) (*script.Script, error) {
 	if h.wallet == nil {
 		return h.cfg.Signer.FundScript()
 	}
-	return h.cfg.Maker.BackScript(ctx, h.backKey())
+	if h.backLock != nil {
+		return h.backLock, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, settleLook)
+	defer cancel()
+	s, err := h.cfg.Maker.BackScript(ctx, h.backKey())
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errWallet, err)
+	}
+	h.backLock = s
+	return s, nil
+}
+
+// errWallet is coin that is not moved for want of the wallet's answer.
+var errWallet = errors.New("the wallet did not answer")
+
+// walletAway notes that a mined transaction's coin waits for the wallet. Its
+// record is kept and asked about each minute; the note comes less often.
+func (h *Host) walletAway(err error) {
+	h.walletErr = err
+	if now := h.cfg.Now(); h.awayNoted.IsZero() || now.Sub(h.awayNoted) >= retryLast {
+		h.awayNoted = now
+		h.note("HOSTSTAMP: %v; asked again each minute", err)
+	}
 }
 
 func (h *Host) backKey() string { return h.cfg.Maker.Compartment.Name + " back" }
 
-// take gives a mined transaction's outputs that pay back to the pool, or to
-// the wallet, which can be out of reach.
+// take gives a mined transaction's output that pays back to the pool, or to
+// the wallet, which can be out of reach. A wallet that has it already is not
+// given it again: the last answer may have been lost.
 func (h *Host) take(ctx context.Context, tx *transaction.Transaction, height uint32, mp *transaction.MerklePath) error {
 	tx.MerklePath = mp
 	if h.wallet == nil {
@@ -298,15 +325,18 @@ func (h *Host) take(ctx context.Context, tx *transaction.Transaction, height uin
 	if err != nil {
 		return err
 	}
-	for i, o := range tx.Outputs {
-		if o.LockingScript == nil || !o.LockingScript.Equals(to) {
-			continue
-		}
-		if err := h.cfg.Maker.Take(ctx, tx, uint32(i), h.backKey()); err != nil { //nolint:gosec // an output index
-			return err
-		}
+	i := slices.IndexFunc(tx.Outputs, func(o *transaction.TransactionOutput) bool {
+		return o.LockingScript != nil && o.LockingScript.Equals(to)
+	})
+	if i < 0 {
+		return fmt.Errorf("no output of %s pays the compartment %q", tx.TxID(), h.cfg.Maker.Compartment.Name)
 	}
-	return nil
+	ctx, cancel := context.WithTimeout(ctx, takeLook)
+	defer cancel()
+	if had, err := h.cfg.Maker.Took(ctx, *tx.TxID()); err != nil || had {
+		return err
+	}
+	return h.cfg.Maker.Take(ctx, tx, uint32(i), h.backKey()) //nolint:gosec // an output index
 }
 
 // reclaimMined takes a mined reclaim's output into the pool, unless taken
@@ -316,7 +346,7 @@ func (h *Host) reclaimMined(ctx context.Context, tx *transaction.Transaction, r 
 	txid := tx.TxID().String()
 	if !h.state.isTaken(txid) {
 		if err := h.take(ctx, tx, height, mp); err != nil {
-			h.reclaimFailed(h.cfg.Now(), fmt.Errorf("the %s %s mined, and the wallet did not take its coin: %w", reclaimWhat, txid, err))
+			h.walletAway(fmt.Errorf("the %s %s mined, and the wallet did not take its coin: %w", reclaimWhat, txid, err))
 			return false
 		}
 	}
@@ -325,7 +355,7 @@ func (h *Host) reclaimMined(ctx context.Context, tx *transaction.Transaction, r 
 		return false
 	}
 	h.reclaimWait, h.reclaimAfter = 0, time.Time{}
-	h.note("hoststamp: %s %s mined at height %d: %d sat back in the pool", reclaimWhat, tx.TxID(), height, r.Sats)
+	h.note("hoststamp: %s %s mined at height %d: %d sat back in the %s", reclaimWhat, tx.TxID(), height, r.Sats, h.purse())
 	return true
 }
 
@@ -380,7 +410,17 @@ func parseOutpoint(s string) (outpoint, bool) {
 func (h *Host) spentElsewhere(ctx context.Context, tx *transaction.Transaction, se *nodeapi.SpentError, out outpoint) {
 	stamps := []outpoint{out}
 	taken := ""
-	if by, height, mp := h.spender(ctx, se.By); by != nil && h.paysFund(ctx, by) {
+	by, height, mp := h.spender(ctx, se.By)
+	ours := false
+	if by != nil {
+		var err error
+		if ours, err = h.paysFund(ctx, by); err != nil {
+			// Not known whether it is the compartment's: the record stays.
+			h.walletAway(fmt.Errorf("the %s %s was refused, and whether %s, which spent a stamp of it, pays the compartment is not known: %w", reclaimWhat, tx.TxID(), se.By, err))
+			return
+		}
+	}
+	if ours {
 		for _, in := range by.Inputs {
 			if in.SourceTXID != nil && h.state.tree(in.SourceTXID.String()) != nil {
 				stamps = append(stamps, outpoint{sheet: in.SourceTXID.String(), vout: in.SourceTxOutIndex})
@@ -388,10 +428,10 @@ func (h *Host) spentElsewhere(ctx context.Context, tx *transaction.Transaction, 
 		}
 		if !h.state.isTaken(se.By) {
 			if err := h.take(ctx, by, height, mp); err != nil {
-				h.reclaimFailed(h.cfg.Now(), fmt.Errorf("the wallet did not take the coin of %s: %w", se.By, err))
+				h.walletAway(fmt.Errorf("the wallet did not take the coin of %s: %w", se.By, err))
 				return
 			}
-			h.note("hoststamp: %s's stamp %s was spent by %s, which pays the pool: taken into it", reclaimWhat, se.Outpoint, se.By)
+			h.note("hoststamp: %s's stamp %s was spent by %s, which pays the %s: taken into it", reclaimWhat, se.Outpoint, se.By, h.purse())
 		}
 		taken = se.By
 	}
@@ -432,24 +472,31 @@ func (h *Host) spender(ctx context.Context, txid string) (*transaction.Transacti
 	return tx, height, mp
 }
 
-// paysFund reports whether an output of tx pays the home's fund script.
-func (h *Host) paysFund(ctx context.Context, tx *transaction.Transaction) bool {
+// paysFund reports whether an output of tx pays the home's fund script, or the
+// compartment. The error is the wallet's, which has to say.
+func (h *Host) paysFund(ctx context.Context, tx *transaction.Transaction) (bool, error) {
 	to, err := h.back(ctx)
+	if errors.Is(err, errWallet) {
+		return false, err
+	}
 	if err != nil {
-		return false
+		return false, nil
 	}
 	for _, o := range tx.Outputs {
 		if o.LockingScript != nil && o.LockingScript.Equals(to) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // reclaimFailed holds off the next reclaim, longer each time.
 func (h *Host) reclaimFailed(now time.Time, err error) {
 	h.reclaimWait = min(max(2*h.reclaimWait, retryFirst), retryLast)
 	h.reclaimAfter = now.Add(h.reclaimWait)
+	if errors.Is(err, errWallet) {
+		h.walletErr = err
+	}
 	h.note("HOSTSTAMP: cannot reclaim the coin of host stamps, tried again in %v: %v", h.reclaimWait, err)
 }
 
@@ -490,7 +537,10 @@ type Waiting struct {
 // sheet. Called again later, it takes what was waiting.
 //
 // The caller must stop Run first: RetireAll retires the sheet Run takes
-// stamps from. While Run is active it returns ErrRunning.
+// stamps from. While Run is active it returns ErrRunning. With a Maker, an
+// error also says that the wallet could not be asked, or that a sheet was
+// still being made: coin may then be left that Retirement does not name, and
+// RetireAll is called again.
 func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 	if h.running.Load() {
 		return Retirement{}, ErrRunning
@@ -498,6 +548,20 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 	h.rmu.Lock()
 	defer h.rmu.Unlock()
 	var out Retirement
+	h.walletErr = nil
+	if h.wallet != nil {
+		// A sheet being made ahead is on no record until the wallet signed
+		// it.
+		wctx, cancel := context.WithTimeout(ctx, h.cfg.ProofWait)
+		_ = h.trees.Wait(wctx) // a mint that failed is Note's
+		cancel()
+		if minting(ctx, h.trees) {
+			return out, errors.New("hoststamp: a sheet is still being made at the wallet")
+		}
+		if err := h.abortUnrecorded(ctx); err != nil {
+			h.walletErr = fmt.Errorf("sheets a stopped run may have left at the wallet: %w", err)
+		}
+	}
 	held, unsettled := h.settlePending(ctx)
 	out.Unsettled = unsettled
 	n, err := h.state.retireAll(held, h.cfg.Now().Unix())
@@ -555,6 +619,9 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 		}
 	}
 	out.Waiting = h.state.waiting(h.cfg.Now().Add(-h.cfg.ReclaimMargin).Unix(), h.cfg.ReclaimMargin)
+	if h.walletErr != nil {
+		return out, errors.Join(ctx.Err(), fmt.Errorf("hoststamp: %w", h.walletErr))
+	}
 	return out, ctx.Err()
 }
 
@@ -563,7 +630,7 @@ func (h *Host) RetireAll(ctx context.Context) (Retirement, error) {
 // the pending records name, and the ones whose fate is unknown.
 func (h *Host) settlePending(ctx context.Context) (held []funding.Tree, unsettled []string) {
 	for _, p := range h.state.pending() {
-		r, err := h.settle(ctx, p)
+		r, err := h.settle(ctx, p, settleLook)
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
 		}

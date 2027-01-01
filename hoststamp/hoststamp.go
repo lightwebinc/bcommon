@@ -87,7 +87,12 @@ type Config struct {
 	// Home is the funded home: its Pool pays for each sheet.
 	Home *bwallet.Embedded
 	// Maker, in place of Home, has a BRC-100 wallet pay for each sheet and
-	// keep the coin. The compartment is this Host's alone.
+	// keep the coin. The compartment is this Host's alone: a sheet held
+	// unsent in it that State does not name is one a stopped run left, and is
+	// aborted. A coin put in the compartment while a mint waited for want of
+	// it is used at the next try, within ten minutes. A State with a sheet or
+	// a reclaim under way is not moved between a Home and a Maker, or between
+	// compartments: New refuses it.
 	Maker *walletsheet.Maker
 	// Signer is the home's signer (Home.Signer()), or with a Maker any
 	// wallet.Interface with its Identity and Originator. Its identity is the
@@ -167,8 +172,10 @@ type Host struct {
 	params   carrier.Params
 	state    *state
 	trees    *producer.Trees
-	// wallet pays for the sheets when Config.Maker is set.
-	wallet *walletsheet.Trees
+	// wallet pays for the sheets when Config.Maker is set. noSheet has it
+	// make none, while a sheet signed earlier is not settled.
+	wallet  *walletsheet.Trees
+	noSheet atomic.Bool
 
 	mu     sync.Mutex
 	want   map[[32]byte]bool
@@ -182,6 +189,8 @@ type Host struct {
 	recovered   time.Time
 	settled     bool
 	overBudget  bool
+	swept       bool // no sheet of a stopped or failed mint is left unsent
+	sweepAfter  time.Time
 	rotateAfter time.Time
 	rotateWait  time.Duration
 	// The proven coins the pool has held, by outpoint: one not seen before
@@ -195,6 +204,9 @@ type Host struct {
 	reclaimAt    time.Time
 	reclaimAfter time.Time
 	reclaimWait  time.Duration
+	backLock     *script.Script // the compartment's, once asked for
+	walletErr    error          // the last failure of the wallet's own
+	awayNoted    time.Time
 	running      atomic.Bool
 }
 
@@ -305,6 +317,14 @@ func New(cfg Config) (*Host, error) {
 	h.kid = SheetKeyID(h.identity)
 	h.params = postage.HostParams(h.kid)
 
+	name := ""
+	if cfg.Maker != nil {
+		name = cfg.Maker.Compartment.Name
+	}
+	if err := st.openFor(name); err != nil {
+		return nil, err
+	}
+
 	sg := cfg.Signer
 	note := func(format string, args ...any) {
 		// A sheet is never published on the plane: that it was not is no
@@ -346,11 +366,16 @@ func New(cfg Config) (*Host, error) {
 	if cfg.Maker != nil {
 		h.wallet = &walletsheet.Trees{
 			Maker: cfg.Maker, Identity: sg.IdentityHex(), Funder: "wallet", Sats: cfg.Sats, Lock: h.trees.Lock, Named: true,
-			Record: func(t funding.Tree) error { return st.prepare(t, bwallet.Output{}) },
+			Record: func(t funding.Tree) error {
+				return st.addPending(pendingTree{Tree: t, Compartment: cfg.Maker.Compartment.Name})
+			},
 			Proofs: h.proofsFrom(), Spends: h.proofsFrom(),
 		}
 		h.trees.Funder = "wallet"
 		h.trees.Fund = func(ctx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			if h.noSheet.Load() {
+				return nil, nil, 0, errNoSheet
+			}
 			ctx, cancel := context.WithTimeout(ctx, cfg.ProofWait)
 			defer cancel()
 			return h.wallet.Fund(ctx, count)
@@ -358,6 +383,9 @@ func New(cfg Config) (*Host, error) {
 	}
 	return h, nil
 }
+
+// errNoSheet is a sheet asked for while one signed earlier is not settled.
+var errNoSheet = errors.New("no new sheet while one signed earlier is not settled")
 
 // proofsFrom is where proofs and spends are asked.
 func (h *Host) proofsFrom() nodeapi.Chain {
@@ -470,8 +498,12 @@ func (h *Host) Run(ctx context.Context) {
 func (h *Host) Step(ctx context.Context) {
 	// The coin of closed sheets comes back whatever minting does.
 	h.reclaimStep(ctx)
-	if !h.recover(ctx) {
+	settled := h.recover(ctx)
+	if !settled && h.wallet == nil {
 		return
+	}
+	if settled && !h.swept {
+		h.sweep(ctx)
 	}
 	h.newCoin()
 	now := h.cfg.Now()
@@ -486,7 +518,15 @@ func (h *Host) Step(ctx context.Context) {
 	}
 	// A rotation that fails does not hold off renewals: the current sheet
 	// is still young enough for them. It is tried again after a wait.
-	if err := h.rotate(ctx); err != nil {
+	if !settled {
+		// The wallet may be out of reach for long. The current sheet's own
+		// stamps need nothing of it, so they go on, and no sheet is made.
+		// Ahead is set here as rotate sets it, with no mint in flight.
+		h.noSheet.Store(true)
+		ahead := h.trees.Ahead
+		h.trees.Ahead = 0
+		defer func() { h.trees.Ahead = ahead; h.noSheet.Store(false) }()
+	} else if err := h.rotate(ctx); err != nil {
 		h.note("HOSTSTAMP: cannot start the next sheet of host stamps: %v", err)
 	}
 	for _, t := range h.due(now) {
@@ -501,7 +541,11 @@ func (h *Host) Step(ctx context.Context) {
 			return
 		}
 		h.overBudget = false
+		if cur := h.state.Current(); !settled && (cur == nil || cur.Remaining() == 0) {
+			return
+		}
 		if err := h.mintFor(ctx, t); err != nil {
+			h.swept = false // it may have left a sheet unsent
 			h.fail(err)
 			return
 		}
@@ -609,7 +653,7 @@ func (h *Host) recover(ctx context.Context) bool {
 	h.recovered = now
 	settled := true
 	for _, p := range pend {
-		r, err := h.settle(ctx, p)
+		r, err := h.settle(ctx, p, max(settleLook/time.Duration(len(pend)), time.Second))
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
 		}
@@ -630,19 +674,74 @@ func (h *Host) recover(ctx context.Context) bool {
 			h.note("hoststamp: sheet %s, signed earlier, never mined; its coin was spent by %s", p.Tree.Txid, r.By)
 		case producer.CoinReturned:
 			_ = h.state.returned(p.Tree.Txid)
-			h.note("hoststamp: sheet %s, signed earlier, did not reach the chain; its coin is back in the pool", p.Tree.Txid)
+			h.note("hoststamp: sheet %s, signed earlier, did not reach the chain; its coin is back in the %s", p.Tree.Txid, h.purse())
 		}
 	}
 	h.settled = settled
 	return settled
 }
 
-// settleLook bounds one look at a sheet the wallet signed: Step has carriers
-// to renew, and asks again in a minute.
-const settleLook = 5 * time.Second
+const (
+	// settleLook bounds one look at the sheets the wallet signed, and each
+	// short question to the wallet: Step has carriers to renew, and asks
+	// again in a minute. A wallet may take a call and never answer.
+	settleLook = 5 * time.Second
+	// takeLook bounds the wallet's taking of a coin.
+	takeLook = 10 * time.Second
+)
 
-// settle settles one sheet signed and not adopted.
-func (h *Host) settle(ctx context.Context, p pendingTree) (producer.Recovery, error) {
+// purse names where the coin is kept, for the log.
+func (h *Host) purse() string {
+	if h.wallet != nil {
+		return "wallet"
+	}
+	return "pool"
+}
+
+// sweep aborts the sheets the wallet holds unsent that the state does not
+// name: a run stopped, or a mint failed, between the wallet's signature and
+// the record, and the compartment's coin is tied up in them. Called with no
+// mint in flight. What fails is tried again in a minute.
+func (h *Host) sweep(ctx context.Context) {
+	if h.wallet == nil {
+		h.swept = true
+		return
+	}
+	now := h.cfg.Now()
+	if now.Before(h.sweepAfter) || minting(ctx, h.trees) {
+		return
+	}
+	h.sweepAfter = now.Add(recoverEvery)
+	if err := h.abortUnrecorded(ctx); err != nil {
+		h.note("HOSTSTAMP: cannot look for sheets a stopped run left at the wallet; tried again in a minute: %v", err)
+		return
+	}
+	h.swept = true
+}
+
+func (h *Host) abortUnrecorded(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, settleLook)
+	defer cancel()
+	ids, err := h.cfg.Maker.UnsentSheets(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		txid := id.String()
+		if h.state.tree(txid) != nil || slices.ContainsFunc(h.state.pending(), func(p pendingTree) bool { return p.Tree.Txid == txid }) {
+			continue
+		}
+		if err := h.cfg.Maker.Abort(ctx, id); err != nil && !errors.Is(err, walletsheet.ErrNotHeld) {
+			return err
+		}
+		h.note("hoststamp: sheet %s, signed and never recorded or sent, is aborted: its coin is back in the wallet", txid)
+	}
+	return nil
+}
+
+// settle settles one sheet signed and not adopted, in one look of at most
+// wait when the wallet has to be asked.
+func (h *Host) settle(ctx context.Context, p pendingTree, wait time.Duration) (producer.Recovery, error) {
 	if h.wallet == nil {
 		return h.trees.Recover(ctx, p.Tree, p.Coin)
 	}
@@ -654,7 +753,7 @@ func (h *Host) settle(ctx context.Context, p pendingTree) (producer.Recovery, er
 			return producer.Recovery{Outcome: producer.TreeHeld, Tree: t}, nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, settleLook)
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	rec, err := h.wallet.Settle(ctx, p.Tree)
 	var se *nodeapi.SpentError
