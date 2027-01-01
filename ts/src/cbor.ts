@@ -26,7 +26,8 @@
 /**
  * MaxDepth bounds nesting. A committed record is two levels deep (a map
  * whose body is a map); sixteen leaves room for a body that nests without letting a
- * hostile item recurse without limit.
+ * hostile item recurse without limit. It counts the levels below the
+ * outermost item, which is at depth 0.
  */
 export const MaxDepth = 16
 

@@ -47,8 +47,8 @@ type Host struct {
 	Identity [33]byte
 	// SheetKeyID is what the stamp's key is derived from: one per sheet.
 	SheetKeyID [16]byte
-	// NotAfter is when the evidence ends, in unix seconds. It must not be
-	// 0: a door refuses evidence without an end.
+	// NotAfter is when the evidence ends, in unix seconds. A host sets it:
+	// a door refuses evidence without an end (0).
 	NotAfter uint32
 }
 
@@ -67,7 +67,10 @@ func (h Host) Bytes() []byte {
 // StampKeyID is the key id of the stamp the payload spends.
 func (h Host) StampKeyID() string { return hex.EncodeToString(h.SheetKeyID[:]) }
 
-// ParseHost reads a host payload. The identity must be a key.
+// ParseHost reads a host payload. The identity must be a key. It takes a
+// NotAfter of 0, as the postage check does: the format allows it, and it is
+// the hop that refuses it (package door does). A caller that acts on the
+// evidence itself must do the same.
 func ParseHost(b []byte) (Host, error) {
 	var h Host
 	if len(b) != HostLen {
@@ -95,6 +98,7 @@ func ParseHost(b []byte) (Host, error) {
 func HostProfile() Profile {
 	return Profile{
 		Carrier: carrier.Params{
+			Exact:      true,
 			Derivation: pushdrop.Derivation{Protocol: InterestProtocol, KeyID: HostRecordKeyID},
 			// Stands in: the stamp's key id is the payload's (StampKeyID).
 			Funding:    &pushdrop.Derivation{Protocol: InterestProtocol, KeyID: "sheet"},

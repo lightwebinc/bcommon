@@ -48,7 +48,8 @@ type Profile struct {
 	// AtLeast is true only for a profile frozen with the older rule for
 	// "cannot be mined": lock time at least 4102444800 and an input that is
 	// not final. Every other profile requires exactly that lock time and
-	// sequence 0.
+	// sequence 0. A Verifier goes by it alone; Carrier.Exact is the same
+	// rule for a caller of carrier.Validate.
 	AtLeast bool
 }
 

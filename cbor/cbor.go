@@ -29,6 +29,11 @@ import (
 // MaxDepth bounds nesting. A committed record is two levels deep (a map whose
 // body is a map); sixteen leaves room for a body that nests without letting
 // a hostile item recurse without limit.
+//
+// It counts the levels below the outermost item, which is at depth 0: a
+// value may lie inside sixteen arrays or maps, and one inside seventeen is
+// refused. A limit that counts the outermost item as level 1 (the IP over
+// BEEF batch record's 8 levels) is one more than the same limit here.
 const MaxDepth = 16
 
 // The reasons Decode and Encode refuse an item.

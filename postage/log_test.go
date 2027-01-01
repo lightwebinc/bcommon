@@ -201,6 +201,42 @@ func TestLogFailClosed(t *testing.T) {
 	_ = l.Close()
 }
 
+// TestLogReopenFails: a prune whose file does not open again marks the log
+// failed, so no stamp is taken on a record that is written nowhere.
+func TestLogReopenFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seen")
+	l := mustOpenLog(t, path)
+	defer func() { _ = l.Close() }()
+	if err := l.Add(lop(1, 0), [32]byte{1}, 700); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	// A directory in the file's place: it is neither replaced nor opened.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Prune(701); !errors.Is(err, ErrLogFailed) {
+		t.Fatalf("prune: %v, want ErrLogFailed", err)
+	}
+	if err := l.Add(lop(2, 0), [32]byte{2}, 800); !errors.Is(err, ErrLogFailed) {
+		t.Fatalf("add after the file did not open again: %v, want ErrLogFailed", err)
+	}
+	if _, ok := l.Lookup(lop(2, 0)); ok {
+		t.Fatal("a stamp refused reads as used")
+	}
+	if err := l.Sync(); !errors.Is(err, ErrLogFailed) {
+		t.Fatalf("sync: %v, want ErrLogFailed", err)
+	}
+	if _, ok := l.Lookup(lop(1, 0)); !ok || l.Floor() != 0 {
+		t.Fatal("the failed prune forgot a stamp")
+	}
+}
+
 // TestLogConcurrent: checks, syncs and prunes from several goroutines
 // (run with -race).
 func TestLogConcurrent(t *testing.T) {

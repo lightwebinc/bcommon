@@ -44,7 +44,8 @@ import (
 
 // LockTime is 2100-01-01T00:00:00Z. With an input whose sequence is below the
 // maximum, a transaction with this nLockTime is not mineable before then.
-// Frozen at the first mint: a reader refuses anything lower.
+// Frozen at the first mint: a reader refuses anything lower, and under
+// Params.Exact anything else.
 const LockTime uint32 = 4102444800
 
 // Sequence is the carrier's input sequence. Any value below 0xFFFFFFFF keeps
@@ -96,6 +97,12 @@ type Params struct {
 	// is refused for them even when the carrier could also be mined. Validate
 	// refuses a Params without one rather than accept every payload.
 	ValidatePayload func(payload []byte) error
+	// Exact makes Validate take nLockTime LockTime and input sequence
+	// Sequence only, as an Internet Postage carrier must have. Without it
+	// any later nLockTime and any non-final sequence pass: the rule the
+	// applications frozen before postage state, which their records on the
+	// chain and their vectors hold readers to.
+	Exact bool
 	// ErrIdentity is the sentinel an identity-parse failure wraps; nil means
 	// ErrIdentity.
 	ErrIdentity error
@@ -254,6 +261,16 @@ func (c *Carrier) Validate(p Params, identityKey []byte) error {
 	for i, in := range c.Tx.Inputs {
 		if in.SequenceNumber == transaction.MaxTxInSequenceNum {
 			return fmt.Errorf("%w: input %d is final", ErrMineable, i)
+		}
+	}
+	if p.Exact {
+		if c.Tx.LockTime != LockTime {
+			return fmt.Errorf("%w: nLockTime %d, want exactly %d", ErrMineable, c.Tx.LockTime, LockTime)
+		}
+		for i, in := range c.Tx.Inputs {
+			if in.SequenceNumber != Sequence {
+				return fmt.Errorf("%w: input %d has sequence %d, want exactly %d", ErrMineable, i, in.SequenceNumber, Sequence)
+			}
 		}
 	}
 	if err := CheckUnlocking(c.Tx); err != nil {

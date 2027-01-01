@@ -76,13 +76,15 @@ type Log struct {
 	mu sync.Mutex
 	// failed is the first error that left the file's state in doubt: a
 	// failed fsync (a retry may report success over pages the kernel
-	// dropped), or a rename not made durable. Every write after it fails,
-	// so a stamp is never taken on a record that may be lost.
+	// dropped), a rename not made durable, or a file that did not open
+	// again after it was replaced. Every write after it fails, so a stamp
+	// is never taken on a record that may be lost.
 	failed error
 }
 
-// ErrLogFailed is a Log whose file failed to sync: it takes no more
-// records. Reopen it, which reads back what reached the disk.
+// ErrLogFailed is a Log whose file failed to sync, or did not open again
+// after a prune: it takes no more records. Reopen it, which reads back what
+// reached the disk.
 var ErrLogFailed = errors.New("postage: the record of stamps used failed to sync")
 
 // OpenLog opens the file at path, creating it when it is not there, and takes
@@ -178,7 +180,8 @@ func openLog(path string) (*Log, error) {
 // reset makes the file hold exactly the floor and the records of keep,
 // durably. Both files are closed before the one replaces the other, which
 // some platforms require, and the log is opened again after. If the
-// replacement fails the old file is opened again and nothing is lost.
+// replacement fails the old file is opened again and nothing is lost. If no
+// file opens again the log has failed: it has nowhere to write.
 func (l *Log) reset(keep map[Outpoint]logEntry, floor uint32) error {
 	tmp, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".*")
 	if err != nil {
@@ -217,11 +220,13 @@ func (l *Log) reset(keep map[Outpoint]logEntry, floor uint32) error {
 	}
 	f, err := os.OpenFile(l.path, os.O_RDWR, 0o600)
 	if err != nil {
-		return errors.Join(rerr, err)
+		l.failed = fmt.Errorf("%w: it did not open again: %v", ErrLogFailed, err)
+		return errors.Join(rerr, l.failed)
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		_ = f.Close()
-		return errors.Join(rerr, err)
+		l.failed = fmt.Errorf("%w: it did not open again: %v", ErrLogFailed, err)
+		return errors.Join(rerr, l.failed)
 	}
 	l.f, l.w, l.dirty = f, bufio.NewWriterSize(f, 64<<10), false
 	if rerr != nil {
