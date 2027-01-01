@@ -292,6 +292,12 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   the body copied once. `Decode` and
   `DecodeFunding` take a lock only in its canonical encoding, and `Validate`
   parses the identity key with `guard.ParsePubKey`.
+  It owns a stamp's refund too, signed before the stamp is used:
+  `RefundTerms` (the form, the height up to and including which no block takes it, and
+  the outputs it pays), `Sign` and `Check`, and `BuildRefund`, which puts
+  stored refunds into one transaction with a fee coin. A `Refund` is an
+  output number and a signature and nothing else: the checker rebuilds the
+  signed bytes from its own terms, so there is no claim to believe.
 
 - **`chaintoken`** owns the BEEF a host admits a mined chain token in, and
   the token's own output. A chain token is a mined PushDrop output that the
