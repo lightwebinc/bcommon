@@ -514,13 +514,18 @@ GOWORK=off go list -f '{{$p := .ImportPath}}{{range .Imports}}{{$p}} {{.}}{{"\n"
   since is refused (`bwallet.ErrSpent`) when the chain view can say so.
 - **`walletsheet`** owns a sheet of stamps that a BRC-100 wallet pays for. A
   `Maker` serves one compartment: `Fund` makes its first coin, `Hold` has the
-  wallet sign a sheet from that coin and keep it unsent, and `Send` and
-  `Abort` finish it. Each step goes to the application's `Journal` before it
-  is acted on. The transaction is read before it is signed, and one the
-  wallet added a coin or an output to is aborted. `Unsent` and `CoinsHeld`
-  find from the wallet's own lists what a lost journal knew. `Trees` binds a
-  Maker to `producer.Trees`: its `Fund` records a tree before it is sent, and
-  `Settle` finishes the record on the next start.
+  wallet sign a sheet from the compartment's coins (`Pick` chooses them) and
+  keep it unsent, and `Send` and `Abort` finish it. Each of those goes to the
+  application's `Journal` before it is acted on. A transaction on named coins
+  is read before their signatures are made, one on coins the wallet chose
+  before it is sent, and one the wallet added a coin or an output to is
+  aborted. `Maker.Fees` has to be at the wallet's own rate. `Unsent`,
+  `Unfinished` and `CoinsHeld` find from the wallet's own lists what a lost
+  journal knew. `BackScript` and `Take` bring reclaimed stamps back to the
+  compartment. `Trees` binds a Maker to `producer.Trees`: its `Fund` records
+  a tree before it is sent, goes on with one it has paid for before it pays
+  for another, and never builds on a sheet the wallet holds unsent; `Settle`
+  finishes a record on the next start, or says that the tree never mines.
 - **`heldpay`** owns a BRC-105 client's side of a payment the server holds
   for confirmation: `Tap`, a transport that keeps the payment sent and sees
   a hold (202 `ERR_PAYMENT_HELD`, or the older 402 without BRC-105

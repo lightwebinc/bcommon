@@ -5,7 +5,10 @@
 // A sheet is held back. The wallet builds and signs it unsent, the Journal is
 // given it whole, and only then is the wallet told to send it. A run that
 // stops leaves either a signed action nobody sent, which Unsent finds under
-// the compartment's labels, or a journal entry to send again.
+// the compartment's labels, or a journal entry to send again. One that stops
+// between the two calls a named sheet takes leaves an action that is not
+// signed: no list gives the means to abort it, its coins stay reserved until
+// the wallet drops it, and Unfinished counts it.
 //
 // A compartment is coin that is not to be tied on chain to other coin. The
 // wallet chooses once, for the compartment's first coin (Fund), which goes
@@ -13,8 +16,9 @@
 // that basket, and its change goes back to it. A wallet whose named coins
 // fall short adds one of its general pool without a word, which
 // ties the compartment to it. So a little more than the fee is left, and the
-// transaction is read before it is signed: one holding anything that was not
-// asked for is aborted (ErrAdded).
+// transaction is read before the coins' signatures are made: one holding
+// anything that was not asked for is aborted (ErrAdded). A transaction on
+// coins the wallet chose comes signed, and is read before it is sent.
 package walletsheet
 
 import (
@@ -22,10 +26,13 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -55,6 +62,13 @@ const (
 	pageSize  = 100
 	maxName   = 50
 	maxLabels = 8
+	// reserved begins this package's own labels.
+	reserved = "postage "
+	// abortWait bounds an abort, which outlives the caller's context.
+	abortWait = time.Minute
+	// changeCost is the bytes of a P2PKH output and of the input that
+	// spends it: what wallet-toolbox prices a change output of its own by.
+	changeCost = 192
 )
 
 var (
@@ -71,6 +85,12 @@ var (
 	ErrCoinShort = errors.New("walletsheet: the compartment's coins are too small for the sheet")
 	// ErrName is a compartment name or label a wallet may refuse.
 	ErrName = errors.New("walletsheet: bad compartment name or label")
+	// ErrNotHeld is an abort of a transaction the wallet does not hold
+	// unsent: it was aborted before, it was sent, or it never was.
+	ErrNotHeld = errors.New("walletsheet: the wallet holds no such unsent transaction")
+	// ErrOddCoin is an output in the compartment's basket that cannot be
+	// spent from here.
+	ErrOddCoin = errors.New("walletsheet: an output in the basket is not a coin of the compartment's")
 )
 
 // Compartment is one set of sheets kept apart from every other.
@@ -79,8 +99,9 @@ type Compartment struct {
 	// between words. It names the wallet basket and a label, so it does not
 	// change once the compartment holds coin.
 	Name string
-	// Labels are the operator's own, at most 8, in the same alphabet. They
-	// are put on each of the compartment's actions in the wallet.
+	// Labels are the operator's own, at most 8, in the same alphabet, and
+	// none beginning "postage ", as this package's do. They are put on each
+	// of the compartment's actions in the wallet.
 	Labels []string
 }
 
@@ -101,6 +122,11 @@ func (c Compartment) validate() error {
 	for _, s := range append([]string{c.Name}, c.Labels...) {
 		if !plain(s) {
 			return fmt.Errorf("%w: %q", ErrName, s)
+		}
+	}
+	for _, s := range c.Labels {
+		if strings.HasPrefix(s, reserved) {
+			return fmt.Errorf("%w: %q begins as the compartments' own do", ErrName, s)
 		}
 	}
 	return nil
@@ -124,7 +150,8 @@ func plain(s string) bool {
 // EventKind is a step in the life of a transaction a wallet makes.
 type EventKind string
 
-// The steps, in order. Each is journaled before it is acted on.
+// The steps, in order. Each is journaled before it is acted on. A transaction
+// refused before it was journaled as signed is aborted with no event.
 const (
 	// EventSigned is a transaction the wallet signed and holds unsent. The
 	// event carries it whole, and nothing is sent before it is journaled.
@@ -148,6 +175,10 @@ type Event struct {
 	Fee   uint64
 	// Spends are the coins it spends.
 	Spends []transaction.Outpoint
+	// KeyID, when there is one, is the key of the compartment's coin that is
+	// output Vout: the change of a sheet, or the coin itself.
+	KeyID string
+	Vout  uint32
 	// BEEF is the transaction with its ancestry.
 	BEEF []byte
 }
@@ -163,6 +194,12 @@ type Coin struct {
 
 func (c *Coin) outpoint() transaction.Outpoint {
 	return transaction.Outpoint{Txid: *c.Tx.TxID(), Index: c.Vout}
+}
+
+var errCoin = errors.New("walletsheet: a coin with no output or no key id")
+
+func (c *Coin) whole() bool {
+	return c.Tx != nil && uint64(c.Vout) < uint64(len(c.Tx.Outputs)) && c.Tx.Outputs[c.Vout] != nil && c.KeyID != ""
 }
 
 // Sats is the coin's value.
@@ -206,14 +243,19 @@ type Maker struct {
 	// under, for the wallet itself. It is the application's, and frozen
 	// once a coin is locked under it.
 	Coins wallet.Protocol
-	// Fees is what the wallet is expected to charge, by its own setting:
-	// it sizes the change of a named coin. Change under its dust threshold
-	// is left to the miner. A rate below the wallet's makes the coin fall
-	// short, which is refused (ErrAdded), never paid.
+	// Fees is what the wallet charges, by its own setting: it sizes the
+	// change of a named coin. Its rate (MaxRate applied) has to be the
+	// wallet's. Below it the coin falls short and the wallet adds another;
+	// above it the wallet finds enough over for a change output of its own.
+	// Either is refused (ErrAdded), never paid, and refused again each time.
+	// Floor is not used, as a wallet charges by size alone. Change under
+	// Dust is left to the miner, as far as that stays under what the wallet
+	// would take for change.
 	Fees mint.Fees
 	// Slack is left to the miner above that fee, so that a wallet that
 	// counts a few bytes more has no reason to add a coin. 0 is
-	// DefaultSlack.
+	// DefaultSlack, or less at a rate where a wallet would take that for
+	// change.
 	Slack uint64
 	// MaxFee is the most a transaction pays the miner; 0 is DefaultMaxFee.
 	MaxFee uint64
@@ -295,11 +337,10 @@ func (m *Maker) Fund(ctx context.Context, sats uint64) (*Held, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := m.hold(ctx, "Coin for postage", []wallet.CreateActionOutput{out}, nil, 0, sats)
+	h, err := m.hold(ctx, "Coin for postage", []wallet.CreateActionOutput{out}, nil, Event{Sats: sats, KeyID: keyID})
 	if err != nil {
 		return nil, err
 	}
-	h.Change = &Coin{Tx: h.Tx, Vout: 0, KeyID: keyID}
 	return h, nil
 }
 
@@ -331,14 +372,11 @@ func (m *Maker) Hold(ctx context.Context, o Order) (*Held, error) {
 			keyID, outs = id, append(outs, out)
 		}
 	}
-	h, err := m.hold(ctx, "Sheet of postage", outs, o.Coins, o.Count, o.Sats)
-	if err != nil {
-		return nil, err
-	}
+	ev := Event{Count: o.Count, Sats: o.Sats, KeyID: keyID}
 	if keyID != "" {
-		h.Change = &Coin{Tx: h.Tx, Vout: uint32(o.Count), KeyID: keyID} //nolint:gosec // at most MaxFundingOutputs
+		ev.Vout = uint32(o.Count) //nolint:gosec // at most MaxFundingOutputs
 	}
-	return h, nil
+	return m.hold(ctx, "Sheet of postage", outs, o.Coins, ev)
 }
 
 const maxSatoshis = 21_000_000 * 100_000_000
@@ -362,8 +400,8 @@ func (m *Maker) change(o Order) (uint64, error) {
 	seen := map[transaction.Outpoint]bool{}
 	for i := range o.Coins {
 		c := &o.Coins[i]
-		if c.Tx == nil || uint64(c.Vout) >= uint64(len(c.Tx.Outputs)) || c.KeyID == "" {
-			return 0, errors.New("walletsheet: a coin with no output or no key id")
+		if !c.whole() {
+			return 0, errCoin
 		}
 		if seen[c.outpoint()] {
 			return 0, errors.New("walletsheet: a coin named twice")
@@ -373,16 +411,22 @@ func (m *Maker) change(o Order) (uint64, error) {
 			return 0, errors.New("walletsheet: the coins hold more than there is")
 		}
 	}
+	fees := m.Fees
+	fees.Floor = 0
+	cost, err := fees.For(changeCost)
+	if err != nil {
+		return 0, err
+	}
 	slack := m.Slack
 	if slack == 0 {
-		slack = DefaultSlack
+		slack = max(min(DefaultSlack, cost), 1)
 	}
 	const p2pkhOut = 8 + 1 + 25
 	stamps := uint64(o.Count) * o.Sats
 	count := func(n int) int { return len(util.VarInt(uint64(n)).Bytes()) } //nolint:gosec // a length
 	size := 4 + count(len(o.Coins)) + len(o.Coins)*(36+1+unlockLen+4) + count(o.Count+1) + o.Count*(8+count(len(*o.Lock))+len(*o.Lock)) + 4
 	need := func(size int) (uint64, error) {
-		fee, err := m.Fees.For(size)
+		fee, err := fees.For(size)
 		if err != nil {
 			return 0, err
 		}
@@ -403,6 +447,12 @@ func (m *Maker) change(o Order) (uint64, error) {
 	if dust == 0 {
 		dust = m.Fees.Floor
 	}
+	// A wallet left with twice what a change output costs adds one.
+	if most := 2 * cost; slack < most {
+		dust = min(dust, most-slack)
+	} else {
+		dust = 1
+	}
 	if held < with+max(dust, 1) {
 		return 0, nil
 	}
@@ -410,24 +460,24 @@ func (m *Maker) change(o Order) (uint64, error) {
 }
 
 // hold has the wallet make the transaction and keep it unsent, holds it to
-// what was asked, and journals it.
-func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActionOutput, coins []Coin, count int, sats uint64) (*Held, error) {
+// what was asked, and journals it as ev with the rest filled in.
+func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActionOutput, coins []Coin, ev Event) (*Held, error) {
 	args := wallet.CreateActionArgs{Description: what, Labels: m.Compartment.labels(), Outputs: outs,
 		Options: &wallet.CreateActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no, RandomizeOutputs: &no}}
 	var tx *transaction.Transaction
-	var ref []byte
+	var drop func(context.Context) error
 	var err error
 	if len(coins) == 0 {
-		tx, ref, err = m.chosen(ctx, args)
+		tx, drop, err = m.chosen(ctx, args)
 	} else {
-		tx, ref, err = m.named(ctx, args, coins)
+		tx, drop, err = m.named(ctx, args, coins)
 	}
 	// Nothing was sent, so every refusal gives the coins back.
 	refuse := func(err error) (*Held, error) {
-		if len(ref) == 0 {
+		if drop == nil {
 			return nil, err
 		}
-		if aerr := m.abort(ctx, ref); aerr != nil {
+		if aerr := drop(ctx); aerr != nil && !errors.Is(aerr, ErrNotHeld) {
 			return nil, fmt.Errorf("%w (and the wallet still holds its coins: %w)", err, aerr)
 		}
 		return nil, err
@@ -449,21 +499,25 @@ func (m *Maker) hold(ctx context.Context, what string, outs []wallet.CreateActio
 	if err != nil {
 		return refuse(fmt.Errorf("%w: it came without its ancestry: %v", ErrChanged, err)) //nolint:errorlint // text
 	}
-	ev := Event{Kind: EventSigned, Compartment: m.Compartment.Name, Txid: *tx.TxID(), Count: count, Sats: sats, Fee: fee, BEEF: beef}
+	ev.Kind, ev.Compartment, ev.Txid, ev.Fee, ev.BEEF = EventSigned, m.Compartment.Name, *tx.TxID(), fee, beef
 	for _, in := range tx.Inputs {
 		ev.Spends = append(ev.Spends, transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex})
 	}
 	if err := m.Journal(ev); err != nil {
 		return refuse(fmt.Errorf("walletsheet: journal: %w", err))
 	}
-	return &Held{Tx: tx, BEEF: beef, Fee: fee}, nil
+	h := &Held{Tx: tx, BEEF: beef, Fee: fee}
+	if ev.KeyID != "" {
+		h.Change = &Coin{Tx: tx, Vout: ev.Vout, KeyID: ev.KeyID}
+	}
+	return h, nil
 }
 
 // chosen has the wallet choose the coins, sign and keep the transaction in
 // one call. In two, a wallet may answer one generation of ancestry, which
 // nobody can spend from before it mines. It is checked signed: until it is
 // sent an abort undoes it, by its txid.
-func (m *Maker) chosen(ctx context.Context, args wallet.CreateActionArgs) (*transaction.Transaction, []byte, error) {
+func (m *Maker) chosen(ctx context.Context, args wallet.CreateActionArgs) (*transaction.Transaction, func(context.Context) error, error) {
 	res, err := m.Wallet.CreateAction(ctx, args, m.Originator)
 	if err != nil {
 		return nil, nil, fmt.Errorf("walletsheet: %w", err)
@@ -472,24 +526,47 @@ func (m *Maker) chosen(ctx context.Context, args wallet.CreateActionArgs) (*tran
 		return nil, nil, fmt.Errorf("%w: the wallet answered nothing", ErrChanged)
 	}
 	if st := res.SignableTransaction; st != nil && len(st.Reference) > 0 {
-		return nil, st.Reference, fmt.Errorf("%w: the wallet asks for signatures, and nothing here is the caller's to sign", ErrChanged)
+		return nil, m.dropRef(st.Reference), fmt.Errorf("%w: the wallet asks for signatures, and nothing here is the caller's to sign", ErrChanged)
+	}
+	var drop func(context.Context) error
+	if res.Txid != (chainhash.Hash{}) {
+		drop = func(ctx context.Context) error { return m.abortTxid(ctx, res.Txid) }
 	}
 	tx, err := parse(res.Tx)
 	if err != nil {
-		var ref []byte
-		if res.Txid != (chainhash.Hash{}) {
-			ref = []byte(res.Txid.String())
-		}
-		return nil, ref, err
+		return nil, drop, err
 	}
-	return tx, []byte(tx.TxID().String()), nil
+	if drop == nil {
+		id := *tx.TxID()
+		drop = func(ctx context.Context) error { return m.abortTxid(ctx, id) }
+	}
+	return tx, drop, signedAs(tx, res.Txid)
+}
+
+// signedAs holds a transaction the wallet calls signed to having a script for
+// each input, and to the id the wallet knows it by: what is recorded and sent
+// is that id.
+func signedAs(tx *transaction.Transaction, id chainhash.Hash) error {
+	for i, in := range tx.Inputs {
+		if in.UnlockingScript == nil || len(*in.UnlockingScript) == 0 {
+			return fmt.Errorf("%w: input %d is not signed", ErrChanged, i)
+		}
+	}
+	if id != (chainhash.Hash{}) && id != *tx.TxID() {
+		return fmt.Errorf("%w: the wallet calls it %s, and it is %s", ErrChanged, id, tx.TxID())
+	}
+	return nil
+}
+
+func (m *Maker) dropRef(ref []byte) func(context.Context) error {
+	return func(ctx context.Context) error { return m.abort(ctx, ref) }
 }
 
 // named has the wallet build the transaction on coins, reads it before
 // anything is signed, and signs for them. The answer is the wallet's
 // transaction on the caller's own copies of the coins, with their whole
 // ancestry.
-func (m *Maker) named(ctx context.Context, args wallet.CreateActionArgs, coins []Coin) (*transaction.Transaction, []byte, error) {
+func (m *Maker) named(ctx context.Context, args wallet.CreateActionArgs, coins []Coin) (*transaction.Transaction, func(context.Context) error, error) {
 	beef := transaction.NewBeefV2()
 	for i := range coins {
 		b, err := coins[i].Tx.BEEF()
@@ -514,35 +591,44 @@ func (m *Maker) named(ctx context.Context, args wallet.CreateActionArgs, coins [
 		return nil, nil, fmt.Errorf("%w: the wallet answered nothing to sign", ErrChanged)
 	}
 	ref := res.SignableTransaction.Reference
+	drop := m.dropRef(ref)
 	draft, err := parse(res.SignableTransaction.Tx)
 	if err != nil {
-		return nil, ref, err
+		return nil, drop, err
 	}
 	if err := shape(draft, args.Outputs, coins); err != nil {
-		return nil, ref, err
+		return nil, drop, err
 	}
 	spends, err := m.unlock(ctx, draft, coins)
 	if err != nil {
-		return nil, ref, err
+		return nil, drop, err
 	}
 	signed, err := m.Wallet.SignAction(ctx, wallet.SignActionArgs{Reference: ref,
 		Spends:  spends,
 		Options: &wallet.SignActionOptions{NoSend: &yes, AcceptDelayedBroadcast: &no}}, m.Originator)
 	if err != nil {
-		return nil, ref, fmt.Errorf("walletsheet: %w", err)
+		return nil, drop, fmt.Errorf("walletsheet: %w", err)
 	}
 	if signed == nil {
-		return nil, ref, fmt.Errorf("%w: the wallet answered nothing signed", ErrChanged)
+		return nil, drop, fmt.Errorf("%w: the wallet answered nothing signed", ErrChanged)
 	}
 	tx, err := parse(signed.Tx)
 	if err != nil {
-		return nil, ref, err
+		return nil, drop, err
 	}
 	if err := shape(tx, args.Outputs, coins); err != nil {
-		return nil, ref, err
+		return nil, drop, err
+	}
+	if err := signedAs(tx, signed.Txid); err != nil {
+		return nil, drop, err
+	}
+	for i, in := range tx.Inputs {
+		if !bytes.Equal(*in.UnlockingScript, spends[uint32(i)].UnlockingScript) { //nolint:gosec // a transaction's inputs
+			return nil, drop, fmt.Errorf("%w: input %d does not carry the signature made for it", ErrChanged, i)
+		}
 	}
 	attach(tx, coins)
-	return tx, ref, nil
+	return tx, drop, nil
 }
 
 func parse(b []byte) (*transaction.Transaction, error) {
@@ -632,6 +718,19 @@ func feeOf(tx *transaction.Transaction) (uint64, error) {
 	return in - out, nil
 }
 
+// keyOf is the key a coin is locked to, or ErrOddCoin when it is not one the
+// wallet derives under the coin's key id.
+func (m *Maker) keyOf(ctx context.Context, c *Coin) ([]byte, error) {
+	pub, lock, err := m.coinKey(ctx, c.KeyID)
+	if err != nil {
+		return nil, err
+	}
+	if src := c.Tx.Outputs[c.Vout]; src.LockingScript == nil || !src.LockingScript.Equals(lock) {
+		return nil, fmt.Errorf("%w: %s.%d is not locked to the wallet's key %q", ErrOddCoin, c.Tx.TxID(), c.Vout, c.KeyID)
+	}
+	return pub, nil
+}
+
 // unlock signs for the named coins, which are all of tx's inputs. What a
 // signature commits to the value of is the caller's own copy of a coin, not
 // the wallet's word.
@@ -640,12 +739,9 @@ func (m *Maker) unlock(ctx context.Context, tx *transaction.Transaction, coins [
 	spends := make(map[uint32]wallet.SignActionSpend, len(tx.Inputs))
 	for i := range uint32(len(tx.Inputs)) { //nolint:gosec // a transaction's inputs
 		coin := spentBy(tx.Inputs[i], coins)
-		pub, lock, err := m.coinKey(ctx, coin.KeyID)
+		pub, err := m.keyOf(ctx, coin)
 		if err != nil {
 			return nil, err
-		}
-		if src := coin.Tx.Outputs[coin.Vout]; src.LockingScript == nil || !src.LockingScript.Equals(lock) {
-			return nil, fmt.Errorf("walletsheet: the coin is not locked to the wallet's key %q", coin.KeyID)
 		}
 		digest, err := tx.CalcInputSignatureHash(i, sighash.AllForkID)
 		if err != nil {
@@ -687,7 +783,9 @@ func (m *Maker) Send(ctx context.Context, txid chainhash.Hash) error {
 
 // Abort has the wallet drop a transaction it holds unsent, and its coins are
 // free again. It names the action by txid, as a start that has only the
-// wallet's list can. Never abort one that was journaled as sending.
+// wallet's list can. Never abort one that was journaled as sending. One the
+// wallet does not hold unsent is ErrNotHeld, as after an abort whose answer
+// was lost.
 func (m *Maker) Abort(ctx context.Context, txid chainhash.Hash) error {
 	if err := m.validate(); err != nil {
 		return err
@@ -695,12 +793,42 @@ func (m *Maker) Abort(ctx context.Context, txid chainhash.Hash) error {
 	if err := m.Journal(Event{Kind: EventAborting, Compartment: m.Compartment.Name, Txid: txid}); err != nil {
 		return fmt.Errorf("walletsheet: journal: %w", err)
 	}
-	return m.abort(ctx, []byte(txid.String()))
+	return m.abortTxid(ctx, txid)
+}
+
+// abortTxid aborts an action by its txid. A reference is bytes here and
+// base64 text to a wallet over JSON. A TypeScript wallet-toolbox looks for a
+// txid in that text, so it is given the bytes whose base64 reads as the
+// txid's 64 digits; a Go wallet looks for the digits in the bytes. Neither
+// form names another action. When both fail the wallet's list says whether
+// anything is still held.
+func (m *Maker) abortTxid(ctx context.Context, txid chainhash.Hash) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
+	defer cancel()
+	text, err := base64.StdEncoding.DecodeString(txid.String())
+	if err != nil {
+		return err // 64 hex digits are base64
+	}
+	first := m.abort(ctx, text)
+	if first == nil {
+		return nil
+	}
+	second := m.abort(ctx, []byte(txid.String()))
+	if second == nil {
+		return nil
+	}
+	st, err := m.status(ctx, txid)
+	if err == nil && st != wallet.ActionStatusNoSend {
+		return fmt.Errorf("%w: %s", ErrNotHeld, txid)
+	}
+	return errors.Join(first, second, err)
 }
 
 func (m *Maker) abort(ctx context.Context, ref []byte) error {
 	// A caller that gave up still wants its coins back.
-	res, err := m.Wallet.AbortAction(context.WithoutCancel(ctx), wallet.AbortActionArgs{Reference: ref}, m.Originator)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortWait)
+	defer cancel()
+	res, err := m.Wallet.AbortAction(ctx, wallet.AbortActionArgs{Reference: ref}, m.Originator)
 	if err != nil {
 		return fmt.Errorf("walletsheet: abort: %w", err)
 	}
@@ -712,12 +840,52 @@ func (m *Maker) abort(ctx context.Context, ref []byte) error {
 
 // Unsent is every transaction of the compartment's the wallet signed and
 // holds unsent. A start aborts those its journal does not know, and sends
-// those it journaled and wants.
+// those it journaled and wants, before it makes another sheet.
 func (m *Maker) Unsent(ctx context.Context) ([]chainhash.Hash, error) {
-	if err := m.validate(); err != nil {
+	var ids []chainhash.Hash
+	err := m.actions(ctx, func(a wallet.Action) {
+		if a.Status == wallet.ActionStatusNoSend && !slices.Contains(ids, a.Txid) {
+			ids = append(ids, a.Txid)
+		}
+	})
+	if err != nil {
 		return nil, err
 	}
-	var ids []chainhash.Hash
+	return ids, nil
+}
+
+// Unfinished counts the compartment's actions the wallet built and nobody
+// signed, which a run stopped between the two leaves. Their coins are not in
+// CoinsHeld until the wallet drops the action, as it does in its own time:
+// funding the compartment again meanwhile only adds a tie. A wallet may leave
+// them off its list.
+func (m *Maker) Unfinished(ctx context.Context) (int, error) {
+	n := 0
+	err := m.actions(ctx, func(a wallet.Action) {
+		if a.Status == wallet.ActionStatusUnsigned {
+			n++
+		}
+	})
+	return n, err
+}
+
+// status is what the wallet's list says of a transaction, or "" when it is
+// not on it: a wallet leaves off what was aborted and what failed.
+func (m *Maker) status(ctx context.Context, txid chainhash.Hash) (wallet.ActionStatus, error) {
+	var st wallet.ActionStatus
+	err := m.actions(ctx, func(a wallet.Action) {
+		if a.Txid == txid {
+			st = a.Status
+		}
+	})
+	return st, err
+}
+
+// actions gives each of the compartment's actions to f.
+func (m *Maker) actions(ctx context.Context, f func(wallet.Action)) error {
+	if err := m.validate(); err != nil {
+		return err
+	}
 	// A wallet answers ten, oldest first, unless asked for more, so the
 	// newest, which a stopped run left, are on the last page.
 	for read := uint32(0); ; {
@@ -725,31 +893,32 @@ func (m *Maker) Unsent(ctx context.Context) ([]chainhash.Hash, error) {
 		res, err := m.Wallet.ListActions(ctx, wallet.ListActionsArgs{Labels: []string{Label, m.Compartment.label()},
 			LabelQueryMode: wallet.QueryModeAll, Limit: &limit, Offset: &offset}, m.Originator)
 		if err != nil {
-			return nil, fmt.Errorf("walletsheet: list: %w", err)
+			return fmt.Errorf("walletsheet: list: %w", err)
 		}
 		if res == nil {
-			return nil, errors.New("walletsheet: the wallet answered no list")
+			return errors.New("walletsheet: the wallet answered no list")
 		}
 		for _, a := range res.Actions {
-			if a.Status == wallet.ActionStatusNoSend && !slices.Contains(ids, a.Txid) {
-				ids = append(ids, a.Txid)
-			}
+			f(a)
 		}
 		read += uint32(len(res.Actions)) //nolint:gosec // a page
 		if len(res.Actions) == 0 || read >= res.TotalActions {
-			return ids, nil
+			return nil
 		}
 	}
 }
 
 // CoinsHeld is the compartment's coins as the wallet's basket has them: what
 // finds them again when the journal is gone. The change of a sheet held unsent
-// is among them, and is gone if that sheet is aborted.
+// is among them, and is gone if that sheet is aborted; to spend it is to send
+// that sheet too. Outputs that cannot be spent from here are told of in an
+// error wrapping ErrOddCoin, beside the coins that can.
 func (m *Maker) CoinsHeld(ctx context.Context) ([]Coin, error) {
 	if err := m.validate(); err != nil {
 		return nil, err
 	}
 	var coins []Coin
+	var odd []error
 	for read := uint32(0); ; {
 		limit, offset := uint32(pageSize), read
 		res, err := m.Wallet.ListOutputs(ctx, wallet.ListOutputsArgs{Basket: m.Compartment.Basket(), Include: wallet.OutputIncludeEntireTransactions,
@@ -771,14 +940,15 @@ func (m *Maker) CoinsHeld(ctx context.Context) ([]Coin, error) {
 				}
 				tx := beef.FindAtomicTransaction(o.Outpoint.Txid.String())
 				if tx == nil || uint64(o.Outpoint.Index) >= uint64(len(tx.Outputs)) || o.CustomInstructions == "" {
-					return nil, fmt.Errorf("walletsheet: coin %s.%d came without its transaction or its key id", o.Outpoint.Txid, o.Outpoint.Index)
+					odd = append(odd, fmt.Errorf("%w: %s.%d came without its transaction or its key id", ErrOddCoin, o.Outpoint.Txid, o.Outpoint.Index))
+					continue
 				}
 				coins = append(coins, Coin{Tx: tx, Vout: o.Outpoint.Index, KeyID: o.CustomInstructions})
 			}
 		}
 		read += uint32(len(res.Outputs)) //nolint:gosec // a page
 		if len(res.Outputs) == 0 || read >= res.TotalOutputs {
-			return coins, nil
+			return coins, errors.Join(odd...)
 		}
 	}
 }
@@ -790,6 +960,11 @@ func (m *Maker) CoinsHeld(ctx context.Context) ([]Coin, error) {
 func (m *Maker) Pick(coins []Coin, lock *script.Script, count int, sats uint64) ([]Coin, error) {
 	if err := m.check(lock, count, sats); err != nil {
 		return nil, err
+	}
+	for i := range coins {
+		if !coins[i].whole() {
+			return nil, errCoin
+		}
 	}
 	sorted := slices.Clone(coins)
 	slices.SortStableFunc(sorted, func(a, b Coin) int { return cmp.Compare(b.Sats(), a.Sats()) })
@@ -808,6 +983,8 @@ func (m *Maker) Pick(coins []Coin, lock *script.Script, count int, sats uint64) 
 // BackScript is a lock for coin that is to come back to the compartment from
 // a transaction the wallet does not make (a reclaim of stamps), under
 // keyID. Take gives the wallet such a coin once the transaction has mined.
+// Neither is journaled, and until Take the wallet knows nothing of the coin:
+// the application saves the transaction and keyID before it sends it.
 func (m *Maker) BackScript(ctx context.Context, keyID string) (*script.Script, error) {
 	if err := m.validate(); err != nil {
 		return nil, err

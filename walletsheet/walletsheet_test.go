@@ -2,12 +2,17 @@ package walletsheet_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -15,10 +20,14 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 
+	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/goldentest"
+	"github.com/lightwebinc/bcommon/jsonwallet"
 	"github.com/lightwebinc/bcommon/mint"
 	"github.com/lightwebinc/bcommon/nodeapi"
+	"github.com/lightwebinc/bcommon/producer"
+	"github.com/lightwebinc/bcommon/purse"
 	"github.com/lightwebinc/bcommon/walletsheet"
 )
 
@@ -26,8 +35,9 @@ var theirs = mint.Fees{Rate: mint.Rate{Sats: 250, Bytes: 1000}, Floor: 1, Dust: 
 
 // fake is a BRC-100 wallet that answers as BSV Desktop was seen to: an
 // action is held under a reference, a named coin that falls short of the
-// wallet's fee is topped up from the pool, a surplus under a change output's
-// worth is left to the miner, and lists come ten at a time.
+// wallet's fee is topped up from the pool, a surplus under twice a change
+// output's cost is left to the miner and a larger one is made change, and
+// lists come ten at a time.
 type fake struct {
 	wallet.Interface
 	mu      sync.Mutex
@@ -37,6 +47,18 @@ type fake struct {
 	spoil   func(*transaction.Transaction) // what a wallet gone wrong does
 	signBad func(*transaction.Transaction)
 	sendBad error
+	rate    uint64 // satoshis per 1,000 bytes; 0 is theirs
+	goRefs  bool   // finds a txid in a reference's bytes, not in their base64
+	noAbort error
+	lose    int // sends whose answer is lost
+}
+
+func (f *fake) fee(size int) uint64 {
+	rate := f.rate
+	if rate == 0 {
+		rate = 250
+	}
+	return (uint64(size)*rate + 999) / 1000
 }
 
 type act struct {
@@ -71,12 +93,16 @@ func proven(tx *transaction.Transaction) *transaction.MerklePath {
 	return tx.MerklePath
 }
 
-func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
+func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ string) (res *wallet.CreateActionResult, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(a.Options.SendWith) > 0 {
 		id := a.Options.SendWith[0]
 		f.log = append(f.log, "send")
+		if f.lose > 0 {
+			f.lose--
+			defer func() { res, err = nil, errors.New("connection reset") }()
+		}
 		if f.sendBad != nil {
 			return nil, f.sendBad
 		}
@@ -113,12 +139,14 @@ func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ stri
 	for _, o := range tx.Outputs {
 		size += 9 + len(*o.LockingScript)
 	}
-	fee, _ := theirs.For(size)
+	fee := f.fee(size)
 	if in < out+fee {
 		coin := f.pool(out + fee + 5000)
 		tx.AddInput(coin)
-		fee, _ = theirs.For(size + 149 + 34)
+		fee = f.fee(size + 149 + 34)
 		tx.AddOutput(&transaction.TransactionOutput{Satoshis: in + *coin.SourceTxSatoshis() - out - fee, LockingScript: changeLock()})
+	} else if left := int64(in-out) - int64(f.fee(size+34)); left >= int64(2*f.fee(192)) {
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: uint64(left), LockingScript: changeLock()})
 	}
 	if f.spoil != nil {
 		f.spoil(tx)
@@ -128,6 +156,9 @@ func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ stri
 	f.acts = append(f.acts, x)
 	if len(a.Inputs) == 0 {
 		x.status = wallet.ActionStatusNoSend
+		for _, in := range tx.Inputs {
+			in.UnlockingScript = &script.Script{0x51}
+		}
 		return &wallet.CreateActionResult{Txid: *tx.TxID(), Tx: unsignedBEEF(tx)}, nil
 	}
 	return &wallet.CreateActionResult{SignableTransaction: &wallet.SignableTransaction{Tx: unsignedBEEF(tx), Reference: []byte(x.ref)}}, nil
@@ -192,11 +223,18 @@ func (f *fake) SignAction(_ context.Context, a wallet.SignActionArgs, _ string) 
 func (f *fake) AbortAction(_ context.Context, a wallet.AbortActionArgs, _ string) (*wallet.AbortActionResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.log = append(f.log, "abort")
+	if f.noAbort != nil {
+		return nil, f.noAbort
+	}
+	named := base64.StdEncoding.EncodeToString(a.Reference)
+	if f.goRefs {
+		named = string(a.Reference)
+	}
 	for _, x := range f.acts {
-		if (x.ref == string(a.Reference) || x.tx.TxID().String() == string(a.Reference)) &&
+		if (x.ref == string(a.Reference) || x.tx.TxID().String() == named) &&
 			(x.status == wallet.ActionStatusNoSend || x.status == wallet.ActionStatusUnsigned) {
 			x.status = ""
+			f.log = append(f.log, "abort")
 			return &wallet.AbortActionResult{Aborted: true}, nil
 		}
 	}
@@ -691,4 +729,399 @@ func (allMined) Proof(_ context.Context, id string) (*transaction.MerklePath, ui
 	h, _ := chainhash.NewHashFromHex(id)
 	yes, dummy := true, chainhash.Hash(goldentest.Fill(0x33))
 	return transaction.NewMerklePath(7, [][]*transaction.PathElement{{{Offset: 0, Hash: &dummy}, {Offset: 1, Hash: h, Txid: &yes}}}), 7, nil
+}
+
+func (r *rig) trees(p nodeapi.ProofSource) *walletsheet.Trees {
+	return &walletsheet.Trees{Maker: r.m, Identity: "id", Funder: "wallet", Sats: 100, Proofs: p, Poll: time.Millisecond,
+		Lock:   func(context.Context) (*script.Script, error) { return stampLock, nil },
+		Record: func(funding.Tree) error { return nil }}
+}
+
+func (r *rig) hold(o walletsheet.Order) *walletsheet.Held {
+	r.Helper()
+	h, err := r.m.Hold(r.Context(), o)
+	if err != nil {
+		r.Fatal(err)
+	}
+	return h
+}
+
+// A wallet reached over JSON reads a reference as base64 text, and a
+// wallet-toolbox takes 64 characters of it for a txid.
+func TestAbortOverJSON(t *testing.T) {
+	r := newRig(t)
+	h := r.hold(order(2, 100, nil))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		var a struct{ Reference string }
+		if err := json.NewDecoder(q.Body).Decode(&a); err == nil && a.Reference == h.Txid().String() {
+			_, _ = w.Write([]byte(`{"aborted":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"not an inprocess action"}`))
+	}))
+	defer srv.Close()
+	w, err := jsonwallet.Open("sheet.example", "json+"+srv.URL, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.m.Wallet = w
+	if err := r.m.Abort(t.Context(), h.Txid()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAbort(t *testing.T) {
+	for _, goRefs := range []bool{false, true} {
+		r := newRig(t)
+		r.f.goRefs = goRefs
+		h := r.hold(order(2, 100, nil))
+		r.f.noAbort = errors.New("connection refused")
+		if err := r.m.Abort(t.Context(), h.Txid()); !errors.Is(err, r.f.noAbort) || errors.Is(err, walletsheet.ErrNotHeld) {
+			t.Fatalf("still held: %v", err)
+		}
+		r.f.noAbort = nil
+		if err := r.m.Abort(t.Context(), h.Txid()); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.m.Abort(t.Context(), h.Txid()); !errors.Is(err, walletsheet.ErrNotHeld) {
+			t.Fatalf("aborted twice: %v", err)
+		}
+	}
+}
+
+// A label cannot pass one compartment's sheets off as another's.
+func TestReservedLabel(t *testing.T) {
+	r := newRig(t)
+	r.m.Compartment = walletsheet.Compartment{Name: "b", Labels: []string{"postage compartment web 1"}}
+	if _, err := r.m.Hold(t.Context(), order(2, 100, nil)); !errors.Is(err, walletsheet.ErrName) {
+		t.Fatal(err)
+	}
+}
+
+// Fees at the wallet's own rate always pay, whatever their floor and dust;
+// fees at another rate are refused and never paid.
+func TestWalletSurplus(t *testing.T) {
+	at := func(sats, floor, dust uint64) mint.Fees {
+		return mint.Fees{Rate: mint.Rate{Sats: sats, Bytes: 1000}, Floor: floor, Dust: dust}
+	}
+	for name, c := range map[string]struct {
+		rate uint64
+		fees mint.Fees
+		pays bool
+	}{
+		"the defaults":      {100, mint.DefaultFees, true},
+		"pool fees":         {100, mint.PoolFees, true},
+		"much dust":         {250, at(250, 1, 100), true},
+		"floor for dust":    {250, at(250, 500, 0), true},
+		"one per 1,000":     {1, at(1, 1, 1), true},
+		"over the wallet's": {100, at(250, 1, 1), false},
+		"under it":          {250, mint.DefaultFees, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			paid, refused := 0, 0
+			for sats := uint64(450); sats < 1500; sats += 7 {
+				r := newRig(t)
+				r.f.rate, r.m.Fees = c.rate, c.fees
+				_, err := r.m.Hold(t.Context(), order(4, 100, r.fund(sats)))
+				switch {
+				case err == nil:
+					paid++
+				case errors.Is(err, walletsheet.ErrAdded):
+					refused++
+				case !errors.Is(err, walletsheet.ErrCoinShort):
+					t.Fatal(err)
+				}
+			}
+			if c.pays && (refused > 0 || paid < 100) || !c.pays && refused == 0 {
+				t.Errorf("%d paid, %d refused", paid, refused)
+			}
+		})
+	}
+}
+
+// signs answers signAction with what alter makes of the true answer.
+type signs struct {
+	*fake
+	alter func(*wallet.SignActionResult, *transaction.Transaction)
+}
+
+func (s *signs) SignAction(ctx context.Context, a wallet.SignActionArgs, o string) (*wallet.SignActionResult, error) {
+	res, err := s.fake.SignAction(ctx, a, o)
+	if err == nil {
+		tx := s.acts[len(s.acts)-1].tx.Clone()
+		for i, in := range s.acts[len(s.acts)-1].tx.Inputs {
+			tx.Inputs[i].SourceTransaction = in.SourceTransaction
+		}
+		s.alter(res, tx)
+	}
+	return res, err
+}
+
+// What the wallet calls signed is the draft with the signatures it was given,
+// under the id it says.
+func TestSignedAnswer(t *testing.T) {
+	for name, alter := range map[string]func(*wallet.SignActionResult, *transaction.Transaction){
+		"unsigned": func(r *wallet.SignActionResult, tx *transaction.Transaction) {
+			tx.Inputs[0].UnlockingScript = &script.Script{}
+			r.Tx, r.Txid = oneGeneration(tx), *tx.TxID()
+		},
+		"another signature": func(r *wallet.SignActionResult, tx *transaction.Transaction) {
+			tx.Inputs[0].UnlockingScript = &script.Script{0x51}
+			r.Tx, r.Txid = oneGeneration(tx), *tx.TxID()
+		},
+		"another id": func(r *wallet.SignActionResult, _ *transaction.Transaction) { r.Txid[0]++ },
+	} {
+		r := newRig(t)
+		coin := r.fund(1000)
+		r.m.Wallet = &signs{r.f, alter}
+		if _, err := r.m.Hold(t.Context(), order(4, 100, coin)); !errors.Is(err, walletsheet.ErrChanged) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if ids, _ := r.m.Unsent(t.Context()); len(ids) != 0 {
+			t.Errorf("%s: still held", name)
+		}
+	}
+}
+
+// The coin of a compartment can be found from the journal alone.
+func TestEventNamesCoin(t *testing.T) {
+	r := newRig(t)
+	h := r.hold(order(4, 100, r.fund(5000)))
+	for _, e := range r.ev {
+		if e.Kind != walletsheet.EventSigned {
+			continue
+		}
+		_, tx, _, err := transaction.ParseBeef(e.BEEF)
+		if err != nil || e.KeyID == "" {
+			t.Fatal(e.KeyID, err)
+		}
+		if e.Txid == h.Txid() && (e.Vout != 4 || e.KeyID != h.Change.KeyID || tx.Outputs[e.Vout].Satoshis != h.Change.Sats()) {
+			t.Fatalf("%+v", e)
+		}
+	}
+}
+
+// dies stops the run between createAction and signAction.
+type dies struct{ *fake }
+
+func (dies) SignAction(context.Context, wallet.SignActionArgs, string) (*wallet.SignActionResult, error) {
+	panic("stop")
+}
+
+func TestStoppedBeforeSigning(t *testing.T) {
+	r := newRig(t)
+	coin := r.fund(1000)
+	r.m.Wallet = dies{r.f}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = r.m.Hold(t.Context(), order(4, 100, coin))
+	}()
+	r.m.Wallet = r.f
+	if n, err := r.m.Unfinished(t.Context()); err != nil || n != 1 {
+		t.Fatalf("%d unfinished, %v", n, err)
+	}
+	if ids, _ := r.m.Unsent(t.Context()); len(ids) != 0 {
+		t.Fatal("unsigned and listed as unsent")
+	}
+}
+
+// Outputs that are not the compartment's coins do not stop it.
+func TestOddCoins(t *testing.T) {
+	r := newRig(t)
+	r.fund(5000)
+	r.fund(9000)
+	r.f.acts[1].outs[0].CustomInstructions = "web 1 wrong" // the largest
+	r.fund(7000)
+	r.f.acts[2].outs[0].CustomInstructions = ""
+	coins, err := r.m.CoinsHeld(t.Context())
+	if !errors.Is(err, walletsheet.ErrOddCoin) || len(coins) != 2 {
+		t.Fatalf("%d coins, %v", len(coins), err)
+	}
+	tr := r.trees(allMined{})
+	tr.Named = true
+	tx, _, _, err := tr.Fund(t.Context(), 4)
+	if err != nil || *tx.Inputs[0].SourceTXID != *r.f.acts[0].tx.TxID() {
+		t.Fatalf("not paid by the good coin: %v", err)
+	}
+	if _, _, _, err := tr.Fund(t.Context(), 60); !errors.Is(err, walletsheet.ErrCoinShort) || !errors.Is(err, walletsheet.ErrOddCoin) {
+		t.Fatal(err)
+	}
+	if _, err := r.m.Pick([]walletsheet.Coin{{}, {}}, stampLock, 1, 1); err == nil {
+		t.Fatal("picked nothing at all")
+	}
+}
+
+// A tree is never made on the change of a sheet the wallet holds unsent.
+func TestNoChildOfUnsent(t *testing.T) {
+	r := newRig(t)
+	coin := r.fund(5000)
+	h := r.hold(order(4, 100, coin)) // and the run stopped
+	tr := r.trees(allMined{})
+	tr.Named = true
+	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) {
+		t.Fatal(err)
+	}
+	if err := r.m.Abort(t.Context(), h.Txid()); err != nil {
+		t.Fatal(err)
+	}
+	// Neither when the record and then the abort failed.
+	full := errors.New("disk full")
+	tr.Record = func(funding.Tree) error { return full }
+	r.f.noAbort = errors.New("connection refused")
+	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, full) || !errors.Is(err, r.f.noAbort) {
+		t.Fatal(err)
+	}
+	tr.Record = func(funding.Tree) error { return nil }
+	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) {
+		t.Fatal(err)
+	}
+}
+
+type spender string
+
+func (s spender) Spender(context.Context, string, uint32) (string, error) { return string(s), nil }
+
+// Settle says when a tree is over, and why.
+func TestSettleDead(t *testing.T) {
+	r := newRig(t)
+	tr := r.trees(chain{})
+	var rec funding.Tree
+	tr.Record = func(x funding.Tree) error { rec = x; return errors.New("saved, and then failed") }
+	if _, _, _, err := tr.Fund(t.Context(), 4); err == nil {
+		t.Fatal("sent")
+	}
+	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, purse.ErrSendFailed) {
+		t.Fatalf("aborted: %v", err)
+	}
+	tr.Spends = spender(strings.Repeat("ee", 32))
+	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, nodeapi.ErrDoubleSpent) {
+		t.Fatalf("spent elsewhere: %v", err)
+	}
+	tr.Proofs = noProof{}
+	if _, err := tr.Settle(t.Context(), rec); err == nil {
+		t.Fatal("settled with no proof")
+	}
+}
+
+type noProof struct{}
+
+func (noProof) Proof(context.Context, string) (*transaction.MerklePath, uint32, error) {
+	return nil, 0, nil
+}
+
+// refuses says "failed" to every send after the first, and keeps its list.
+type refuses struct {
+	*fake
+	after int
+}
+
+func (f *refuses) CreateAction(ctx context.Context, a wallet.CreateActionArgs, o string) (*wallet.CreateActionResult, error) {
+	if len(a.Options.SendWith) > 0 {
+		if f.after--; f.after < 0 {
+			return &wallet.CreateActionResult{SendWithResults: []wallet.SendWithResult{{Txid: a.Options.SendWith[0], Status: wallet.ActionResultStatusFailed}}}, nil
+		}
+	}
+	return f.fake.CreateAction(ctx, a, o)
+}
+
+// A wallet that refuses to send a tree again, and lists it as sent or as
+// held, has not said that it will never mine.
+func TestRefusedAgain(t *testing.T) {
+	for _, after := range []int{0, 1} {
+		r := newRig(t)
+		r.m.Wallet = &refuses{r.f, after}
+		tr := r.trees(chain{})
+		made := 0
+		tr.Record = func(funding.Tree) error { made++; return nil }
+		for range 3 {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			_, _, _, err := tr.Fund(ctx, 4)
+			cancel()
+			if err == nil || errors.Is(err, purse.ErrSendFailed) {
+				t.Fatalf("after %d: %v", after, err)
+			}
+		}
+		if made != 1 {
+			t.Errorf("after %d: %d trees paid for", after, made)
+		}
+	}
+}
+
+type oneTree struct{ cur *funding.Tree }
+
+func (s *oneTree) Current() *funding.Tree     { return s.cur }
+func (s *oneTree) Adopt(t funding.Tree) error { s.cur = &t; return nil }
+
+// An answer lost on the way costs one tree, though producer.Trees asks for
+// another within the same Spend.
+func TestLostAnswerPaysOnce(t *testing.T) {
+	r := newRig(t)
+	r.f.lose = 1
+	sends := func() (n int) {
+		r.f.mu.Lock()
+		defer r.f.mu.Unlock()
+		for _, l := range r.f.log {
+			if l == "send" {
+				n++
+			}
+		}
+		return n
+	}
+	// It mines once it has been sent again.
+	tr := r.trees(proofFunc(func(ctx context.Context, id string) (*transaction.MerklePath, uint32, error) {
+		if sends() > 1 {
+			return allMined{}.Proof(ctx, id)
+		}
+		return nil, 0, nodeapi.ErrNotMined
+	}))
+	var recs []funding.Tree
+	tr.Record = func(x funding.Tree) error { recs = append(recs, x); return nil }
+	seed := r.f.pool(1000).SourceTransaction
+	st := &oneTree{cur: &funding.Tree{Txid: seed.TxID().String(), IdentityKeyHex: "id", Count: 1, Sats: 1, BumpHex: "x"}}
+	pr := &producer.Trees{State: st, Identity: "id", Count: 4, Sats: 100, Ahead: 3, Fund: tr.Fund,
+		Payer: &producer.Payer{Kept: &producer.Kept{Load: func(string) (*transaction.Transaction, error) { return seed, nil }}, Pool: &bwallet.Pool{}, Note: t.Logf}}
+	if _, _, err := pr.Spend(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	st.cur.Next = 1
+	// This producer has no leg to publish on, which comes after Adopt.
+	if _, _, err := pr.Spend(t.Context(), 1); err != nil && !errors.Is(err, producer.ErrPublish) {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || st.cur.Txid != recs[0].Txid {
+		t.Fatalf("%d trees paid for", len(recs))
+	}
+}
+
+type proofFunc func(context.Context, string) (*transaction.MerklePath, uint32, error)
+
+func (f proofFunc) Proof(ctx context.Context, id string) (*transaction.MerklePath, uint32, error) {
+	return f(ctx, id)
+}
+
+// A tree its Fund is waiting for is not settled beside it.
+func TestSettleBusy(t *testing.T) {
+	r := newRig(t)
+	tr := r.trees(chain{})
+	recs := make(chan funding.Tree, 1)
+	tr.Record = func(x funding.Tree) error { recs <- x; return nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { _, _, _, _ = tr.Fund(ctx, 4); close(done) }()
+	rec := <-recs
+	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, walletsheet.ErrBusy) {
+		t.Fatal(err)
+	}
+	cancel()
+	<-done
+	tr.Proofs = allMined{}
+	if _, err := tr.Settle(t.Context(), rec); err != nil {
+		t.Fatal(err)
+	}
+	// Settled, it is owed no more: the next Fund makes a new one.
+	if tx, _, _, err := tr.Fund(t.Context(), 4); err != nil || tx.TxID().String() == rec.Txid {
+		t.Fatal("the settled tree again", err)
+	}
 }
