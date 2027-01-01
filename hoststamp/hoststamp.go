@@ -755,7 +755,7 @@ func (h *Host) settle(ctx context.Context, p pendingTree, wait time.Duration) (p
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	rec, err := h.wallet.Settle(ctx, p.Tree)
+	rec, err := h.wallet.Look(ctx, p.Tree)
 	var se *nodeapi.SpentError
 	if errors.As(err, &se) {
 		return producer.Recovery{Outcome: producer.CoinSpent, By: se.By}, nil
