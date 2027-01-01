@@ -109,6 +109,7 @@ func ParseInterest(b []byte) (Interest, error) {
 func InterestProfile() Profile {
 	return Profile{
 		Carrier: carrier.Params{
+			Exact:      true,
 			Derivation: pushdrop.Derivation{Protocol: InterestProtocol, KeyID: InterestRecordKeyID},
 			// The stamp's key id is the payload's (StampKeyID) and its
 			// counterparty the door: this derivation only stands in, and a

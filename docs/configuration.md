@@ -45,7 +45,7 @@ orphans what was already published: it is a new value, never an edit.
 | The content key's domain strings | `keyed.DomainSymmetric`, `keyed.DomainCommitment` (constants, BRC-369 section 2) | Hashed into every symmetric key and commitment |
 | The epoch-wrap domain string | the `domain` argument to `keyed.EpochWrapKey`, `WrapToEpoch` and `UnwrapFromEpoch`; the application's own, recorded in [registry.md](registry.md) | Hashed into every wrapping key; a reader derives another key and no wrap opens |
 | The renderer filter's rules and Unicode version | `sanitize` (fixed: Unicode 15.1, `sanitize.UnicodeVersion`) | An application that holds its renderers to a corpus pins it to this table; a later version is a new table and a new corpus |
-| Carrier nLockTime 4102444800 and input sequence 0 | `carrier.LockTime`, `carrier.Sequence` (constants) | A reader refuses a carrier with a lower locktime |
+| Carrier nLockTime 4102444800 and input sequence 0 | `carrier.LockTime`, `carrier.Sequence` (constants) | A reader refuses a carrier with a lower locktime. With `carrier.Params.Exact`, which the `postage` profiles set, it takes these two values only |
 | RFC 6962 leaf and node prefixes, the store root rule | `commit`, `store.Root` (fixed) | Every reader recomputes roots with them |
 | Canonical CBOR encoding | `cbor` (fixed) | A record's commitment covers its exact bytes |
 | Fund-key derivation of a wallet | `bwallet.Profile.FundProtocol`, `FundKeyID` | Changing either strands every coin already paid to the key |
@@ -215,7 +215,7 @@ is the application's own note and nothing in the library reads it.
 
 | Bound | Value | |
 |---|---|---|
-| `cbor.MaxDepth` | 16 | nesting depth the decoder accepts |
+| `cbor.MaxDepth` | 16 | levels the decoder accepts below the outermost item, which is at depth 0 (17 levels when the outermost item counts as level 1) |
 | `store.MaxRefs` | 64 | stores one record may commit to |
 | `store.MaxRefMembers` | 8 | members in one refs entry (four are defined) |
 | `store.MaxRefName` | 64 bytes | a store name, and a manifest member's name and type |

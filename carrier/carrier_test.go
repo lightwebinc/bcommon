@@ -363,6 +363,10 @@ func TestValidateOrder(t *testing.T) {
 	lockTime := func(lt uint32) func(*carrier.Carrier) {
 		return func(c *carrier.Carrier) { c.Tx.LockTime = lt }
 	}
+	sequence := func(n uint32) func(*carrier.Carrier) {
+		return func(c *carrier.Carrier) { c.Tx.Inputs[0].SequenceNumber = n }
+	}
+	exact := func(p carrier.Params) carrier.Params { p.Exact = true; return p }
 	final := func(c *carrier.Carrier) { c.Tx.Inputs[0].SequenceNumber = transaction.MaxTxInSequenceNum }
 	mangle := func(c *carrier.Carrier) { c.Signature = append([]byte{0x31}, c.Signature[1:]...) }
 	both := func(a, b func(*carrier.Carrier)) func(*carrier.Carrier) {
@@ -407,6 +411,15 @@ func TestValidateOrder(t *testing.T) {
 			text: "carrier: mineable; the record could reach the chain: input 1 is final"},
 		{name: "a final input and a low locktime", mutate: both(final, lockTime(0)), want: carrier.ErrMineable,
 			text: "carrier: mineable; the record could reach the chain: nLockTime 0"},
+		{name: "a later locktime", mutate: lockTime(carrier.LockTime + 1)},
+		{name: "another non-final sequence", mutate: sequence(1)},
+		{name: "exact", p: exact},
+		{name: "exact, a later locktime", p: exact, mutate: lockTime(carrier.LockTime + 1), want: carrier.ErrMineable,
+			text: "carrier: mineable; the record could reach the chain: nLockTime 4102444801, want exactly 4102444800"},
+		{name: "exact, a low locktime", p: exact, mutate: lockTime(carrier.LockTime - 1), want: carrier.ErrMineable,
+			text: "carrier: mineable; the record could reach the chain: nLockTime 4102444799"},
+		{name: "exact, another non-final sequence", p: exact, mutate: sequence(1), want: carrier.ErrMineable,
+			text: "carrier: mineable; the record could reach the chain: input 0 has sequence 1, want exactly 0"},
 		{name: "no inputs", mutate: noInputs, want: carrier.ErrNotCarrier,
 			text: "carrier: not a carrier: no inputs"},
 		{name: "no inputs and a low locktime", mutate: both(noInputs, lockTime(0)), want: carrier.ErrMineable,

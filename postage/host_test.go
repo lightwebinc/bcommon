@@ -12,8 +12,11 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 
+	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/goldentest"
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/postage"
+	"github.com/lightwebinc/bcommon/verify"
 )
 
 // hostVector is testdata/vectors/host-v1.json, written by tools/vectors
@@ -108,6 +111,55 @@ func TestHostVectors(t *testing.T) {
 		if err != nil || hex.EncodeToString(h.Topic[:]) != v.Host.TopicHex || !bytes.Equal(h.Identity[:], got.Minter[:]) {
 			t.Fatalf("%s: payload %+v, %v", c.Name, h, err)
 		}
+	}
+}
+
+// TestProfilesAreExact: a caller that holds a carrier to one of the
+// package's profiles with carrier.Validate alone applies the lock time and
+// the sequence the postage check does, not the older rule.
+func TestProfilesAreExact(t *testing.T) {
+	for name, p := range map[string]postage.Profile{"host": postage.HostProfile(), "interest": postage.InterestProfile(), "owner": postage.OwnerProfile()} {
+		if !p.Carrier.Exact || p.AtLeast {
+			t.Errorf("the %s profile takes more than the one lock time", name)
+		}
+	}
+	v, p := readHostVector(t), postage.HostProfile()
+	_, tx, _, err := guard.ParseBEEF(goldentest.Hex(t, v.Cases[0].ProofHex), guard.DefaultBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := carrier.Decode(tx, p.Classify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := p.IdentityOf(c.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(p.Carrier, id); err != nil {
+		t.Fatalf("%s: %v", v.Cases[0].Name, err)
+	}
+	c.Tx.LockTime++
+	if err := c.Validate(p.Carrier, id); !errors.Is(err, carrier.ErrMineable) {
+		t.Fatalf("a later lock time: %v, want ErrMineable", err)
+	}
+}
+
+// TestHostWithoutEnd: the format allows a NotAfter of 0, so the check and
+// ParseHost take it. The hop refuses it (package door).
+func TestHostWithoutEnd(t *testing.T) {
+	v := readHostVector(t)
+	c := v.Cases[0]
+	tr := &goldentest.Tracker{Roots: map[uint32]string{}, Tip: v.Tip}
+	for _, b := range v.Blocks {
+		tr.Roots[b.Height] = b.RootHex
+	}
+	st, code, why := (&postage.Verifier{Headers: tr}).Check(context.Background(), goldentest.Hex(t, c.ProofHex), postage.HostProfile())
+	if code != verify.Verified {
+		t.Fatalf("%s: %s %s", c.Name, code, why)
+	}
+	if h, err := postage.ParseHost(st.Payload); err != nil || h.NotAfter != 0 {
+		t.Fatalf("%s: NotAfter %d, %v; want 0", c.Name, h.NotAfter, err)
 	}
 }
 

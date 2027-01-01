@@ -139,6 +139,7 @@ func ParseOwner(b []byte) (Owner, error) {
 func OwnerProfile() Profile {
 	return Profile{
 		Carrier: carrier.Params{
+			Exact:      true,
 			Derivation: pushdrop.Derivation{Protocol: InterestProtocol, KeyID: OwnerRecordKeyID},
 			// Stands in: the stamp's key is checked by its script alone.
 			Funding:    &pushdrop.Derivation{Protocol: InterestProtocol, KeyID: "sheet"},
