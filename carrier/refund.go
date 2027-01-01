@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -39,6 +40,9 @@ const (
 	// maxLockHeight is where a lock time stops being a height and becomes a
 	// time.
 	maxLockHeight = 500_000_000
+	// maxSatoshis is every satoshi there can be. No node takes an output
+	// above it, and sums of a transaction's values under it cannot wrap.
+	maxSatoshis = 21_000_000 * 100_000_000
 )
 
 var (
@@ -48,6 +52,20 @@ var (
 	// by the dust threshold or more, which would be lost to the fee.
 	ErrRefundFeeCoin = errors.New("carrier: the fee coin overpays and no change can be given")
 )
+
+// RefundFeeCoinError is ErrRefundFeeCoin with what was measured: a coin
+// smaller by Inputs less Outputs less Fee pays the fee exactly, give or take
+// a signature's byte or two.
+type RefundFeeCoinError struct {
+	Inputs, Outputs, Fee uint64
+}
+
+func (e *RefundFeeCoinError) Error() string {
+	return fmt.Sprintf("%v: %d satoshis for a fee of %d", ErrRefundFeeCoin, e.Inputs-e.Outputs, e.Fee)
+}
+
+// Unwrap is ErrRefundFeeCoin.
+func (e *RefundFeeCoinError) Unwrap() error { return ErrRefundFeeCoin }
 
 func refused(format string, a ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrRefund}, a...)...)
@@ -62,11 +80,13 @@ type RefundTerms struct {
 	// height or lower can hold the refund.
 	Height uint32
 	// Pay is, per stamp, what each of the sheet's outputs is refunded to, by
-	// output index; it may stop short of a change output. An output should
-	// pay its stamp's whole value: what it leaves is taken by whoever puts
-	// the refund into a transaction. Per sheet, Pay is the one shared output,
-	// and its script must be this sheet's alone: two sheets' refunds that pay
-	// the same output can be joined, and the second sheet lost to the fee.
+	// output index; an output that is not a stamp may be nil or left off the
+	// end. Each pays its stamp's whole value and no other is taken, because
+	// what it left would go to whoever put the refund into a transaction.
+	// Per sheet, Pay is the one shared output, and its script must be this
+	// sheet's alone: two sheets' refunds that pay the same output can be
+	// joined, and the second sheet lost to the fee. What it leaves of the
+	// stamps' value goes to the fee.
 	Pay []*transaction.TransactionOutput
 }
 
@@ -87,23 +107,28 @@ func (t RefundTerms) validate() error {
 	case len(t.Pay) == 0 || t.Form == RefundPerSheet && len(t.Pay) != 1:
 		return refused("%d outputs to pay", len(t.Pay))
 	}
-	for i, o := range t.Pay {
-		if o == nil || o.LockingScript == nil || len(*o.LockingScript) == 0 || o.Satoshis == 0 {
-			return refused("output %d pays nothing", i)
-		}
-	}
 	return nil
 }
 
-// pay is the output a refund of vout pays.
-func (t RefundTerms) pay(vout uint32) (*transaction.TransactionOutput, error) {
+// pay is a copy of the output a refund of vout, worth sats, pays.
+func (t RefundTerms) pay(vout uint32, sats uint64) (*transaction.TransactionOutput, error) {
+	i := vout
 	if t.Form == RefundPerSheet {
-		return t.Pay[0], nil
+		i = 0
 	}
-	if uint64(vout) >= uint64(len(t.Pay)) {
+	if uint64(i) >= uint64(len(t.Pay)) {
 		return nil, refused("the terms do not cover output %d", vout)
 	}
-	return t.Pay[vout], nil
+	o := t.Pay[i]
+	switch {
+	case o == nil || o.LockingScript == nil || len(*o.LockingScript) == 0 || o.Satoshis == 0:
+		return nil, refused("the refund of output %d pays nothing", vout)
+	case o.Satoshis > maxSatoshis:
+		return nil, refused("the refund of output %d pays %d satoshis", vout, o.Satoshis)
+	case t.Form == RefundPerStamp && o.Satoshis != sats:
+		return nil, refused("the refund of output %d pays %d of its %d satoshis", vout, o.Satoshis, sats)
+	}
+	return &transaction.TransactionOutput{Satoshis: o.Satoshis, LockingScript: script.NewFromBytes(slices.Clone(*o.LockingScript))}, nil
 }
 
 // one is the transaction a refund of vout is signed over: its input and its
@@ -112,10 +137,14 @@ func (t RefundTerms) one(p Params, sheet *transaction.Transaction, sheetID *chai
 	if uint64(vout) >= uint64(len(sheet.Outputs)) {
 		return nil, refused("the sheet has no output %d", vout)
 	}
-	if _, ok := DecodeFunding(sheet.Outputs[vout].LockingScript, p.FundingTag); !ok {
+	stamp := sheet.Outputs[vout]
+	if stamp.Satoshis > maxSatoshis {
+		return nil, refused("output %d holds no value a node takes", vout)
+	}
+	if _, ok := DecodeFunding(stamp.LockingScript, p.FundingTag); !ok {
 		return nil, refused("output %d is not a stamp", vout)
 	}
-	out, err := t.pay(vout)
+	out, err := t.pay(vout, stamp.Satoshis)
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +182,14 @@ func (t RefundTerms) check(p Params, sheet *transaction.Transaction, sheetID *ch
 	return nil
 }
 
+// whole reports whether tx can be hashed: the SDK panics on one with a part
+// missing.
+func whole(tx *transaction.Transaction) bool {
+	return tx != nil &&
+		!slices.ContainsFunc(tx.Inputs, func(i *transaction.TransactionInput) bool { return i == nil || i.SourceTXID == nil }) &&
+		!slices.ContainsFunc(tx.Outputs, func(o *transaction.TransactionOutput) bool { return o == nil || o.LockingScript == nil })
+}
+
 func pushSignature(sig []byte) (*script.Script, error) {
 	s := &script.Script{}
 	return s, s.AppendPushData(sig)
@@ -166,18 +203,23 @@ func executeInput(tx *transaction.Transaction, i int) error {
 // Sign signs the refunds of a sheet's outputs vouts under the funding
 // derivation. The stamps' locks are checked to be the wallet's funding key
 // first (ErrFundingKey), and every signature is checked before it is
-// returned.
+// returned. The sheet must be final: one signed or changed afterwards has
+// another id, and its refunds are void.
 func (t RefundTerms) Sign(ctx context.Context, w wallet.Interface, originator string, p Params, sheet *transaction.Transaction, vouts []uint32) ([]Refund, error) {
 	if err := t.validate(); err != nil {
 		return nil, err
 	}
-	if sheet == nil || len(vouts) == 0 {
-		return nil, refused("no sheet or no stamps")
+	if w == nil || !whole(sheet) || len(vouts) == 0 {
+		return nil, refused("no wallet, no whole sheet or no stamps")
 	}
-	id := sheet.TxID()
+	id, seen := sheet.TxID(), make(map[uint32]bool, len(vouts))
 	txs := make([]*transaction.Transaction, len(vouts))
 	locks := make([]*script.Script, len(vouts))
 	for i, v := range vouts {
+		if seen[v] {
+			return nil, refused("output %d twice", v)
+		}
+		seen[v] = true
 		tx, err := t.one(p, sheet, id, v)
 		if err != nil {
 			return nil, err
@@ -215,13 +257,14 @@ func (t RefundTerms) Sign(ctx context.Context, w wallet.Interface, originator st
 // Check holds refunds of sheet to the terms: each signature canonical, with
 // the form's sighash byte, and good for its stamp over exactly the terms'
 // height and output, and no stamp twice. It does not say every stamp has a
-// refund; the caller knows which it asked for.
+// refund; the caller knows which it asked for. Nor that the sheet is final
+// (Sign).
 func (t RefundTerms) Check(p Params, sheet *transaction.Transaction, rs []Refund) error {
 	if err := t.validate(); err != nil {
 		return err
 	}
-	if sheet == nil || len(rs) == 0 {
-		return refused("no sheet or no refunds")
+	if !whole(sheet) || len(rs) == 0 {
+		return refused("no whole sheet or no refunds")
 	}
 	id, seen := sheet.TxID(), make(map[uint32]bool, len(rs))
 	for _, r := range rs {
@@ -247,12 +290,15 @@ type RefundSet struct {
 // the fee it pays. Every refund is checked again first. Sets share one
 // height, and per-sheet refunds come from one sheet alone.
 //
-// coin, when given, pays what the stamps do not: it is signed by its own
-// unlocker, over every output. Per stamp, what it leaves at fees.Dust
+// coin, when given, pays what the stamps do not. Its unlocker must sign every
+// input and output, as pushdrop's does; only that the coin unlocks is
+// checked. Per stamp, what it leaves at fees.Dust
 // (fees.Floor when Dust is zero) or more goes to change. Per sheet there is
 // no change, and a coin that overpays by that much is refused
-// (ErrRefundFeeCoin). Without a coin no change is given, since no signature
-// would bind it. Too little for the fee is a *mint.InsufficientError.
+// (*RefundFeeCoinError); a larger Dust takes more coins. Without a coin no
+// change is given, since no signature would bind it, and all the stamps hold
+// beyond what the terms pay goes to the fee. A fee paid above fees.Max is
+// mint.ErrFeeTooHigh, and too little for the fee a *mint.InsufficientError.
 func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Script, fees mint.Fees) (*transaction.Transaction, uint64, error) {
 	if len(sets) == 0 {
 		return nil, 0, refused("nothing to refund")
@@ -273,6 +319,9 @@ func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Sc
 		spent[o] = true
 		tx.AddInput(i)
 		in += *i.SourceTxSatoshis()
+		if in > maxSatoshis {
+			return refused("the inputs hold more than there is")
+		}
 		return nil
 	}
 	pay := func(o *transaction.TransactionOutput) {
@@ -302,7 +351,7 @@ func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Sc
 			// Per stamp, output i belongs to input i: the coin and the change
 			// come after every pair.
 			if first.Form == RefundPerStamp || len(tx.Outputs) == 0 {
-				o, err := s.Terms.pay(r.Vout)
+				o, err := s.Terms.pay(r.Vout, s.Sheet.Outputs[r.Vout].Satoshis)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -311,8 +360,11 @@ func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Sc
 		}
 	}
 	if coin != nil {
-		if coin.Tx == nil || uint64(coin.Vout) >= uint64(len(coin.Tx.Outputs)) || coin.Unlocker == nil {
+		if !whole(coin.Tx) || uint64(coin.Vout) >= uint64(len(coin.Tx.Outputs)) || coin.Unlocker == nil {
 			return nil, 0, refused("the fee coin has no output or no unlocker")
+		}
+		if o := coin.Tx.Outputs[coin.Vout]; o.Satoshis > maxSatoshis {
+			return nil, 0, refused("the fee coin holds no value a node takes")
 		}
 		if err := add(&transaction.TransactionInput{SourceTXID: coin.Tx.TxID(), SourceTxOutIndex: coin.Vout, SourceTransaction: coin.Tx,
 			UnlockingScriptTemplate: coin.Unlocker, SequenceNumber: transaction.MaxTxInSequenceNum}); err != nil {
@@ -333,6 +385,9 @@ func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Sc
 		return fees.For(tx.Size())
 	}
 	finish := func() (*transaction.Transaction, uint64, error) {
+		if fees.Max > 0 && in-out > fees.Max {
+			return nil, 0, fmt.Errorf("%w: the refund leaves %d satoshis, maximum %d", mint.ErrFeeTooHigh, in-out, fees.Max)
+		}
 		if coin != nil {
 			if err := executeInput(tx, len(tx.Inputs)-1); err != nil {
 				return nil, 0, fmt.Errorf("carrier: the fee coin does not unlock: %w", err)
@@ -351,9 +406,9 @@ func BuildRefund(p Params, sets []RefundSet, coin *mint.Input, change *script.Sc
 		return finish()
 	}
 	if first.Form == RefundPerSheet {
-		return nil, 0, fmt.Errorf("%w: %d satoshis for a fee of %d", ErrRefundFeeCoin, in-out, fee)
+		return nil, 0, &RefundFeeCoinError{Inputs: in, Outputs: out, Fee: fee}
 	}
-	if change == nil {
+	if change == nil || len(*change) == 0 {
 		return nil, 0, mint.ErrNoChange
 	}
 	paid, left := out, in-out

@@ -341,9 +341,12 @@ func TestRefundTermsRefusals(t *testing.T) {
 		"no height":     func(x *carrier.RefundTerms) { x.Height = 0 },
 		"a time":        func(x *carrier.RefundTerms) { x.Height = 500_000_000 },
 		"no outputs":    func(x *carrier.RefundTerms) { x.Pay = nil },
-		"nil output":    func(x *carrier.RefundTerms) { x.Pay[0] = nil },
-		"no script":     func(x *carrier.RefundTerms) { x.Pay[0] = &transaction.TransactionOutput{Satoshis: 1} },
-		"no value":      func(x *carrier.RefundTerms) { x.Pay[0] = out(0, 1) },
+		"nil output":    func(x *carrier.RefundTerms) { x.Pay[2] = nil },
+		"no script":     func(x *carrier.RefundTerms) { x.Pay[2] = &transaction.TransactionOutput{Satoshis: 5000} },
+		"no value":      func(x *carrier.RefundTerms) { x.Pay[2] = out(0, 1) },
+		"underpays":     func(x *carrier.RefundTerms) { x.Pay[2] = out(4999, 1) },
+		"overpays":      func(x *carrier.RefundTerms) { x.Pay[2] = out(5001, 1) },
+		"more than all": func(x *carrier.RefundTerms) { *x = perSheet(); x.Pay[0] = out(1<<64-1, 1) },
 		"short of it":   func(x *carrier.RefundTerms) { x.Pay = x.Pay[:2] },
 		"sheet of many": func(x *carrier.RefundTerms) { x.Form = carrier.RefundPerSheet },
 	} {
@@ -448,4 +451,88 @@ func BenchmarkRefundFullSheet(b *testing.B) {
 			_ = terms.Check(params(), sheet, rs)
 		}
 	})
+}
+
+func TestRefundReviewCases(t *testing.T) {
+	f := newFixture(t)
+	terms := perStamp()
+	rs := f.refunds(terms, f.funding, 0, 2)
+	set := carrier.RefundSet{Sheet: f.funding, Terms: terms, Refunds: rs}
+	build := func(s carrier.RefundSet, coin *mint.Input, change *script.Script, fees mint.Fees) (*transaction.Transaction, uint64, error) {
+		return carrier.BuildRefund(params(), []carrier.RefundSet{s}, coin, change, fees)
+	}
+
+	if _, _, err := build(set, f.coin(2000), &script.Script{}, mint.DefaultFees); !errors.Is(err, mint.ErrNoChange) {
+		t.Errorf("empty change script: %v", err)
+	}
+	if _, err := terms.Sign(f.ctx, f.w, originator, params(), f.funding, []uint32{0, 0}); !errors.Is(err, carrier.ErrRefund) {
+		t.Errorf("signed twice: %v", err)
+	}
+	if _, err := terms.Sign(f.ctx, nil, originator, params(), f.funding, []uint32{0}); !errors.Is(err, carrier.ErrRefund) {
+		t.Errorf("no wallet: %v", err)
+	}
+	if err := terms.Check(params(), f.nilSheet(), rs[:1]); !errors.Is(err, carrier.ErrRefund) {
+		t.Errorf("nil sheet output: %v", err)
+	}
+	for name, o := range map[string]*transaction.TransactionOutput{"nil": nil, "no script": {Satoshis: 2000},
+		"absurd": {Satoshis: 1<<64 - 1, LockingScript: payTo(1)}} {
+		coin := f.coin(2000)
+		coin.Tx.Outputs[0] = o
+		if _, _, err := build(set, coin, payTo(9), mint.DefaultFees); err == nil {
+			t.Errorf("coin output %s is taken", name)
+		}
+	}
+
+	// Without a coin: per stamp nothing is left for a fee, and a free
+	// transaction is the caller's policy to allow.
+	tx, fee, err := build(set, nil, nil, mint.Fees{})
+	if err != nil || fee != 0 || valid(tx) != nil {
+		t.Errorf("a free refund: fee %d, %v", fee, err)
+	}
+	// Editing the result leaves the terms alone.
+	tx.Outputs[0].Satoshis = 1
+	(*tx.Outputs[0].LockingScript)[3] = 0xff
+	if terms.Pay[0].Satoshis != 1000 || !terms.Pay[0].LockingScript.Equals(payTo(1)) {
+		t.Error("the result shares the caller's terms")
+	}
+
+	// Per sheet the terms can leave a fee in the stamps, within Max.
+	lean := perSheet()
+	lean.Pay[0] = out(5800, 4)
+	ls := carrier.RefundSet{Sheet: f.funding, Terms: lean, Refunds: f.refunds(lean, f.funding, 0, 1, 2)}
+	fees := mint.DefaultFees
+	if _, fee, err := build(ls, nil, nil, fees); err != nil || fee != 201 {
+		t.Errorf("a fee from the stamps: %d, %v", fee, err)
+	}
+	fees.Max = 200
+	if _, _, err := build(ls, nil, nil, fees); !errors.Is(err, mint.ErrFeeTooHigh) {
+		t.Errorf("above Max: %v", err)
+	}
+	// The error says by how much the coin overpays.
+	whole := perSheet()
+	ws := carrier.RefundSet{Sheet: f.funding, Terms: whole, Refunds: f.refunds(whole, f.funding, 0, 1, 2)}
+	_, _, err = build(ws, f.coin(900), nil, mint.DefaultFees)
+	var over *carrier.RefundFeeCoinError
+	if !errors.As(err, &over) {
+		t.Fatalf("overpaying coin: %v", err)
+	}
+	if _, _, err := build(ws, f.coin(900-(over.Inputs-over.Outputs-over.Fee)), nil, mint.DefaultFees); err != nil {
+		t.Errorf("the coin the error asks for: %v", err)
+	}
+
+	// An output that is no stamp, in the middle, needs no terms.
+	mixed := f.sheet(6)
+	mixed.Outputs[1] = out(77, 9)
+	gap := perStamp()
+	gap.Pay[1] = nil
+	if err := gap.Check(params(), mixed, f.refunds(gap, mixed, 0, 2)); err != nil {
+		t.Errorf("change in the middle: %v", err)
+	}
+}
+
+// nilSheet is a sheet whose first output is missing.
+func (f *fixture) nilSheet() *transaction.Transaction {
+	tx := f.sheet(5)
+	tx.Outputs[0] = nil
+	return tx
 }
