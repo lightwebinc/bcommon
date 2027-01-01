@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -421,5 +422,46 @@ func TestWalletOnePaid(t *testing.T) {
 			}
 		}
 		t.Logf("restart %v: %d sheets, %d pending", restart, sheets(w), len(h.state.pending()))
+	}
+}
+
+// The wallet's send timed out, so it dropped the sheet and lists the coin as
+// free; the sheet had landed. The host pays with the other coin it has, not
+// with that one for ever.
+func TestWalletListsSpentCoin(t *testing.T) {
+	r, w, host := walletHost(t, 20_000)
+	h := host(func(c *Config) { c.Stamps = 2; c.Sats = 1000 })
+	h.Want([][32]byte{topic(1)})
+	h.Step(r.ctx)
+	if err := h.trees.Wait(r.ctx); err != nil { // the next, made ahead
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	sheet := w.acts[len(w.acts)-1]
+	sheet.state = ""
+	w.mu.Unlock()
+	spent := *sheet.tx.Inputs[0].SourceTXID
+	if more, err := h.cfg.Maker.Fund(r.ctx, 10_000); err != nil { // less than the spent coin, which is picked first
+		t.Fatal(err)
+	} else if err := h.cfg.Maker.Send(r.ctx, more.Txid()); err != nil {
+		t.Fatal(err)
+	}
+	r.mine(1)
+	n := len(w.acts)
+	r.clock.add(3 * time.Hour)
+	h.Want([][32]byte{topic(1), topic(2), topic(3)})
+	for range 3 {
+		h.Step(r.ctx)
+		_ = h.trees.Wait(r.ctx)
+		r.mine(1)
+		r.clock.add(time.Minute)
+	}
+	if _, c := h.Evidence(); len(c) != 3 {
+		t.Errorf("%d carriers\n%s", len(c), dump(r))
+	}
+	for _, a := range w.acts[n:] {
+		if slices.ContainsFunc(a.tx.Inputs, func(in *transaction.TransactionInput) bool { return *in.SourceTXID == spent }) {
+			t.Errorf("sheet %s built on the spent coin", a.tx.TxID())
+		}
 	}
 }

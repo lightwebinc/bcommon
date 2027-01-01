@@ -31,7 +31,7 @@ func (p *hungSend) CreateAction(ctx context.Context, a wallet.CreateActionArgs, 
 }
 
 // Two pending after a restart: the first has mined and is usable at once, the
-// second's send hangs. The renewal waits for the long look.
+// second's send hangs. The renewal does not wait for the long look.
 func TestWalletLongLookHoldsReady(t *testing.T) {
 	r, w, host := oddHost(t, 60_000)
 	p := &hungSend{odd: w}
@@ -147,6 +147,15 @@ func fuzz3(t *testing.T, s int64) {
 	for range 20 {
 		r.mine(1)
 		r.clock.add(10 * time.Minute)
+		h.Step(ctx)
+		_ = h.trees.Wait(r.ctx)
+	}
+	// The last step may have met a sheet grown too old, and waits a little.
+	for range 5 {
+		if _, c := h.Evidence(); len(c) == 2 {
+			break
+		}
+		r.clock.add(time.Minute)
 		h.Step(ctx)
 		_ = h.trees.Wait(r.ctx)
 	}

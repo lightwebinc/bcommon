@@ -1013,6 +1013,53 @@ func TestNoChildOfUnsent(t *testing.T) {
 	}
 }
 
+// dropping is a wallet that gives up what it holds unsent as soon as it has
+// listed its coins.
+type dropping struct{ *fake }
+
+func (d dropping) ListOutputs(ctx context.Context, a wallet.ListOutputsArgs, s string) (*wallet.ListOutputsResult, error) {
+	res, err := d.fake.ListOutputs(ctx, a, s)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, x := range d.acts {
+		if x.status == wallet.ActionStatusNoSend {
+			x.status = ""
+		}
+	}
+	return res, err
+}
+
+// A sheet dropped while the coins are chosen is no parent: its child could
+// never be sent, and would hold off every other.
+func TestNoChildOfDropped(t *testing.T) {
+	r := newRig(t)
+	r.hold(order(4, 100, r.fund(5000)))
+	r.m.Wallet = dropping{r.f}
+	tr := r.trees(chain{})
+	tr.Named = true
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, _, err := tr.Fund(ctx, 4); !errors.Is(err, walletsheet.ErrCoinShort) {
+		t.Fatal(err)
+	}
+}
+
+// A coin the node shows spent is not picked, whatever the wallet lists.
+func TestSpentCoinPassedOver(t *testing.T) {
+	r := newRig(t)
+	r.fund(5000)
+	tr := r.trees(allMined{})
+	tr.Named = true
+	tr.Spends = spender(strings.Repeat("ee", 32))
+	if _, _, _, err := tr.Fund(t.Context(), 4); !errors.Is(err, walletsheet.ErrCoinShort) || !strings.Contains(err.Error(), "is spent by eeee") {
+		t.Fatal(err)
+	}
+	tr.Spends = spender("?") // a node that does not say holds up nothing
+	if _, _, _, err := tr.Fund(t.Context(), 4); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type spender string
 
 func (s spender) Spender(context.Context, string, uint32) (string, error) {

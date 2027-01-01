@@ -64,10 +64,18 @@ func (w *outside) CreateAction(ctx context.Context, args wallet.CreateActionArgs
 		if a == nil {
 			return &wallet.CreateActionResult{SendWithResults: []wallet.SendWithResult{{Txid: ids[0], Status: wallet.ActionResultStatusFailed}}}, nil
 		}
-		if err := (&publish.RPCSettler{RPC: w.r.rpc}).Submit(ctx, a.tx); err != nil && a.state != wallet.ActionStatusUnproven {
+		// Sent for good or not at all, however little time the caller has: one
+		// that lands after the wallet gave it up has a test of its own.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := (&publish.RPCSettler{RPC: w.r.rpc}).Submit(context.WithoutCancel(ctx), a.tx); err != nil && a.state != wallet.ActionStatusUnproven {
 			return nil, err
 		}
 		a.state = wallet.ActionStatusUnproven
+		if err := ctx.Err(); err != nil {
+			return nil, err // the answer is lost
+		}
 		return &wallet.CreateActionResult{SendWithResults: []wallet.SendWithResult{{Txid: ids[0], Status: wallet.ActionResultStatusUnproven}}}, nil
 	}
 	var outs []*transaction.TransactionOutput
