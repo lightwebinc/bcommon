@@ -655,13 +655,14 @@ func (h *Host) recover(ctx context.Context) bool {
 	}
 	h.recovered = now
 	settled := true
-	look := max(settleLook/time.Duration(len(pend)), time.Second)
-	if h.wallet != nil && !h.ready() {
-		// Nothing can be renewed meanwhile, and a wallet that is slow to
-		// send drops the sending when it is not waited for.
-		look = min(h.cfg.ProofWait, longLook)
-	}
 	for _, p := range pend {
+		look := max(settleLook/time.Duration(len(pend)), time.Second)
+		if h.wallet != nil && !h.ready() {
+			// Nothing can be renewed meanwhile, and a wallet that is slow to
+			// send drops the sending when it is not waited for. Asked for
+			// each: one just settled may be ready.
+			look = min(h.cfg.ProofWait, longLook)
+		}
 		r, err := h.settle(ctx, p, look)
 		if errors.Is(err, producer.ErrPublish) {
 			err = nil
