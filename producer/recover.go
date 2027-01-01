@@ -183,8 +183,8 @@ type Recovery struct {
 // An application that restarts at once can wait a moment before it
 // recovers, which makes both rarer.
 //
-// A tree Fund paid for has no record, and Recover has nothing to say about
-// it: see Spend.
+// A tree Fund paid for has no record here, and Recover has nothing to say
+// about it: see Spend, and walletsheet.Trees.
 func (t *Trees) Recover(ctx context.Context, tree funding.Tree, coin bwallet.Output) (Recovery, error) {
 	if err := t.lock(ctx); err != nil {
 		return Recovery{}, err
