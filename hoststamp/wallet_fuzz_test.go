@@ -214,6 +214,14 @@ func fuzzWallet(t *testing.T, s int64) {
 		w.noKeys.Store(false)
 		w.lose.Store(false)
 		r.chain.SetHold(false)
+		_ = h.trees.Wait(r.ctx)
+		w.mu.Lock()
+		for _, a := range w.acts {
+			if a.state == wallet.ActionStatusUnsigned {
+				a.state = "" // as a wallet drops them, in its own time
+			}
+		}
+		w.mu.Unlock()
 		for range 12 {
 			r.mine(1)
 			r.clock.add(10 * time.Minute)
