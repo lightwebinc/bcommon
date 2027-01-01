@@ -62,6 +62,9 @@ const (
 	pageSize  = 100
 	maxName   = 50
 	maxLabels = 8
+	// What a wallet shows, and lists, the two kinds of action as.
+	coinAction  = "Coin for postage"
+	sheetAction = "Sheet of postage"
 	// reserved begins this package's own labels.
 	reserved = "postage "
 	// abortWait bounds an abort, which outlives the caller's context.
@@ -337,7 +340,7 @@ func (m *Maker) Fund(ctx context.Context, sats uint64) (*Held, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := m.hold(ctx, "Coin for postage", []wallet.CreateActionOutput{out}, nil, Event{Sats: sats, KeyID: keyID})
+	h, err := m.hold(ctx, coinAction, []wallet.CreateActionOutput{out}, nil, Event{Sats: sats, KeyID: keyID})
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +379,7 @@ func (m *Maker) Hold(ctx context.Context, o Order) (*Held, error) {
 	if keyID != "" {
 		ev.Vout = uint32(o.Count) //nolint:gosec // at most MaxFundingOutputs
 	}
-	return m.hold(ctx, "Sheet of postage", outs, o.Coins, ev)
+	return m.hold(ctx, sheetAction, outs, o.Coins, ev)
 }
 
 const maxSatoshis = 21_000_000 * 100_000_000
@@ -850,8 +853,22 @@ func (m *Maker) abort(ctx context.Context, ref []byte) error {
 // holds unsent. A start aborts those its journal does not know, and sends
 // those it journaled and wants, before it makes another sheet.
 func (m *Maker) Unsent(ctx context.Context) ([]chainhash.Hash, error) {
+	return m.unsent(ctx, "")
+}
+
+// UnsentSheets is Unsent without the coins Fund made, which whoever called
+// Fund may be about to send.
+func (m *Maker) UnsentSheets(ctx context.Context) ([]chainhash.Hash, error) {
+	return m.unsent(ctx, sheetAction)
+}
+
+// unsent lists the actions held unsent of one description, or of any.
+func (m *Maker) unsent(ctx context.Context, what string) ([]chainhash.Hash, error) {
 	var ids []chainhash.Hash
 	err := m.actions(ctx, func(a wallet.Action) {
+		if what != "" && a.Description != what {
+			return
+		}
 		if a.Status == wallet.ActionStatusNoSend && !slices.Contains(ids, a.Txid) {
 			ids = append(ids, a.Txid)
 		}
@@ -1010,8 +1027,9 @@ func (m *Maker) BackScript(ctx context.Context, keyID string) (*script.Script, e
 }
 
 // Take puts output vout of tx, locked by BackScript under keyID, into the
-// compartment's basket. tx carries its proof or its ancestry. Taking a coin
-// the wallet already has is the wallet's to refuse: see CoinsHeld.
+// compartment's basket. tx carries its proof or its ancestry. Never take a
+// coin twice: a wallet may refuse it, or may offer it again though a sheet
+// has spent it since. Ask Took first when a Take may have gone through.
 func (m *Maker) Take(ctx context.Context, tx *transaction.Transaction, vout uint32, keyID string) error {
 	lock, err := m.BackScript(ctx, keyID)
 	if err != nil {
@@ -1034,4 +1052,11 @@ func (m *Maker) Take(ctx context.Context, tx *transaction.Transaction, vout uint
 		return errors.New("walletsheet: the wallet did not take the coin")
 	}
 	return nil
+}
+
+// Took reports whether the wallet has txid among the compartment's
+// transactions, as it has once a coin of it was taken, spent since or not.
+func (m *Maker) Took(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	st, err := m.status(ctx, txid)
+	return err == nil && st != "" && st != statusFailed, err
 }

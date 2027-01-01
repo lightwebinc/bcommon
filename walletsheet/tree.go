@@ -285,7 +285,7 @@ func (t *Trees) proof(ctx context.Context, tx *transaction.Transaction) (*transa
 // answers to a send settles little: it may refuse to send again a transaction
 // it sent before, and drop from its list one that mines after all. So a
 // refusal is purse.ErrSendFailed only when the wallet no longer lists the tree
-// and the node shows every coin of it unspent.
+// and the node shows every coin of it unspent, or never to have been.
 func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr error) (*transaction.MerklePath, uint32, error) {
 	if serr != nil {
 		mp, height, err := t.proof(ctx, tx)
@@ -329,12 +329,19 @@ func (t *Trees) wait(ctx context.Context, tx *transaction.Transaction, serr erro
 }
 
 // onNode reports whether the node shows a coin of tx spent by tx itself: it
-// has the tree. Only an answer for every coin is a no.
+// has the tree. Only an answer for every coin is a no. A coin whose own
+// transaction the node does not hold, and the wallet does not list either, is
+// one that never came to be.
 func (t *Trees) onNode(ctx context.Context, tx *transaction.Transaction) (bool, error) {
 	var unknown error
 	for _, in := range tx.Inputs {
 		by, err := t.Spends.Spender(ctx, in.SourceTXID.String(), in.SourceTxOutIndex)
 		switch {
+		case nodeapi.IsNotFound(err):
+			st, serr := t.Maker.status(ctx, *in.SourceTXID)
+			if serr != nil || st != "" && st != statusFailed {
+				unknown = errors.Join(unknown, err, serr)
+			}
 		case err != nil:
 			unknown = errors.Join(unknown, err)
 		case strings.EqualFold(by, tx.TxID().String()):
@@ -352,7 +359,7 @@ func (t *Trees) onNode(ctx context.Context, tx *transaction.Transaction) (bool, 
 //   - one wrapping nodeapi.ErrDoubleSpent: another transaction spent the
 //     tree's coin, and the tree never mines;
 //   - one wrapping purse.ErrSendFailed: no block has the tree, the node shows
-//     its coins unspent, and the wallet refuses to send it and no longer
+//     its coins unspent or holds no such coins, and the wallet refuses to send it and no longer
 //     lists it, as one it aborted. Nothing else sends it, unless the
 //     application gave the record to another.
 //

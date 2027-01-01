@@ -69,6 +69,7 @@ type act struct {
 	labels []string
 	status wallet.ActionStatus
 	ref    string
+	what   string
 }
 
 func changeLock() *script.Script {
@@ -154,7 +155,7 @@ func (f *fake) CreateAction(_ context.Context, a wallet.CreateActionArgs, _ stri
 		f.spoil(tx)
 	}
 	f.n++
-	x := &act{tx: tx, outs: a.Outputs, labels: a.Labels, status: wallet.ActionStatusUnsigned, ref: fmt.Sprintf("ref-%d", f.n)}
+	x := &act{tx: tx, outs: a.Outputs, labels: a.Labels, status: wallet.ActionStatusUnsigned, ref: fmt.Sprintf("ref-%d", f.n), what: a.Description}
 	f.acts = append(f.acts, x)
 	if len(a.Inputs) == 0 {
 		x.status = wallet.ActionStatusNoSend
@@ -263,7 +264,7 @@ func (f *fake) ListActions(_ context.Context, a wallet.ListActionsArgs, _ string
 		if x.status == "" || slices.ContainsFunc(a.Labels, func(l string) bool { return !slices.Contains(x.labels, l) }) {
 			continue
 		}
-		got = append(got, wallet.Action{Txid: *x.tx.TxID(), Status: x.status})
+		got = append(got, wallet.Action{Txid: *x.tx.TxID(), Status: x.status, Description: x.what})
 	}
 	return &wallet.ListActionsResult{TotalActions: uint32(len(got)), Actions: page(got, a.Limit, a.Offset)}, nil
 }
@@ -987,6 +988,9 @@ func TestNoChildOfUnsent(t *testing.T) {
 type spender string
 
 func (s spender) Spender(context.Context, string, uint32) (string, error) {
+	if s == "404" {
+		return "", fmt.Errorf("%w: %w", nodeapi.ErrSpendUnknown, nodeapi.ErrTxNotFound)
+	}
 	if s == "?" {
 		return "", nodeapi.ErrSpendUnknown
 	}
@@ -1014,6 +1018,11 @@ func TestSettleDead(t *testing.T) {
 		if err == nil || errors.Is(err, purse.ErrSendFailed) || errors.Is(err, nodeapi.ErrDoubleSpent) {
 			t.Fatalf("spender %q: %v", by, err)
 		}
+	}
+	// A coin that never came to be: neither the node nor the wallet has it.
+	tr.Spends = spender("404")
+	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, purse.ErrSendFailed) {
+		t.Fatalf("no such coin: %v", err)
 	}
 	tr.Spends = spender(strings.Repeat("ee", 32))
 	if _, err := tr.Settle(t.Context(), rec); !errors.Is(err, nodeapi.ErrDoubleSpent) {
@@ -1164,6 +1173,41 @@ func TestOwedOfAnotherCount(t *testing.T) {
 	}
 	if tx, _, _, err = tr.Fund(t.Context(), 10); err != nil || len(recs) != 2 || tx.TxID().String() != recs[0].Txid {
 		t.Fatalf("%d recorded, %v", len(recs), err)
+	}
+}
+
+// The wallet still lists the coin's transaction, which the node does not have
+// yet: the tree is not given up.
+func TestParentOnItsWay(t *testing.T) {
+	r := newRig(t)
+	r.fund(5000)
+	tr := r.trees(chain{})
+	tr.Named, tr.Spends = true, spender("404")
+	var rec funding.Tree
+	tr.Record = func(x funding.Tree) error { rec = x; return errors.New("saved, and then failed") }
+	_, _, _, _ = tr.Fund(t.Context(), 4)
+	if _, err := tr.Settle(t.Context(), rec); err == nil || errors.Is(err, purse.ErrSendFailed) {
+		t.Fatal(err)
+	}
+}
+
+func TestUnsentSheetsAndTook(t *testing.T) {
+	r := newRig(t)
+	coin, err := r.m.Fund(t.Context(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := r.hold(order(2, 100, nil))
+	all, _ := r.m.Unsent(t.Context())
+	sheets, err := r.m.UnsentSheets(t.Context())
+	if err != nil || len(all) != 2 || !slices.Equal(sheets, []chainhash.Hash{h.Txid()}) {
+		t.Fatalf("%v of %v, %v", sheets, all, err)
+	}
+	if ok, err := r.m.Took(t.Context(), coin.Txid()); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := r.m.Took(t.Context(), chainhash.Hash{1}); ok || err != nil {
+		t.Fatal(ok, err)
 	}
 }
 
